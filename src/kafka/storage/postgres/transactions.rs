@@ -457,7 +457,7 @@ impl PostgresStore {
             "PostgresStore::insert_transactional_records: {} records for topic_id={topic_id}, partition_id={partition_id}, producer_id={producer_id}",
             records.len()
         );
-        Self::insert_records_inner(
+        let base_offset = Self::insert_records_inner(
             topic_id,
             partition_id,
             records,
@@ -465,7 +465,48 @@ impl PostgresStore {
                 producer_id,
                 producer_epoch,
             }),
-        )
+        )?;
+        Self::mark_txn_partition_written(topic_id, partition_id, producer_id, producer_epoch)?;
+        Ok(base_offset)
+    }
+
+    /// Flag the partition of the producer's Ongoing transaction as written
+    /// (`kafka.txn_partitions.written`), so its end wakes that partition's read_committed
+    /// long polls ([`Self::transaction_partitions`]). Per transactional batch: a probe of
+    /// `idx_transactions_ongoing_producer` and one of the registry's primary key; the row is
+    /// updated only by the first batch to the partition (`NOT r.written`), so later batches
+    /// write nothing.
+    ///
+    /// Lock waits: the UPDATE locks the registry row only when it changes it, the first
+    /// time. Only the worker writes the registry rows of an Ongoing transaction (one DB
+    /// thread, and this batch's own transaction added the row or found it added); the
+    /// on-demand retention sweep deletes only registry rows of terminal transactions, and an
+    /// operator's open transaction is the only other holder, bounded by
+    /// `pg_kafka.worker_lock_timeout_ms` like every worker statement.
+    fn mark_txn_partition_written(
+        topic_id: i32,
+        partition_id: i32,
+        producer_id: i64,
+        producer_epoch: i16,
+    ) -> Result<()> {
+        Spi::connect_mut(|client| {
+            client.update(
+                "UPDATE kafka.txn_partitions r SET written = true
+                 FROM kafka.transactions t
+                 WHERE t.producer_id = $1 AND t.producer_epoch = $2 AND t.state = 'Ongoing'
+                   AND r.transactional_id = t.transactional_id
+                   AND r.topic_id = $3 AND r.partition_id = $4 AND NOT r.written",
+                None,
+                &[
+                    producer_id.into(),
+                    producer_epoch.into(),
+                    topic_id.into(),
+                    partition_id.into(),
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(internal("mark_txn_partition_written"))
     }
 
     pub(super) fn store_txn_pending_offset(
@@ -550,16 +591,18 @@ impl PostgresStore {
         .map_err(internal("get_transaction_state"))
     }
 
-    /// See [`crate::kafka::storage::TransactionStore::transaction_partitions`]. The rows come
-    /// in primary-key order (topic id, then partition), so each topic's partitions are
-    /// consecutive and its name is kept once; no row lock is taken.
+    /// See [`crate::kafka::storage::TransactionStore::transaction_partitions`]: the
+    /// partitions the transaction wrote a record to (`written`); one it only added changes
+    /// nothing a read_committed Fetch reads there. The rows come in primary-key order (topic
+    /// id, then partition), so each topic's partitions are consecutive and its name is kept
+    /// once; no row lock is taken.
     pub(super) fn transaction_partitions(transactional_id: &str) -> Result<TxnPartitions> {
         Spi::connect(|client| {
             let table = client.select(
                 "SELECT r.topic_id, t.name, r.partition_id
                  FROM kafka.txn_partitions r
                  JOIN kafka.topics t ON t.id = r.topic_id
-                 WHERE r.transactional_id = $1
+                 WHERE r.transactional_id = $1 AND r.written
                  ORDER BY r.topic_id, r.partition_id",
                 None,
                 &[transactional_id.into()],

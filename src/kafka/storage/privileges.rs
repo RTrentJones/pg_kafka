@@ -76,7 +76,10 @@ pub const WORKER_TABLE_GRANTS: &[(&str, &[&str])] = &[
         "kafka.producer_batches",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
     ),
-    ("kafka.txn_partitions", &["SELECT", "INSERT", "DELETE"]),
+    (
+        "kafka.txn_partitions",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
     ("kafka.txn_groups", &["SELECT", "INSERT", "DELETE"]),
     // The unknown-user fake-credential secret (kafka/auth/credentials.rs).
     ("kafka.sasl_server_secret", &["SELECT"]),

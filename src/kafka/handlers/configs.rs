@@ -32,6 +32,7 @@ use crate::kafka::constants::{
 };
 use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::handler_context::HandlerContext;
+use crate::kafka::storage::DeletedRecords;
 use std::collections::{HashMap, HashSet};
 
 /// Kafka resource type for topics (DescribeConfigs/IncrementalAlterConfigs).
@@ -387,16 +388,22 @@ fn plan_retention_change(
     Ok(planned)
 }
 
+/// The partitions whose durable log start a DeleteRecords moved, by topic name and partition:
+/// the long polls to wake ([`handle_delete_records`]).
+pub type LogStartsMoved = Vec<(String, i32)>;
+
 /// Handle DeleteRecords (API 21).
 ///
 /// Per partition: `offset == -1` truncates to the high watermark; an offset
 /// past the high watermark is OFFSET_OUT_OF_RANGE; otherwise rows below the
 /// offset are deleted and the new low watermark reported. Unknown topics get
-/// per-partition UNKNOWN_TOPIC_OR_PARTITION.
+/// per-partition UNKNOWN_TOPIC_OR_PARTITION. Also returns the partitions whose log start
+/// moved, at most one entry per distinct partition of the request: one whose start stayed
+/// (an offset at or below it) changes nothing a Fetch reads, so its long polls are not woken.
 pub fn handle_delete_records(
     ctx: &HandlerContext,
     topics: Vec<(String, Vec<(i32, i64)>)>,
-) -> Result<DeleteRecordsResponse> {
+) -> Result<(DeleteRecordsResponse, LogStartsMoved)> {
     // Kafka 3.7 collects the partitions into a map: a repeated partition is truncated
     // once, to its last entry's offset, and answered once.
     let topics = merge_by_partition(topics, |&(partition, _)| partition);
@@ -404,6 +411,7 @@ pub fn handle_delete_records(
     // every requested partition of the topic (`Err` holds the error code).
     let found = resolve_topics(ctx.store, topics.iter().map(|(name, _)| name.as_str()));
     let mut topic_results = Vec::with_capacity(topics.len());
+    let mut moved = LogStartsMoved::new();
 
     for (topic_name, partitions) in topics {
         let resolved: std::result::Result<(i32, i32), i16> = match &found {
@@ -428,8 +436,11 @@ pub fn handle_delete_records(
                         partition_id,
                         requested_offset,
                     ) {
-                        Ok(low_watermark) => {
-                            pr.low_watermark = low_watermark;
+                        Ok(deleted) => {
+                            pr.low_watermark = deleted.low_watermark;
+                            if deleted.log_start_moved {
+                                moved.push((topic_name.clone(), partition_id));
+                            }
                             ERROR_NONE
                         }
                         Err(code) => code,
@@ -447,7 +458,10 @@ pub fn handle_delete_records(
         );
     }
 
-    Ok(DeleteRecordsResponse::default().with_topics(topic_results))
+    Ok((
+        DeleteRecordsResponse::default().with_topics(topic_results),
+        moved,
+    ))
 }
 
 /// DeleteRecords for one partition of a resolved topic: the new low watermark, or
@@ -458,7 +472,7 @@ fn delete_partition_records(
     partition_count: i32,
     partition_id: i32,
     requested_offset: i64,
-) -> std::result::Result<i64, i16> {
+) -> std::result::Result<DeletedRecords, i16> {
     if partition_id < 0 || partition_id >= partition_count {
         return Err(ERROR_UNKNOWN_TOPIC_OR_PARTITION);
     }

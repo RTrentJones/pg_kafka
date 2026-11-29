@@ -12,8 +12,8 @@ use super::{internal, internal_unless, select_cached, PostgresStore, INT4OID, IN
 use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::messages::Record;
 use crate::kafka::storage::{
-    decode_headers_json, encode_headers_json, record_fetch_bytes, FetchedMessage, FetchedRecords,
-    IsolationLevel, PartitionBounds, MAX_TIMESTAMP,
+    decode_headers_json, encode_headers_json, record_fetch_bytes, DeletedRecords, FetchedMessage,
+    FetchedRecords, IsolationLevel, PartitionBounds, MAX_TIMESTAMP,
 };
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiTupleTable};
@@ -741,7 +741,7 @@ impl PostgresStore {
         topic_id: i32,
         partition_id: i32,
         before_offset: i64,
-    ) -> Result<i64> {
+    ) -> Result<DeletedRecords> {
         crate::pg_debug!(
             "PostgresStore::delete_records_before: topic_id={topic_id}, partition_id={partition_id}, before_offset={before_offset}"
         );
@@ -754,22 +754,29 @@ impl PostgresStore {
             )?;
 
             // Persist the advanced log start, so a partition emptied by the delete still
-            // reports it (ListOffsets EARLIEST, Fetch log_start_offset) instead of 0.
-            // GREATEST keeps it monotonic; next_offset is untouched.
-            client.update(
-                "INSERT INTO kafka.partition_offsets (topic_id, partition_id, next_offset,
-                                                      log_start_offset)
-                 VALUES ($1, $2, $3, $3)
-                 ON CONFLICT (topic_id, partition_id) DO UPDATE
-                     SET log_start_offset = GREATEST(kafka.partition_offsets.log_start_offset,
-                                                     EXCLUDED.log_start_offset)",
-                None,
-                &[topic_id.into(), partition_id.into(), before_offset.into()],
-            )?;
+            // reports it (ListOffsets EARLIEST, Fetch log_start_offset) instead of 0. Only
+            // a higher start is written (it stays monotonic; next_offset is untouched), and
+            // the row comes back only when it moved: a missing counter row means a start
+            // of 0. The conflicting row is locked either way, as before.
+            let moved = !client
+                .update(
+                    "INSERT INTO kafka.partition_offsets (topic_id, partition_id, next_offset,
+                                                          log_start_offset)
+                     VALUES ($1, $2, $3, $3)
+                     ON CONFLICT (topic_id, partition_id) DO UPDATE
+                         SET log_start_offset = EXCLUDED.log_start_offset
+                         WHERE kafka.partition_offsets.log_start_offset
+                               < EXCLUDED.log_start_offset
+                     RETURNING log_start_offset",
+                    None,
+                    &[topic_id.into(), partition_id.into(), before_offset.into()],
+                )?
+                .is_empty()
+                && before_offset > 0;
 
             // The new log start: the persisted one, or the earliest remaining row if it
             // sits above it (Kafka's DeleteRecords low watermark).
-            Ok(client
+            let low_watermark = client
                 .select(
                     "SELECT GREATEST(
                          po.log_start_offset,
@@ -786,7 +793,11 @@ impl PostgresStore {
                 )?
                 .first()
                 .get_by_name("low_watermark")?
-                .unwrap_or(before_offset))
+                .unwrap_or(before_offset);
+            Ok(DeletedRecords {
+                low_watermark,
+                log_start_moved: moved,
+            })
         })
         .map_err(internal("delete_records_before"))
     }

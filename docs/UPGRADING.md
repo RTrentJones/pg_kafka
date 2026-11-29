@@ -134,6 +134,17 @@ changes matter for a database whose 0.1.0 schema an earlier build created:
 
   Each rewrites its table and indexes under ACCESS EXCLUSIVE (offset commits and fetches
   wait meanwhile).
+- `kafka.txn_partitions.written` and the worker's UPDATE on `kafka.txn_partitions`: a
+  transactional Produce flags the partitions it writes, and a transaction end wakes only
+  those partitions' read_committed long polls. Without the column every transactional
+  Produce fails. Run, as the extension owner (an open transaction's partitions then count
+  as written, so its end wakes them all, as before):
+
+  ```sql
+  ALTER TABLE kafka.txn_partitions ADD COLUMN written BOOLEAN NOT NULL DEFAULT false;
+  UPDATE kafka.txn_partitions SET written = true;
+  GRANT UPDATE ON kafka.txn_partitions TO pgkafka_worker;
+  ```
 
 Re-creating the extension (`DROP EXTENSION pg_kafka CASCADE; CREATE EXTENSION pg_kafka`,
 which deletes its data) applies every such change at once. A 0.0.0 schema upgraded with

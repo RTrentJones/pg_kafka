@@ -25,6 +25,7 @@ pub use admin::{
 };
 pub use configs::{
     handle_delete_records, handle_describe_configs, handle_incremental_alter_configs,
+    LogStartsMoved,
 };
 pub use consumer::{handle_offset_commit, handle_offset_fetch};
 pub use coordinator::{

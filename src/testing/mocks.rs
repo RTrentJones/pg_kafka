@@ -11,7 +11,7 @@ mod store {
     use crate::kafka::error::Result;
     use crate::kafka::messages::Record;
     use crate::kafka::storage::{
-        CommittedOffset, FetchedMessage, FetchedRecords, IsolationLevel, LogStore,
+        CommittedOffset, DeletedRecords, FetchedMessage, FetchedRecords, IsolationLevel, LogStore,
         MaintenanceStore, OffsetStore, ProducerBatch, ProducerStore, SequenceCheck, TopicMetadata,
         TopicStore, TransactionState, TransactionStore, TransactionalProducer, TxnPartitions,
     };
@@ -68,7 +68,7 @@ mod store {
                 partition_id: i32,
                 timestamp_ms: i64,
             ) -> Result<Option<(i64, i64)>>;
-            fn delete_records_before(&self, topic_id: i32, partition_id: i32, before_offset: i64) -> Result<i64>;
+            fn delete_records_before(&self, topic_id: i32, partition_id: i32, before_offset: i64) -> Result<DeletedRecords>;
         }
 
         impl OffsetStore for KafkaStore {

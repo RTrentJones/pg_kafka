@@ -244,7 +244,7 @@ macro_rules! delegate_log_store {
             topic_id: i32,
             partition_id: i32,
             before_offset: i64,
-        ) -> $crate::kafka::error::Result<i64> {
+        ) -> $crate::kafka::error::Result<$crate::kafka::storage::DeletedRecords> {
             $via::delete_records_before(topic_id, partition_id, before_offset)
         }
     };
@@ -340,7 +340,7 @@ macro_rules! delegate_log_store {
             topic_id: i32,
             partition_id: i32,
             before_offset: i64,
-        ) -> $crate::kafka::error::Result<i64> {
+        ) -> $crate::kafka::error::Result<$crate::kafka::storage::DeletedRecords> {
             $via::delete_records_before(&self.$field, topic_id, partition_id, before_offset)
         }
     };

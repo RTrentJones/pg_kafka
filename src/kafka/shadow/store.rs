@@ -53,9 +53,9 @@ use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::messages::Record;
 use crate::kafka::storage::{
     delegate_maintenance_store, delegate_offset_store, delegate_producer_store,
-    delegate_topic_store, FetchedMessage, FetchedRecords, IsolationLevel, KafkaStore, LogStore,
-    MaintenanceStore, OffsetStore, ProducerStore, TopicStore, TransactionState, TransactionStore,
-    TxnPartitions,
+    delegate_topic_store, DeletedRecords, FetchedMessage, FetchedRecords, IsolationLevel,
+    KafkaStore, LogStore, MaintenanceStore, OffsetStore, ProducerStore, TopicStore,
+    TransactionState, TransactionStore, TxnPartitions,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1182,7 +1182,7 @@ impl<S: KafkaStore, D: ShadowDb> LogStore for ShadowStore<S, D> {
         topic_id: i32,
         partition_id: i32,
         before_offset: i64,
-    ) -> Result<i64> {
+    ) -> Result<DeletedRecords> {
         self.inner
             .delete_records_before(topic_id, partition_id, before_offset)
     }

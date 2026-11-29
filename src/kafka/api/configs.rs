@@ -116,29 +116,31 @@ impl KafkaApi for DeleteRecordsApi {
 
     fn handle(request: Self::Request, call: Call<Self>, env: &ApiEnv<'_>) -> RequestOutcome {
         call.run(request, |r, _| {
-            handlers::handle_delete_records(&env.ctx, r.topics)
-                .inspect(|response| emit_log_start_notifications(response, env.notify_tx))
+            handlers::handle_delete_records(&env.ctx, r.topics).map(|(response, moved)| {
+                emit_log_start_notifications(moved, env.notify_tx);
+                response
+            })
         })
     }
 }
 
 /// Wake the long polls of every partition DeleteRecords moved the log start of: one fetching
 /// from below the new start is answered OFFSET_OUT_OF_RANGE now rather than at its deadline.
-/// One notification per partition answered without error, O(the response).
+/// A partition whose start stayed is not named: nothing a Fetch of it reads changed, and a
+/// wake-up would only make each of its long polls re-read every partition it watches. One
+/// notification per moved partition, at most one per distinct partition of the request.
 fn emit_log_start_notifications(
-    response: &DeleteRecordsResponse,
+    moved: handlers::LogStartsMoved,
     notify_tx: &crossbeam_channel::Sender<InternalNotification>,
 ) {
-    for topic in &response.topics {
-        for partition in topic.partitions.iter().filter(|p| p.error_code == 0) {
-            send_best_effort(
-                notify_tx,
-                InternalNotification::LogStartMoved {
-                    topic_name: topic.name.0.to_string(),
-                    partition_id: partition.partition_index,
-                },
-            );
-        }
+    for (topic_name, partition_id) in moved {
+        send_best_effort(
+            notify_tx,
+            InternalNotification::LogStartMoved {
+                topic_name,
+                partition_id,
+            },
+        );
     }
 }
 
@@ -320,23 +322,12 @@ impl KafkaApi for IncrementalAlterConfigsApi {
 mod tests {
     use super::*;
 
-    fn partition(index: i32, error_code: i16) -> DeleteRecordsPartitionResult {
-        let mut partition = DeleteRecordsPartitionResult::default();
-        partition.partition_index = index;
-        partition.error_code = error_code;
-        partition
-    }
-
+    /// One LogStartMoved per partition the handler found moved, and nothing else.
     #[test]
-    fn only_partitions_answered_without_error_notify() {
-        let mut topic = DeleteRecordsTopicResult::default();
-        topic.name = TopicName("t".to_string().into());
-        topic.partitions = vec![partition(0, 0), partition(1, 1), partition(2, 0)];
-        let mut response = DeleteRecordsResponse::default();
-        response.topics = vec![topic];
+    fn only_moved_partitions_notify() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        emit_log_start_notifications(&response, &tx);
-        let moved: Vec<(String, i32)> = rx
+        emit_log_start_notifications(vec![("t".to_string(), 0), ("t".to_string(), 2)], &tx);
+        let named: Vec<(String, i32)> = rx
             .try_iter()
             .map(|n| match n {
                 InternalNotification::LogStartMoved {
@@ -346,6 +337,11 @@ mod tests {
                 other => panic!("unexpected notification {other:?}"),
             })
             .collect();
-        assert_eq!(moved, [("t".to_string(), 0), ("t".to_string(), 2)]);
+        assert_eq!(named, [("t".to_string(), 0), ("t".to_string(), 2)]);
+        emit_log_start_notifications(Vec::new(), &tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "no moved partition, no notification"
+        );
     }
 }

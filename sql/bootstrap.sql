@@ -983,6 +983,9 @@ CREATE TABLE kafka.txn_partitions (
         REFERENCES kafka.transactions (transactional_id) ON DELETE CASCADE,
     topic_id INT NOT NULL REFERENCES kafka.topics (id) ON DELETE CASCADE,
     partition_id INT NOT NULL CHECK (partition_id >= 0),
+    -- Set by the transaction's first record written to the partition: only those
+    -- partitions' read_committed long polls are woken when the transaction ends.
+    written BOOLEAN NOT NULL DEFAULT false,
     PRIMARY KEY (transactional_id, topic_id, partition_id)
 );
 
@@ -992,8 +995,9 @@ CREATE TABLE kafka.txn_partitions (
 CREATE INDEX idx_txn_partitions_topic ON kafka.txn_partitions(topic_id);
 
 GRANT SELECT ON kafka.txn_partitions TO pgkafka_reader;
-GRANT SELECT, INSERT, DELETE ON kafka.txn_partitions TO pgkafka_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_partitions TO pgkafka_worker;
 COMMENT ON TABLE kafka.txn_partitions IS 'Partitions added (AddPartitionsToTxn) to the open transaction of each transactional id.';
+COMMENT ON COLUMN kafka.txn_partitions.written IS 'Whether the transaction has written a record to the partition; a transaction end wakes only those partitions'' long polls.';
 
 -- Consumer groups added (AddOffsetsToTxn) to the open transaction of a transactional id.
 -- A TxnOffsetCommit for any other group is refused with INVALID_TXN_STATE, as in Kafka.

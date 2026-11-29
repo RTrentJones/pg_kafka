@@ -209,6 +209,18 @@ impl IsolationLevel {
     }
 }
 
+/// What a DeleteRecords of one partition did ([`LogStore::delete_records_before`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletedRecords {
+    /// The partition's new low watermark (earliest remaining offset, or the high watermark
+    /// when the partition is now empty).
+    pub low_watermark: i64,
+    /// Whether the durable log start moved: only then can a Fetch of the partition read
+    /// differently (an offset below it is now out of range), so only then are its long
+    /// polls woken.
+    pub log_start_moved: bool,
+}
+
 /// Offset bounds of one partition, as reported in a Fetch response
 /// (see [`LogStore::get_partition_bounds`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -558,14 +570,13 @@ pub trait LogStore {
     ///   clamped/validated it against the high watermark
     ///
     /// # Returns
-    /// The partition's new log start offset (earliest remaining offset, or the
-    /// high watermark when the partition is now empty)
+    /// The partition's new low watermark and whether its durable log start moved
     fn delete_records_before(
         &self,
         topic_id: i32,
         partition_id: i32,
         before_offset: i64,
-    ) -> Result<i64>;
+    ) -> Result<DeletedRecords>;
 }
 
 /// Committed consumer-group offsets.
@@ -936,13 +947,15 @@ pub trait TransactionStore {
     /// Current transaction state, or None if transactional_id not found
     fn get_transaction_state(&self, transactional_id: &str) -> Result<Option<TransactionState>>;
 
-    /// The partitions added (AddPartitionsToTxn) to the transactional id's open or last
-    /// transaction, by topic name: the partitions whose last stable offset its end can
-    /// move, so the read_committed long polls to wake when it ends (Kafka writes its
-    /// markers to exactly these). The registry is cleared only when the next transaction
-    /// begins or InitProducerId fences it, so it still holds them right after a commit
-    /// or abort. Cost: one index range read of the id's `kafka.txn_partitions` rows, so
-    /// O(partitions the client added, plus their topic names' bytes) time and memory.
+    /// The partitions of the transactional id's open or last transaction that it wrote a
+    /// record to, by topic name: the partitions whose last stable offset its end can move,
+    /// so the read_committed long polls to wake when it ends. A partition it only added
+    /// (AddPartitionsToTxn) holds none of its records, so its end changes nothing a Fetch
+    /// reads there (pg_kafka writes no transaction markers) and is not named. The registry
+    /// is cleared only when the next transaction begins or InitProducerId fences it, so it
+    /// still holds them right after a commit or abort. Cost: one index range read of the
+    /// id's `kafka.txn_partitions` rows, so O(partitions the client added, plus their topic
+    /// names' bytes) time and O(partitions written) memory.
     fn transaction_partitions(&self, transactional_id: &str) -> Result<TxnPartitions>;
 }
 
