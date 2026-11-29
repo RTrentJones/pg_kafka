@@ -482,7 +482,7 @@ gucs! {
     /// How long a sync-mode shadow produce response waits for the external ack.
     int SHADOW_SYNC_TIMEOUT_MS = DEFAULT_SHADOW_SYNC_TIMEOUT_MS => c"pg_kafka.shadow_sync_timeout_ms" {
         short: c"How long a sync-mode shadow produce response waits for the external ack (milliseconds)",
-        long: c"The response of a produce to a sync_mode = 'sync' topic is released when its records are delivered to the external cluster or after this long (the record stays in the outbox and is retried). Only that response waits, never the worker. 0 = do not hold sync responses. Default: 5000. Reloadable with pg_reload_conf().",
+        long: c"The response of a produce to a sync_mode = 'sync' topic is released when its records are delivered to the external cluster or after this long (the record stays in the outbox and is retried). Only that response waits, never the worker. 0 = do not hold sync responses; nor are they held while pg_kafka.shadow_bootstrap_servers is empty (nothing forwards them then). Default: 5000. Reloadable with pg_reload_conf().",
         context: Sighup,
         range: (MIN_SHADOW_SYNC_TIMEOUT_MS, MAX_SHADOW_SYNC_TIMEOUT_MS),
     }

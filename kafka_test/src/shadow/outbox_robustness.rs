@@ -1249,6 +1249,91 @@ pub async fn test_shadow_unconfigured_broker_does_not_spin_the_worker() -> TestR
     Ok(())
 }
 
+/// A Produce to a sync-mode topic while `pg_kafka.shadow_bootstrap_servers` is empty is acked
+/// at once: nothing can forward its records (the outbox keeps them until a broker is
+/// configured), so its response is not held for `pg_kafka.shadow_sync_timeout_ms` (which
+/// cost every such Produce the whole timeout).
+pub async fn test_shadow_sync_produce_without_a_broker_is_not_held() -> TestResult {
+    const RECORDS: usize = 5;
+    const SYNC_TIMEOUT_MS: u64 = 3_000;
+    println!("=== Test: a sync Produce without an external broker is not held ===\n");
+    let ctx = TestContext::new().await?;
+    let topic = ctx.unique_topic("shadow-sync-unconfigured").await;
+    verify_external_kafka_ready().await?;
+    enable_shadow_mode(
+        ctx.db(),
+        &topic,
+        &config(ShadowMode::Shadow, SyncMode::Sync),
+    )
+    .await?;
+    let topic_id = topic_id(ctx.db(), &topic).await?;
+    let db = create_db_client().await?;
+
+    let result = async {
+        println!(
+            "Step 1: shadow_bootstrap_servers = '', shadow_sync_timeout_ms = {SYNC_TIMEOUT_MS}..."
+        );
+        alter_system(
+            &db,
+            &format!("ALTER SYSTEM SET pg_kafka.shadow_sync_timeout_ms = {SYNC_TIMEOUT_MS}"),
+        )
+        .await?;
+        alter_system(
+            &db,
+            "ALTER SYSTEM SET pg_kafka.shadow_bootstrap_servers = ''",
+        )
+        .await?;
+
+        println!("Step 2: produce {RECORDS} records one at a time...");
+        let producer = create_producer()?;
+        let mut slowest = Duration::ZERO;
+        for i in 0..RECORDS {
+            let key = format!("k{i}");
+            let started = Instant::now();
+            producer
+                .send(
+                    FutureRecord::to(&topic).key(key.as_bytes()).payload("v"),
+                    Duration::from_secs(30),
+                )
+                .await
+                .map_err(|(e, _)| e)?;
+            slowest = slowest.max(started.elapsed());
+        }
+        println!("  slowest ack: {slowest:?}");
+        // Errors, not panics: the cleanup below must still restore the GUCs.
+        if slowest >= Duration::from_millis(SYNC_TIMEOUT_MS / 2) {
+            return Err(format!(
+                "a sync Produce without a configured broker took {slowest:?} \
+                 (shadow_sync_timeout_ms {SYNC_TIMEOUT_MS})"
+            )
+            .into());
+        }
+        let rows = undelivered(ctx.db(), topic_id).await?;
+        if rows != i64::try_from(RECORDS)? {
+            return Err(format!("{rows} pending outbox rows, expected one per record").into());
+        }
+
+        println!("Step 3: configure the broker again; the rows go out...");
+        restore_bootstrap_servers(&db).await?;
+        let took = drained_within(ctx.db(), topic_id, Duration::from_secs(30)).await?;
+        println!("  {RECORDS} rows forwarded in {took:?}");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await
+    .map_err(|e| e.to_string());
+
+    if let Err(e) = restore_bootstrap_servers(&db).await {
+        eprintln!("⚠️  cleanup: failed to restore pg_kafka.shadow_bootstrap_servers: {e}");
+    }
+    if let Err(e) = alter_system(&db, "ALTER SYSTEM RESET pg_kafka.shadow_sync_timeout_ms").await {
+        eprintln!("⚠️  cleanup: failed to reset pg_kafka.shadow_sync_timeout_ms: {e}");
+    }
+    ctx.cleanup().await?;
+    result?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
 /// Rows of a topic some claim has taken (`forwarded_at` is set by the claim).
 async fn claimed(db: &Client, topic_id: i32) -> Result<i64, Box<dyn std::error::Error>> {
     Ok(db
