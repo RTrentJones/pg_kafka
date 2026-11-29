@@ -216,10 +216,11 @@ jobs:
 
       - name: Generated test counts are current (docs/TEST_STRATEGY.md)
         if: matrix.pg == 14
-        # Lists the unit and property test binaries the steps above built (the same features
-        # and the same empty RUSTFLAGS, so nothing is rebuilt) and the kafka_test artifact.
+        # Lists the unit and property test binaries the steps above built (--build: through
+        # cargo, with the same features and the same empty RUSTFLAGS, so nothing is rebuilt)
+        # and the kafka_test artifact ($KAFKA_TEST_BIN).
         timeout-minutes: 5
-        run: python3 scripts/gen-docs.py --check --only tests
+        run: python3 scripts/gen-docs.py --check --only tests --build
         env:
           GEN_DOCS_FEATURES: ${{ env.FEATURES }}
           RUSTFLAGS: ""

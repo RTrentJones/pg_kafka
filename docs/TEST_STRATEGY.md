@@ -9,7 +9,7 @@
 
 **This section is the one place the repository states test counts.** Other docs
 (`README.md`, `CLAUDE.md`, `docs/*`) link here instead of repeating numbers. The numbers below
-are generated (`scripts/gen-docs.py --write --only tests`) and CI fails when they are stale, so
+are generated (`scripts/gen-docs.py --write --only tests --build`) and CI fails when they are stale, so
 they match the commit they are in.
 
 | Suite | Count | Coverage |

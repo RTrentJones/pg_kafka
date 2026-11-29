@@ -67,7 +67,11 @@ cargo pgrx start pg14 / stop pg14 / status pg14
 cd kafka_test && cargo run --release                 # E2E suite against the running extension
 scripts/ci-pg.sh start <dir>                         # a throwaway cluster, the way CI runs one
 scripts/check-upgrade.sh                             # 0.0.0 -> current upgrade equals a fresh install
-python3 scripts/gen-docs.py --check                  # generated doc regions are current
+python3 scripts/gen-docs.py --check --build          # generated doc regions are current; without
+                                                     # --only it needs a running server (GUCs) and
+                                                     # builds the test binaries (--build, into
+                                                     # $CARGO_TARGET_DIR; or set UNIT_TEST_BIN,
+                                                     # PROPERTY_TEST_BIN, KAFKA_TEST_BIN)
 ```
 
 `cargo pgrx test` is not used: the extension's `PGC_POSTMASTER` GUCs need
@@ -77,7 +81,8 @@ covered by the E2E suite instead (`docs/PGRX_TESTING_GUIDE.md`).
 
 Generated doc regions (between `gen:` marker comments): the `api-*` ones are owned by the unit test
 `kafka::api::docs::generated_api_docs` (rerun with `PG_KAFKA_UPDATE_DOCS=1` to rewrite them), the
-`guc-*` and `tests-*` ones by `scripts/gen-docs.py` (`--write`, needs a running server for GUCs).
+`guc-*` and `tests-*` ones by `scripts/gen-docs.py` (`--write`; GUCs need a running server, tests
+the test binaries: the `*_BIN` variables, or `--build`, without which it refuses to start a build).
 
 ## Code Coverage and the QA-1 Rule
 
