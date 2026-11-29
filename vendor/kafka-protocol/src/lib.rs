@@ -1,3 +1,8 @@
+// Vendored (see Cargo.toml): upstream's warnings are not this repository's to fix. Cargo
+// caps the lints of registry and git dependencies with --cap-lints; a path dependency is
+// not capped, and a `-D warnings` in RUSTFLAGS overrides the [lints] table, so the crate
+// attribute (which overrides command-line lint levels) does it here.
+#![allow(warnings)]
 //! Implementation of [the Kafka wire protocol](https://kafka.apache.org/protocol.html) in Rust.
 //!
 //! This library follows the approach of the Kafka project and generates the protocol through

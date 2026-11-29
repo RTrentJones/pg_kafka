@@ -62,6 +62,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 # Vendored code is not linted here (as cargo caps the lints of registry and git dependencies):
-# its warnings are upstream's.
+# its warnings are upstream's. RUSTFLAGS="-D warnings" overrides this table, so src/lib.rs
+# also carries #![allow(warnings)].
 [lints.rust]
 warnings = "allow"
