@@ -962,7 +962,8 @@ pub fn handle_list_groups(
 /// The groups are listed in the byte order of their ids: the groups the coordinator holds, and
 /// the groups known only by their offsets (committed, or pending in an open transaction) as
 /// Empty "consumer" groups (see [`describe_unheld_group`]), so `kafka-consumer-groups --list`
-/// keeps showing them after a worker restart. Group ids are client strings of up to 32 KB and
+/// keeps showing them after a worker restart. Group ids are client strings of up to 32,767
+/// bytes (the request decoder refuses a longer string at every version, as Kafka does) and
 /// the offset-only groups are bounded only by the database, so the list is cut where its
 /// entries ([`listed_group_bytes`]) would take the response past `max_bytes`; the first group
 /// is always listed. ListGroups has no per-group error, and an error code would make the Java

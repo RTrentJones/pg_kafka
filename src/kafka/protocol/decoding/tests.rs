@@ -1286,3 +1286,128 @@ fn test_parse_txn_offset_commit_request() {
 }
 
 mod decode_limits;
+
+// ========== Strings longer than Kafka reads ==========
+
+mod long_strings {
+    use super::*;
+    use kafka_protocol::protocol::types::{StringTooLong, MAX_STRING_LENGTH};
+    use kafka_protocol::protocol::Decodable;
+
+    /// A DescribeGroups v5 (flexible) of one group id of `len` bytes.
+    fn describe(len: usize) -> BytesMut {
+        let mut request = DescribeGroupsRequest::default();
+        request.groups = vec![GroupId(StrBytes::from_string("g".repeat(len)))];
+        let mut buf = BytesMut::new();
+        request.encode(&mut buf, 5).unwrap();
+        buf
+    }
+
+    /// What a decode error says about the string cap.
+    fn too_long(e: &anyhow::Error) -> Option<StringTooLong> {
+        e.downcast_ref::<StringTooLong>().copied()
+    }
+
+    /// The vendored decoder reads a compact string of 32,767 bytes (a list entry, a nullable
+    /// one) and refuses one byte more with [`StringTooLong`], from its length alone.
+    #[test]
+    fn test_compact_strings_are_capped_at_kafkas_limit() {
+        assert_eq!(MAX_STRING_LENGTH, 0x7fff);
+        let decoded = DescribeGroupsRequest::decode(&mut describe(MAX_STRING_LENGTH), 5).unwrap();
+        assert_eq!(decoded.groups[0].len(), MAX_STRING_LENGTH);
+        let e = DescribeGroupsRequest::decode(&mut describe(MAX_STRING_LENGTH + 1), 5).unwrap_err();
+        assert_eq!(too_long(&e), Some(StringTooLong { length: 32_768 }));
+
+        let mut init = InitProducerIdRequest::default();
+        init.transactional_id = Some(TransactionalId(StrBytes::from_string(
+            "t".repeat(MAX_STRING_LENGTH + 1),
+        )));
+        let mut buf = BytesMut::new();
+        init.encode(&mut buf, 4).unwrap();
+        let e = InitProducerIdRequest::decode(&mut buf, 4).unwrap_err();
+        assert_eq!(too_long(&e), Some(StringTooLong { length: 32_768 }));
+
+        // A length of u32::MAX - 1 bytes with nothing after it: refused for its length, not
+        // read (and not reported as a truncated body).
+        let mut huge = BytesMut::new();
+        huge.put_u8(2); // compact array of one entry
+        huge.put_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // varint u32::MAX
+        let e = DescribeGroupsRequest::decode(&mut huge, 5).unwrap_err();
+        assert_eq!(
+            too_long(&e),
+            Some(StringTooLong {
+                length: u64::from(u32::MAX - 1)
+            })
+        );
+    }
+
+    /// Every string field of every generated message is decoded through `types::String`
+    /// (an `i16` length, at most 32,767 bytes) or `types::CompactString` (capped above), so
+    /// the cap covers every field of every API and version, nested and tagged fields
+    /// included: no generated decoder builds a string from bytes itself. The only raw byte
+    /// reads are unknown tagged fields, kept as bytes.
+    #[test]
+    fn test_generated_messages_decode_strings_only_through_the_capped_decoders() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor/kafka-protocol/src/messages");
+        let mut files = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            files += 1;
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in source.lines().enumerate() {
+                let line = line.trim();
+                // A default value (`StrBytes::from_static_str("")`) builds no decoded string.
+                let builds_string = line.contains("from_utf8")
+                    || (line.contains("StrBytes::") && !line.contains("StrBytes::from_static_str"));
+                let raw_read = line.contains("try_get_bytes")
+                    && !line.starts_with("let unknown_value = buf.try_get_bytes(");
+                assert!(
+                    !builds_string && !raw_read,
+                    "{}:{}: {line}",
+                    path.display(),
+                    n + 1
+                );
+            }
+        }
+        assert!(files > 100, "read {files} message files");
+    }
+
+    /// A request carrying a string over 32,767 bytes (a JoinGroup v7 group id) is refused
+    /// unanswered: the connection closes, as Kafka 3.7 closes it. One of 32,767 bytes
+    /// decodes.
+    #[test]
+    fn test_a_request_with_a_longer_string_closes_the_connection() {
+        let join = |len: usize| {
+            let mut request = JoinGroupRequest::default();
+            request.group_id = GroupId(StrBytes::from_string("g".repeat(len)));
+            request.session_timeout_ms = 30_000;
+            request.rebalance_timeout_ms = 30_000;
+            request.protocol_type = str("consumer");
+            let mut protocol = join_group_request::JoinGroupRequestProtocol::default();
+            protocol.name = str("range");
+            protocol.metadata = Bytes::from_static(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+            request.protocols.push(protocol);
+            request
+        };
+        let (tx, mut rx) = channel();
+        let refused = parse_request(frame(&join(MAX_STRING_LENGTH + 1), 7, 1), tx);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(rx.try_recv().is_err(), "nothing is answered");
+
+        let data = expect_body!(decode(&join(MAX_STRING_LENGTH), 7), JoinGroup);
+        assert_eq!(data.group_id.len(), MAX_STRING_LENGTH);
+
+        // A transactional id at InitProducerId v4 (a nullable compact string) likewise.
+        let mut init = InitProducerIdRequest::default();
+        init.transactional_id = Some(TransactionalId(StrBytes::from_string(
+            "t".repeat(MAX_STRING_LENGTH + 1),
+        )));
+        let (tx, mut rx) = channel();
+        assert!(parse_request(frame(&init, 4, 2), tx).is_err());
+        assert!(rx.try_recv().is_err(), "nothing is answered");
+    }
+}

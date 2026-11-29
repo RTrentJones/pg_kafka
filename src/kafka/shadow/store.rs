@@ -53,9 +53,9 @@ use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::messages::Record;
 use crate::kafka::storage::{
     delegate_maintenance_store, delegate_offset_store, delegate_producer_store,
-    delegate_topic_store, FetchedMessage, FetchedRecords, IsolationLevel, KafkaStore, LogStore,
-    MaintenanceStore, OffsetStore, ProducerStore, TopicStore, TransactionState, TransactionStore,
-    TxnPartitions,
+    delegate_topic_store, DeletedRecords, FetchedMessage, FetchedRecords, IsolationLevel,
+    KafkaStore, LogStore, MaintenanceStore, OffsetStore, ProducerStore, TopicStore,
+    TransactionState, TransactionStore, TxnPartitions,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -521,8 +521,13 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         // Sync topics: the response waits for these rows (see
         // `take_sync_holds`). Nothing leaves for the external broker while the
         // request can still roll back: the poll claims the rows only after the
-        // commit.
-        if config.sync_mode == SyncMode::Sync && settings.sync_timeout_ms > 0 {
+        // commit. Without an external broker configured nothing claims them (see
+        // `poll_and_forward_outbox`), so a hold would only delay the response by the whole
+        // sync timeout: the rows wait in the outbox, unheld, until a broker is configured.
+        if config.sync_mode == SyncMode::Sync
+            && settings.sync_timeout_ms > 0
+            && self.db.forwarding_configured()
+        {
             let xid = self.db.current_transaction_id();
             let slot = self.current_slot.load(Ordering::Relaxed);
             let mut queue = lock(&self.sync_pending);
@@ -1182,7 +1187,7 @@ impl<S: KafkaStore, D: ShadowDb> LogStore for ShadowStore<S, D> {
         topic_id: i32,
         partition_id: i32,
         before_offset: i64,
-    ) -> Result<i64> {
+    ) -> Result<DeletedRecords> {
         self.inner
             .delete_records_before(topic_id, partition_id, before_offset)
     }

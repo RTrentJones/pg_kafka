@@ -441,6 +441,13 @@ fn crc32c(data: &[u8]) -> u32 {
 /// each partition's own `partition_max_bytes`. `whole_first_record` returns the first record
 /// of the first partition with data even when it is larger than both (KIP-74); without it
 /// no record past the limits is returned.
+///
+/// A negative `max_bytes` is answered as Kafka 3.7 answers it (`ReplicaManager.readFromLog`
+/// reads each partition with the limit left, `max(0, limit - bytes read)` after it): the first
+/// partition of a known topic, in request order, is read with the negative limit, which
+/// `LogSegment.read` refuses when there is anything to read (UNKNOWN_SERVER_ERROR, no bounds,
+/// no records), and every later one with a limit of 0. A partition of an unknown topic is
+/// answered before the read and takes no turn.
 pub fn handle_fetch_with_max_bytes(
     ctx: &HandlerContext,
     topic_data: Vec<TopicFetchData>,
@@ -452,7 +459,7 @@ pub fn handle_fetch_with_max_bytes(
     // Without `whole_first_record` every partition is read as if an earlier one had
     // returned records: nothing past its limits is returned.
     let mut budget = FetchBudget {
-        remaining: i64::from(max_bytes.max(0)),
+        remaining: i64::from(max_bytes),
         returned_any: !whole_first_record,
     };
     let settings = FetchSettings {
@@ -485,7 +492,10 @@ pub fn handle_fetch_with_max_bytes(
                 requested
                     .iter()
                     .map(|partition| {
-                        fetch_partition(store, topic, partition, settings, &mut budget)
+                        let data = fetch_partition(store, topic, partition, settings, &mut budget);
+                        // Only the first partition read sees a negative limit.
+                        budget.remaining = budget.remaining.max(0);
+                        data
                     })
                     .collect()
             }
@@ -579,10 +589,12 @@ fn fetch_partition(
         return offset_out_of_range(partition_id);
     }
 
-    // Kafka 3.7 refuses a negative partition_max_bytes once it reads the log
-    // (LogSegment.read's IllegalArgumentException): UNKNOWN_SERVER_ERROR, no bounds and no
-    // records. At or past the readable end it reads nothing and answers as for any limit.
-    if partition_fetch.partition_max_bytes < 0
+    // Kafka 3.7 refuses a negative limit once it reads the log (LogSegment.read's
+    // IllegalArgumentException): UNKNOWN_SERVER_ERROR, no bounds and no records. The limit is
+    // the smaller of partition_max_bytes and what is left of max_bytes, which is negative
+    // only for the first partition of a request with a negative max_bytes. At or past the
+    // readable end it reads nothing and answers as for any limit.
+    if (partition_fetch.partition_max_bytes < 0 || budget.remaining < 0)
         && fetch_offset < readable_end(&bounds, isolation_level)
     {
         return outside_log(partition_id, ERROR_UNKNOWN_SERVER_ERROR);
@@ -1613,6 +1625,71 @@ mod tests {
             assert_eq!(parts[1].high_watermark, 3);
             assert!(parts[1].records.as_ref().unwrap().is_empty());
         }
+    }
+
+    /// A negative request-level max_bytes is answered as Kafka 3.7 answers it: the first
+    /// partition, with records to read, UNKNOWN_SERVER_ERROR without being read; after it the
+    /// limit is 0, so the next partition returns its first record only (KIP-74). A first
+    /// partition fetched at its end reads nothing and answers its bounds, and the limit is
+    /// then 0 as well.
+    #[test]
+    fn a_negative_max_bytes_is_unknown_server_error_for_the_first_partition() {
+        for max_bytes in [-1, i32::MIN] {
+            let mut mock = mock_with_two_partitions();
+            mock.expect_fetch_records_with_isolation()
+                .times(1)
+                .withf(|_, partition, _, limit, first, _| *partition == 1 && *limit == 0 && *first)
+                .returning(|_, _, _, _, _, _| Ok(vec![msg(0, 100), msg(1, 100)].into()));
+            let env = TestEnv::new();
+            let ctx = env.ctx(&mock);
+            let response = handle_fetch_with_max_bytes(
+                &ctx,
+                two_partition_request(),
+                IsolationLevel::ReadUncommitted,
+                max_bytes,
+                true,
+            )
+            .unwrap();
+            let parts = &response.responses[0].partitions;
+            assert_eq!(
+                parts[0].error_code, ERROR_UNKNOWN_SERVER_ERROR,
+                "{max_bytes}"
+            );
+            assert_eq!(
+                (
+                    parts[0].high_watermark,
+                    parts[0].last_stable_offset,
+                    parts[0].log_start_offset
+                ),
+                (-1, -1, -1)
+            );
+            assert!(parts[0].records.as_ref().unwrap().is_empty());
+            assert_eq!(parts[1].error_code, ERROR_NONE);
+            assert!(
+                !parts[1].records.as_ref().unwrap().is_empty(),
+                "the first record"
+            );
+        }
+
+        // Partition 0 at its end: answered as usual, and partition 1 reads with limit 0.
+        let mut mock = mock_with_two_partitions();
+        mock.expect_fetch_records_with_isolation()
+            .times(1)
+            .withf(|_, partition, _, limit, _, _| *partition == 1 && *limit == 0)
+            .returning(|_, _, _, _, _, _| Ok(vec![msg(0, 100)].into()));
+        let env = TestEnv::new();
+        let ctx = env.ctx(&mock);
+        let mut request = two_partition_request();
+        request[0].partitions[0].fetch_offset = 3;
+        let response =
+            handle_fetch_with_max_bytes(&ctx, request, IsolationLevel::ReadCommitted, -1, true)
+                .unwrap();
+        let parts = &response.responses[0].partitions;
+        assert_eq!(
+            (parts[0].error_code, parts[0].high_watermark),
+            (ERROR_NONE, 3)
+        );
+        assert_eq!(parts[1].error_code, ERROR_NONE);
     }
 
     #[test]

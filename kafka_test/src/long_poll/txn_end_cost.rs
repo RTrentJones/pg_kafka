@@ -26,7 +26,7 @@ const TRANSACTIONS: usize = 20;
 
 /// Wait until the long polls' first reads (one Fetch attempt each) have run and the
 /// broker's counter has published them.
-async fn wait_for_first_reads(ctx: &TestContext, before: i64) -> TestResult {
+pub(super) async fn wait_for_first_reads(ctx: &TestContext, before: i64) -> TestResult {
     let started = Instant::now();
     let expected = before + i64::try_from(LONG_POLLS)?;
     while fetches_executed(ctx).await? < expected {

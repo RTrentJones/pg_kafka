@@ -101,7 +101,8 @@ ways:
 
 - privileges the worker role needs: `SELECT, UPDATE, DELETE` on `kafka.messages_default`
   and `UPDATE` on `kafka.txn_partitions` and `kafka.txn_groups` (the retention sweep locks
-  rows of them `FOR UPDATE SKIP LOCKED`, which needs UPDATE). Without them the worker finds
+  rows of them `FOR UPDATE SKIP LOCKED`, which needs UPDATE, and a transactional Produce
+  marks the `kafka.txn_partitions` rows it writes). Without them the worker finds
   `pgkafka_worker` lacking a privilege and keeps the bootstrap superuser, with a WARNING
   such as `pg_kafka.run_as_role 'pgkafka_worker' lacks kafka.messages_default:UPDATE; the
   worker keeps the bootstrap superuser`;
@@ -123,6 +124,11 @@ ways:
   offset row instead of one index entry (seconds per ListGroups, on the DB thread). The
   views `kafka.metrics` and `kafka.consumer_lag` read `consumer_offsets.group_id`, so the
   column cannot change type while they exist.
+- `kafka.txn_partitions.written`: a transactional Produce flags the partitions it writes,
+  and a transaction end wakes only those partitions' read_committed long polls. Without
+  the column every transactional Produce fails. The recipe below adds it with every
+  existing row marked written, so the end of a transaction open during the change wakes
+  all its partitions' long polls, as before.
 
 Re-creating the extension (`DROP EXTENSION pg_kafka CASCADE; CREATE EXTENSION pg_kafka`,
 which deletes its data) applies every change at once and is the way for any schema older
@@ -176,6 +182,10 @@ GRANT EXECUTE ON FUNCTION kafka.ensure_message_partitions(int, int),
 -- The rows the retention sweep locks FOR UPDATE SKIP LOCKED.
 GRANT SELECT, UPDATE, DELETE ON kafka.messages_default TO pgkafka_worker;
 GRANT UPDATE ON kafka.txn_partitions, kafka.txn_groups TO pgkafka_worker;
+-- The partitions a transaction has written (an open transaction's all count as written).
+ALTER TABLE kafka.txn_partitions ADD COLUMN IF NOT EXISTS written BOOLEAN NOT NULL DEFAULT false;
+UPDATE kafka.txn_partitions SET written = true;
+COMMENT ON COLUMN kafka.txn_partitions.written IS 'Whether the transaction has written a record to the partition; a transaction end wakes only those partitions'' long polls.';
 -- group_id in byte order. The views kafka.metrics and kafka.consumer_lag read
 -- consumer_offsets.group_id, so they are dropped first and created again after.
 CREATE TEMP TABLE view_comments ON COMMIT DROP AS

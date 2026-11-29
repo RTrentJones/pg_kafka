@@ -245,6 +245,7 @@ The `shadow` category's tests are listed in `tests()` in `kafka_test/src/shadow/
 | `test_shadow_failed_tick_commit_loses_no_ack` | A failed COMMIT of the tick that applied an ack: the ack is applied again later, the row stays in flight meanwhile, and the record is forwarded once |
 | `test_shadow_stuck_partitions_do_not_throttle_a_backlog` | Partitions whose rows cannot be claimed (orphan pointers, dead letters, rows in flight or backing off) take no share of a claim, and a backlog drains claim after claim |
 | `test_shadow_unconfigured_broker_does_not_spin_the_worker` | With `pg_kafka.shadow_bootstrap_servers` empty the worker does not re-claim the outbox without pause; the rows are forwarded once a broker is configured |
+| `test_shadow_sync_produce_without_a_broker_is_not_held` | `shadow_bootstrap_servers = ''`: a sync-mode Produce is acked at once (not after `shadow_sync_timeout_ms`, 3 s), its outbox rows wait, and they are forwarded once the broker is configured again |
 | `test_shadow_claims_stay_fast_with_a_full_in_flight_window` | The claim's in-flight exclusion is hashed: filling the 8 192-row in-flight window takes well under a second |
 | `test_shadow_claims_stay_fast_behind_a_large_backlog` | A claim's cost does not grow with a 150 000-row backlog (ordered LATERAL probe, not a hash semi join) |
 | `test_shadow_claims_stay_fast_with_a_tiny_work_mem` | The claim raises `work_mem` for itself, so a tiny server `work_mem` does not make it rescan the in-flight list per row |

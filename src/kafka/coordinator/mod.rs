@@ -1761,7 +1761,8 @@ const SHOWN_ID_BYTES: usize = 64;
 
 /// A client string as log lines show it: whole up to [`SHOWN_ID_BYTES`], otherwise its first
 /// bytes up to that many (at a character boundary) and its length. Group and member ids are up
-/// to 32 KB each, and the coordinator logs per request (a refused JoinGroup, a SyncGroup at
+/// to 32,767 bytes each (the request decoder refuses a longer string, as Kafka's readers do),
+/// and the coordinator logs per request (a refused JoinGroup, a SyncGroup at
 /// LOG): whole ids let one client write 32 KB of log per request. O(1).
 pub(crate) fn shown(id: &str) -> Shown<'_> {
     Shown(id)

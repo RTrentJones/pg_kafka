@@ -458,7 +458,8 @@ algorithm; see "Server-side sticky assignment" below)
 - ✅ ListGroups' `states_filter` (v4) matches state names case-sensitively, as Kafka 3.7
   does (`kafka-consumer-groups --state` sends the canonical names).
 - **Deviation:** a ListGroups response is bounded by `pg_kafka.fetch_max_bytes` (Kafka builds
-  the whole list). Group ids are client strings of up to 32 KB, and the groups known only by
+  the whole list). Group ids are client strings of up to 32,767 bytes (a longer string closes
+  the connection, see "Strings over 32,767 bytes"), and the groups known only by
   their offsets are bounded only by the database, so 300 groups of 30 KB ids made a 9 MB
   response and a few hundred thousand of them gigabytes. The groups are listed in the byte
   order of their ids, the first always, while their entries fit; the rest are left out and the
@@ -676,6 +677,14 @@ algorithm; see "Server-side sticky assignment" below)
   the bytes of the record batches as stored, compressed when the producer compressed them,
   so a compressible topic returns fewer records per Fetch than Kafka would, never more
   than the limits
+- ✅ Negative limits follow Kafka 3.7 (checked against a 3.7 broker, Fetch v4 to v11): a
+  partition read with a negative limit answers UNKNOWN_SERVER_ERROR with high watermark,
+  last stable offset and log start -1 and no records when it has records below its readable
+  end (Kafka's `LogSegment.read` refuses the limit), and its bounds when it has none. The
+  limit is the smaller of `partition_max_bytes` and what is left of `max_bytes`, and a
+  negative `max_bytes` is left negative only for the first partition read (of a known topic,
+  in request order): after it the limit is 0, so the next partition with records returns its
+  first record (KIP-74; Kafka its first record batch) and the rest none
 - ✅ Broker-side response cap (`pg_kafka.fetch_max_bytes`, default 55 MiB, Kafka's broker
   `fetch.max.bytes`): a request's `max_bytes` is lowered to it and its `min_bytes` to the
   result, as Kafka 3.7's `KafkaApis.handleFetchRequest` does, so a `max_bytes` of `i32::MAX`
@@ -949,6 +958,7 @@ one and on every requested topic/partition/group/resource it echoes:
 |---------|------------|----------------|
 | Version above the advertised range (kafka-protocol can encode it) | UNSUPPORTED_VERSION (35), in the requested version | whatever the body decodes to at that version |
 | Body that does not decode (garbage, or truncated after the header) | INVALID_REQUEST (42) | none (nothing was decoded) |
+| A string field longer than 32,767 bytes | none: the connection closes, as in Kafka 3.7 | none |
 | Handler returns `Err`, or panics (a Postgres ERROR) | the error's code / UNKNOWN_SERVER_ERROR (-1) | every requested entry |
 | The batch's commit fails | UNKNOWN_SERVER_ERROR (-1) | every requested entry |
 
@@ -956,6 +966,14 @@ A Fetch below v6 cannot carry KAFKA_STORAGE_ERROR (56): wherever a Fetch respons
 it, a v4 or v5 client gets NOT_LEADER_OR_FOLLOWER (6), which it retries after refreshing its
 metadata, as Kafka 3.7's `KafkaApis.handleFetchRequest` down-converts it
 (`ApiSchema::for_version`, applied to every response just before it is encoded).
+
+**Strings over 32,767 bytes.** Kafka 3.7's generated readers refuse any string field longer
+than 0x7fff bytes at every version, and the broker closes the connection. pg_kafka refuses it
+the same way, in the decoder (the vendored kafka-protocol's `CompactString`, which covers
+every string field of every request, nested and tagged ones included; a non-flexible
+version's `i16` length cannot exceed it): group, member, transactional and instance ids,
+protocol names, topic names, metadata and the rest. So no stored or held id is longer than a
+non-flexible response or the Java client can carry.
 
 Remaining deviations: a body that does not decode has no entries to echo, so APIs without
 a top-level error code (Produce, ListOffsets, DescribeGroups, CreateTopics, ...) answer with

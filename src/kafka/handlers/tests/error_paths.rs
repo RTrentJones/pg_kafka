@@ -792,6 +792,7 @@ fn delete_records_topic_lookup_failure_errors_every_partition() {
                 ("ok".to_string(), vec![(0, 5)]),
             ],
         )
+        .map(|(response, _)| response)
     })
     .expect("a storage failure must not become a handler Err");
 
@@ -822,12 +823,16 @@ fn delete_records_partition_failures_do_not_stop_later_partitions() {
             if partition == 1 {
                 Err(boom())
             } else {
-                Ok(before)
+                Ok(crate::kafka::storage::DeletedRecords {
+                    low_watermark: before,
+                    log_start_moved: true,
+                })
             }
         });
 
     let resp = with_ctx(&store, |ctx| {
         handle_delete_records(ctx, vec![("t".to_string(), vec![(0, 4), (1, 4), (2, 4)])])
+            .map(|(response, _)| response)
     })
     .unwrap();
 

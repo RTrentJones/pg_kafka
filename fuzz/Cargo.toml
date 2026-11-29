@@ -64,10 +64,10 @@ test = false
 doc = false
 bench = false
 
-# Same kafka-protocol fork as the root crate (bounded allocations / decompression); keep the
-# rev in lockstep with ../Cargo.toml.
+# Same vendored kafka-protocol as the root crate (bounded allocations / decompression, string
+# length cap); see ../Cargo.toml.
 [patch.crates-io]
-kafka-protocol = { git = "https://github.com/RTrentJones/kafka-protocol-rs", rev = "642043e3a6681e51e2b6d37e5c8b69c2db633ea6" }
+kafka-protocol = { path = "../vendor/kafka-protocol" }
 
 [lints.rust]
 unused_qualifications = "warn"

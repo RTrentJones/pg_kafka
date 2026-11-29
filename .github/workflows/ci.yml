@@ -340,8 +340,8 @@ jobs:
 
   # Security audit for known vulnerabilities.
   # Blocking. Both lockfiles are scanned — the kafka_test crate has its own Cargo.lock.
-  # cargo-deny additionally enforces license policy and pins the allowed git sources to the
-  # patched kafka-protocol fork (see deny.toml).
+  # cargo-deny additionally enforces license policy and allows no git source (the patched
+  # kafka-protocol is vendored; see deny.toml).
   security:
     name: Security Audit
     runs-on: ubuntu-24.04

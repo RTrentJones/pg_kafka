@@ -1384,6 +1384,20 @@ fn sync_timeout_zero_holds_nothing() {
     assert!(h.store.take_sync_holds().is_empty());
 }
 
+/// Without an external broker configured nothing would claim the rows, so the response
+/// is not held for the sync timeout: the outbox row is written and waits, unheld.
+#[test]
+fn sync_rows_are_not_held_without_a_broker() {
+    let h = sync_harness();
+    h.store.db().state().bootstrap_unset = true;
+    h.store.begin_request();
+    h.store.insert_records(T, 0, &[record(b"a", b"1")]).unwrap();
+    h.store.db().state().committed_xids.insert(77);
+    assert!(h.store.db().row(RowKey::new(T, 0, 10)).is_some());
+    assert!(h.store.sync_pending.lock().unwrap().is_empty());
+    assert!(h.store.take_sync_holds().is_empty());
+}
+
 #[test]
 fn hold_goes_to_the_forwarder_or_is_released_at_once() {
     use std::sync::atomic::AtomicUsize;

@@ -16,6 +16,7 @@ use super::txn::{
     worker_transaction, TaskNames, TxnError,
 };
 use crate::kafka::api::emit_txn_end_notification;
+use crate::kafka::coordinator::shown;
 use crate::kafka::metrics::MetricsFlusher;
 use crate::kafka::shadow::store::TickOutcome;
 use crate::kafka::shadow::ShadowStore;
@@ -314,12 +315,14 @@ pub(super) fn check_transaction_timeouts(
         match shadow_store.abort_timed_out_transactions(DEFAULT_TRANSACTION_TIMEOUT) {
             Ok(aborted) => {
                 for txn_id in aborted {
-                    pg_log!("Transaction timeout: Aborted timed-out transaction '{txn_id}'");
+                    // Ids are client strings of up to 32,767 bytes: logged bounded.
+                    let id = shown(&txn_id);
+                    pg_log!("Transaction timeout: Aborted timed-out transaction '{id}'");
                     // The abort leaves the transaction's partition registry in place.
                     match shadow_store.transaction_partitions(&txn_id) {
                         Ok(partitions) => ended.push(partitions),
                         Err(e) => pg_warning!(
-                            "Transaction timeout: partitions of '{txn_id}' unknown, its \
+                            "Transaction timeout: partitions of '{id}' unknown, its \
                              read_committed long polls see the abort at their deadline: {e}"
                         ),
                     }

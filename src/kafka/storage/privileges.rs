@@ -76,8 +76,9 @@ pub const WORKER_TABLE_GRANTS: &[(&str, &[&str])] = &[
         "kafka.producer_batches",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
     ),
-    // UPDATE: the retention sweep locks a terminal transaction's rows of both FOR UPDATE
-    // SKIP LOCKED before its delete cascades to them.
+    // UPDATE: the worker marks a txn_partitions row written on the transaction's first
+    // record to it, and the retention sweep locks a terminal transaction's rows of both
+    // FOR UPDATE SKIP LOCKED before its delete cascades to them.
     (
         "kafka.txn_partitions",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],

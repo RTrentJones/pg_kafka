@@ -272,7 +272,10 @@ locally:
   (`SYNC_PENDING_CAP` in `store.rs`, a bound on the worker's memory): a response whose records are
   all beyond it goes out at once, one with some of them waits only for those within it; all of
   them are forwarded as usual;
-- transactional records (see Transactional Produce).
+- transactional records (see Transactional Produce);
+- every record while `pg_kafka.shadow_bootstrap_servers` is empty: no external broker is
+  configured, so nothing claims the rows (they wait in the outbox and go out once one is) and a
+  hold would only delay the response by the whole sync timeout.
 
 With `shadow_sync_timeout_ms = 0` sync topics behave like async ones.
 

@@ -1,7 +1,9 @@
 //! DescribeConfigs, IncrementalAlterConfigs and DeleteRecords handler tests.
 
 use crate::kafka::constants::*;
+use crate::kafka::error::KafkaError;
 use crate::kafka::handlers::configs;
+use crate::kafka::storage::DeletedRecords;
 use crate::testing::mocks::MockKafkaStore;
 use crate::testing::{expect_topics, TestEnv};
 
@@ -247,6 +249,60 @@ fn test_handle_incremental_alter_configs_rejections() {
 
 // ========== DeleteRecords Handler Tests (API 21) ==========
 
+/// A delete that moved the partition's log start to `before`.
+fn moved_to(before: i64) -> DeletedRecords {
+    DeletedRecords {
+        low_watermark: before,
+        log_start_moved: true,
+    }
+}
+
+/// Only the partitions whose log start moved are returned to be woken: one deleted below
+/// its start, one that failed and one that does not exist are not, and a repeated
+/// partition is named once.
+#[test]
+fn test_handle_delete_records_names_only_moved_log_starts() {
+    let mut mock = MockKafkaStore::new();
+    expect_topics(&mut mock, |_| Ok(Some((3, 4))));
+    mock.expect_get_high_watermark().returning(|_, _| Ok(10));
+    mock.expect_delete_records_before()
+        .returning(|_, partition, before| match partition {
+            1 => Ok(DeletedRecords {
+                low_watermark: 7,
+                log_start_moved: false,
+            }),
+            2 => Err(KafkaError::Internal("boom".into())),
+            _ => Ok(moved_to(before)),
+        });
+    let env = TestEnv::new();
+    let ctx = env.ctx(&mock);
+    let (response, moved) = configs::handle_delete_records(
+        &ctx,
+        vec![
+            ("t".to_string(), vec![(0, 5), (1, 5), (2, 5), (9, 5)]),
+            ("t".to_string(), vec![(3, 5), (0, 6)]),
+        ],
+    )
+    .unwrap();
+    let codes: Vec<i16> = response.topics[0]
+        .partitions
+        .iter()
+        .map(|p| p.error_code)
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ERROR_NONE,
+            ERROR_NONE,
+            ERROR_UNKNOWN_SERVER_ERROR,
+            ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+            ERROR_NONE
+        ]
+    );
+    assert_eq!(response.topics[0].partitions[1].low_watermark, 7);
+    assert_eq!(moved, [("t".to_string(), 0), ("t".to_string(), 3)]);
+}
+
 /// Happy path: rows below the offset are deleted and the new low
 /// watermark reported; offset -1 truncates to the high watermark.
 #[test]
@@ -261,7 +317,7 @@ fn test_handle_delete_records_success_and_minus_one() {
             mockall::predicate::eq(5i64),
         )
         .times(1)
-        .returning(|_, _, before| Ok(before));
+        .returning(|_, _, before| Ok(moved_to(before)));
     mock.expect_delete_records_before()
         .with(
             mockall::predicate::eq(3),
@@ -269,14 +325,15 @@ fn test_handle_delete_records_success_and_minus_one() {
             mockall::predicate::eq(10i64), // -1 resolved to the HWM
         )
         .times(1)
-        .returning(|_, _, before| Ok(before));
+        .returning(|_, _, before| Ok(moved_to(before)));
 
     let env = TestEnv::new();
     let ctx = env.ctx(&mock);
 
     let response =
         configs::handle_delete_records(&ctx, vec![("t".to_string(), vec![(0, 5), (1, -1)])])
-            .unwrap();
+            .unwrap()
+            .0;
 
     let partitions = &response.topics[0].partitions;
     assert_eq!(partitions[0].error_code, ERROR_NONE);
@@ -304,7 +361,8 @@ fn test_handle_delete_records_errors() {
             ("ghost".to_string(), vec![(0, 1)]),
         ],
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     let known = &response.topics[0].partitions;
     assert_eq!(known[0].error_code, ERROR_OFFSET_OUT_OF_RANGE);
@@ -370,7 +428,7 @@ fn test_handle_delete_records_repeated_partition_is_deleted_once() {
             mockall::predicate::eq(4i64),
         )
         .times(1)
-        .returning(|_, _, before| Ok(before));
+        .returning(|_, _, before| Ok(moved_to(before)));
     let env = TestEnv::new();
     let ctx = env.ctx(&mock);
     let response = configs::handle_delete_records(
@@ -380,7 +438,8 @@ fn test_handle_delete_records_repeated_partition_is_deleted_once() {
             ("t".to_string(), vec![(0, 4)]),
         ],
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(response.topics.len(), 1);
     assert_eq!(response.topics[0].partitions.len(), 1);
     assert_eq!(response.topics[0].partitions[0].low_watermark, 4);
