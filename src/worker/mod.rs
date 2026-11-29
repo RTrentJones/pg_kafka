@@ -109,7 +109,7 @@ pub extern "C-unwind" fn pg_kafka_listener_main(_arg: pg_sys::Datum) {
     // pg_kafka.additional_listeners, TLS files, SASL mechanisms) is read once here; a
     // bad setting or unreadable file stops the worker with a clear error.
     let security = resolve_security(&config)
-        .unwrap_or_else(|e| pgrx::error!("pg_kafka listener security: {}", e));
+        .unwrap_or_else(|e| crate::pg_error!("pg_kafka listener security: {}", e));
     let network = network::start(&security, Arc::clone(&runtime_context), &shadow_store);
     stop_network_thread_on_exit(network.shutdown_tx.clone());
 

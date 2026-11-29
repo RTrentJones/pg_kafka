@@ -34,7 +34,11 @@ macro_rules! pg_log {
         #[cfg(not(test))]
         {
             let _held = $crate::InterruptsHeld::hold();
-            #[expect(clippy::disallowed_macros, reason = "the one sanctioned use, interrupts held")]
+            #[expect(
+                clippy::disallowed_macros,
+                clippy::disallowed_methods,
+                reason = "the one sanctioned use, interrupts held"
+            )]
             let () = pgrx::log!($($arg)*);
         }
         #[cfg(test)]
@@ -50,7 +54,11 @@ macro_rules! pg_warning {
         #[cfg(not(test))]
         {
             let _held = $crate::InterruptsHeld::hold();
-            #[expect(clippy::disallowed_macros, reason = "the one sanctioned use, interrupts held")]
+            #[expect(
+                clippy::disallowed_macros,
+                clippy::disallowed_methods,
+                reason = "the one sanctioned use, interrupts held"
+            )]
             let () = pgrx::warning!($($arg)*);
         }
         #[cfg(test)]
@@ -69,12 +77,39 @@ macro_rules! pg_debug {
         #[cfg(not(test))]
         if $crate::debug1_is_logged() {
             let _held = $crate::InterruptsHeld::hold();
-            #[expect(clippy::disallowed_macros, reason = "the one sanctioned use, interrupts held")]
+            #[expect(
+                clippy::disallowed_macros,
+                clippy::disallowed_methods,
+                reason = "the one sanctioned use, interrupts held"
+            )]
             let () = pgrx::debug1!($($arg)*);
         }
         #[cfg(test)]
         let _ = ::std::format!($($arg)*);
     }};
+}
+
+/// Raise a Postgres ERROR through `pgrx::error!` (which never returns). The crate's one way to
+/// raise one: clippy refuses `pgrx_pg_sys::ereport` and `ErrorReport::report`, the paths pgrx's
+/// own logging macros take below ERROR without interrupts held (see [`pg_log!`]). At ERROR they
+/// are safe: pgrx turns the report into a Rust panic, which unwinds to the nearest error
+/// boundary and never reaches `errfinish`'s CHECK_FOR_INTERRUPTS from here.
+#[macro_export]
+macro_rules! pg_error {
+    ($($arg:tt)*) => {
+        $crate::raise_error(&::std::format!($($arg)*))
+    };
+}
+
+/// [`pg_error!`]'s body: raise `message` as a Postgres ERROR.
+#[doc(hidden)]
+#[expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "ERROR level: a panic, never a report below ERROR"
+)]
+pub fn raise_error(message: &str) -> ! {
+    pgrx::error!("{}", message)
 }
 
 /// Postgres's HOLD_INTERRUPTS() for as long as the value lives, RESUME_INTERRUPTS() when it is
@@ -217,7 +252,7 @@ fn pg_kafka_run_retention_sweep(
             config::MESSAGE_PARTITION_MINUTES.get(),
             MaintenanceLockWait::Wait,
         )
-        .unwrap_or_else(|e| pgrx::error!("pg_kafka_run_retention_sweep failed: {}", e))
+        .unwrap_or_else(|e| crate::pg_error!("pg_kafka_run_retention_sweep failed: {}", e))
         .unwrap_or_default();
 
     let rows = [
@@ -255,7 +290,7 @@ fn pg_kafka_run_partition_maintenance(partition_minutes: default!(Option<i32>, "
     lock_extension_for_maintenance("pg_kafka_run_partition_maintenance");
     PostgresStore::new()
         .ensure_time_partitions(minutes)
-        .unwrap_or_else(|e| pgrx::error!("pg_kafka_run_partition_maintenance failed: {}", e))
+        .unwrap_or_else(|e| crate::pg_error!("pg_kafka_run_partition_maintenance failed: {}", e))
 }
 
 /// The first lock of the SQL maintenance functions, before any member table: the share
@@ -269,7 +304,7 @@ fn pg_kafka_run_partition_maintenance(partition_minutes: default!(Option<i32>, "
 /// DROP wait for it. A pass whose extension was dropped meanwhile fails.
 fn lock_extension_for_maintenance(function: &str) {
     if worker::txn::lock_extension().is_none() {
-        pgrx::error!("{function}: the pg_kafka extension was dropped");
+        crate::pg_error!("{function}: the pg_kafka extension was dropped");
     }
 }
 
