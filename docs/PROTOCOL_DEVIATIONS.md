@@ -558,7 +558,7 @@ algorithm; see "Server-side sticky assignment" below)
   or, if none is Empty, a JoinGroup for a new group gets COORDINATOR_NOT_AVAILABLE; a member's
   protocol list is limited to 64 protocols and 1 MiB (Kafka bounds it by the 1 MiB
   `__consumer_offsets` record), beyond which JoinGroup gets INVALID_REQUEST; and
-  `pg_kafka.max_group_memory` (default 128MB) bounds the member state of all groups together
+  `pg_kafka.max_group_memory` (default 128MB, at least 4MB, which holds a lone member of the largest protocol list) bounds the member state of all groups together
   (member ids, protocols and their metadata, assignments and the copies kept for the sticky
   assignor; each protocol name counts twice, for the copy the group's per-name member counts
   may keep, as Kafka's `supportedProtocols`; a group's copies of its leader's id and of its protocol name count as the longest

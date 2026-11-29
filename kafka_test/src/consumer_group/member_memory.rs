@@ -31,13 +31,13 @@ fn widen(e: GucError) -> Box<dyn std::error::Error> {
 /// sync, each with 700 kB of metadata and the longest session timeout, held that memory in the
 /// listener worker for up to 30 minutes, however many arrived (300 of 1 MB grew it by 300 MB;
 /// at network rate an allocation failure aborts the backend and Postgres restarts every
-/// backend). With `pg_kafka.max_group_memory` = 2MB the first two fit; the next is refused
+/// backend). With `pg_kafka.max_group_memory` = 4MB (its minimum) the first five fit; the next is refused
 /// with the retriable COORDINATOR_NOT_AVAILABLE and creates no group, as is a leader SyncGroup
 /// whose assignments do not fit; memory a member frees on leaving is available again.
 pub async fn test_member_state_beyond_the_memory_budget_is_refused() -> TestResult {
     println!("=== Test: member state beyond pg_kafka.max_group_memory is refused ===\n");
     let ctx = TestContext::new().await?;
-    let budget = set_budget(ctx.db(), "2MB").await?;
+    let budget = set_budget(ctx.db(), "4MB").await?;
     run(&ctx).await?;
     budget.restore().await.map_err(widen)?;
     ctx.cleanup().await?;
@@ -54,16 +54,16 @@ async fn run(ctx: &TestContext) -> DynResult<()> {
         r
     };
     let mut members = Vec::new();
-    println!("Step 1: two groups with 700 kB members fit...");
-    for i in 0..2 {
+    println!("Step 1: five groups with 700 kB members fit...");
+    for i in 0..5 {
         let group = ctx.unique_group(&format!("mem-{i}")).await;
         let mut c = conn().await?;
         let (e, _, member, _) = join_now(&mut c, &big(&group)).await?;
         assert_eq!(e, error_codes::NONE, "member {i}");
         members.push((c, group, member));
     }
-    println!("Step 2: a third does not...");
-    let third = ctx.unique_group("mem-2").await;
+    println!("Step 2: a sixth does not...");
+    let third = ctx.unique_group("mem-5").await;
     let mut third_conn = conn().await?;
     let (code, ..) = join_now(&mut third_conn, &big(&third)).await?;
     assert_eq!(code, error_codes::COORDINATOR_NOT_AVAILABLE);
@@ -92,7 +92,7 @@ async fn run(ctx: &TestContext) -> DynResult<()> {
     assert_eq!(synced.error_code, error_codes::COORDINATOR_NOT_AVAILABLE);
     assert_eq!(leave(&mut sc, &small, &member).await?, error_codes::NONE);
 
-    println!("Step 4: once a member leaves, the third fits...");
+    println!("Step 4: once a member leaves, the sixth fits...");
     let (mut c0, g0, m0) = members.remove(0);
     assert_eq!(leave(&mut c0, &g0, &m0).await?, error_codes::NONE);
     let (code, _, member, _) = join_now(&mut third_conn, &big(&third)).await?;
@@ -109,7 +109,7 @@ async fn run(ctx: &TestContext) -> DynResult<()> {
 
 /// The review's reproduction, scaled to a small budget: every JoinGroup and LeaveGroup under a
 /// long group id leaves an Empty group (no members) that holds the id for 24 hours. With
-/// `pg_kafka.max_group_memory` = 2MB about 30 of them, with 30 000-byte ids, filled the budget
+/// `pg_kafka.max_group_memory` = 4MB about 60 of them, with 30 000-byte ids, filled the budget
 /// and every JoinGroup that created a group got COORDINATOR_NOT_AVAILABLE from then on, though
 /// nothing else held the memory. The least recently active Empty groups are forgotten to make
 /// room (as at `pg_kafka.max_consumer_groups`), so all of them, and a new group after them,
@@ -117,7 +117,7 @@ async fn run(ctx: &TestContext) -> DynResult<()> {
 pub async fn test_empty_groups_do_not_exhaust_the_memory_budget() -> TestResult {
     println!("=== Test: Empty groups do not exhaust pg_kafka.max_group_memory ===\n");
     let ctx = TestContext::new().await?;
-    let budget = set_budget(ctx.db(), "2MB").await?;
+    let budget = set_budget(ctx.db(), "4MB").await?;
     run_empty_groups(&ctx).await?;
     budget.restore().await.map_err(widen)?;
     ctx.cleanup().await?;
@@ -155,7 +155,7 @@ async fn run_empty_groups(ctx: &TestContext) -> DynResult<()> {
 pub async fn test_a_rejoin_is_priced_with_the_protocol_it_selects() -> TestResult {
     println!("=== Test: a rejoin is priced with the protocol name it selects ===\n");
     let ctx = TestContext::new().await?;
-    let budget = set_budget(ctx.db(), "2MB").await?;
+    let budget = set_budget(ctx.db(), "4MB").await?;
     run_rejoin(&ctx).await?;
     budget.restore().await.map_err(widen)?;
     ctx.cleanup().await?;
@@ -198,8 +198,8 @@ async fn room(c: &mut tokio::net::TcpStream, probe: &str, hi: usize) -> DynResul
 async fn run_rejoin(ctx: &TestContext) -> DynResult<()> {
     let mut c = conn().await?;
     let mut members = Vec::new();
-    println!("Step 1: two 700 kB members leave less than one more of the budget...");
-    for i in 0..2 {
+    println!("Step 1: five 700 kB members leave less than one more of the budget...");
+    for i in 0..5 {
         let group = ctx.unique_group(&format!("rejoin-fill-{i}")).await;
         let (code, _, member, _) = join_now(&mut c, &member_with(&group, 700 * 1024)).await?;
         assert_eq!(code, error_codes::NONE, "fill member {i}");
