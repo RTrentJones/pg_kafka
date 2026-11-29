@@ -2,6 +2,7 @@
 //! (ADR-001).
 
 mod drop_extension;
+mod function_settings;
 pub(crate) use drop_extension::MAINTENANCE_LOCK_KEY;
 mod lock_order;
 mod lock_races;
@@ -76,6 +77,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         drop_extension::test_partition_maintenance_vs_drop_extension: sequential,
         drop_extension::test_retention_sweep_waits_for_drop_extension_first: sequential,
         drop_extension::test_maintenance_functions_refuse_public: sequential,
+        function_settings::test_partition_functions_keep_the_callers_lock_timeout: sequential,
         sweep_concurrency::test_concurrent_sweeps_and_maintenance_do_not_deadlock: sequential,
         sweep_concurrency::test_worker_sweep_skips_while_maintenance_lock_held: sequential,
         sweep_cost::test_sweep_reads_only_what_it_deletes: sequential,

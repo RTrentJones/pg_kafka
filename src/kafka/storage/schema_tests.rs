@@ -111,7 +111,7 @@ fn security_definer_partition_functions_pin_search_path_and_bound_lock_waits() {
             );
         }
         // DDL waits at most 2 s per lock, or the caller's lower lock_timeout: set in the
-        // body, and reverted on return by the function's SET clause (search_path).
+        // body.
         if b.contains("create table") || b.contains("drop table") {
             assert!(
                 b.contains("perform set_config('lock_timeout',")
@@ -119,9 +119,27 @@ fn security_definer_partition_functions_pin_search_path_and_bound_lock_waits() {
                     && b.contains("else '2s' end, true);"),
                 "{name} DDL without its bounded lock_timeout"
             );
+        }
+        // A set_config(.., true) in a function outlasts the call unless a SET clause
+        // names the setting, so the caller's lock_timeout is saved and set back on the
+        // one way out: every early return is an EXIT of the block that ends before the
+        // restore.
+        if b.contains("else '2s' end, true);") {
+            let restore =
+                "end body;\n    perform set_config('lock_timeout', v_caller_lock_timeout, true);";
             assert!(
-                b.contains("\nset search_path"),
-                "{name} sets lock_timeout without a SET clause to revert it"
+                b.contains("v_caller_lock_timeout text := current_setting('lock_timeout');")
+                    && b.contains(restore),
+                "{name} does not set the caller's lock_timeout back"
+            );
+            let inner = b
+                .split("<<body>>")
+                .nth(1)
+                .and_then(|rest| rest.split("end body;").next())
+                .unwrap_or_default();
+            assert!(
+                !inner.is_empty() && !inner.contains("return ") && !inner.contains("return;"),
+                "{name} returns without setting the caller's lock_timeout back"
             );
         }
     }
