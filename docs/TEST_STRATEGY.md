@@ -16,8 +16,8 @@ they match the commit they are in.
 |-------|-------|----------|
 | Unit Tests | <!--gen:tests-unit-->1181<!--/gen--> | Core logic, handlers, storage, protocol, shadow (`src/`, includes in-module proptest fuzz harnesses) |
 | Property Tests | <!--gen:tests-property-->10<!--/gen--> | `tests/property_tests.rs`: proptest round-trips of the kafka-protocol crate's header and field encodings that pg_kafka relies on (no pg_kafka code) |
-| E2E Tests | <!--gen:tests-e2e-->517<!--/gen--> | Full protocol integration (`kafka_test/`, per category [below](#e2e-test-categories)) |
-| **Total** | **<!--gen:tests-total-->1708<!--/gen-->** | |
+| E2E Tests | <!--gen:tests-e2e-->518<!--/gen--> | Full protocol integration (`kafka_test/`, per category [below](#e2e-test-categories)) |
+| **Total** | **<!--gen:tests-total-->1709<!--/gen-->** | |
 
 The generator counts with (none of these needs a running broker):
 
@@ -87,8 +87,8 @@ Generated from `kafka_test --list` (what each category covers: CLAUDE.md, "Test 
 | `part` | 45 |
 | `auth` | 16 |
 | `network` | 68 |
-| `worker` | 12 |
-| **Total** | **517** |
+| `worker` | 13 |
+| **Total** | **518** |
 <!--/gen-->
 
 ### Running E2E Tests
