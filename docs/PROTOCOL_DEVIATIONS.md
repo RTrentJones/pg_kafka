@@ -677,6 +677,14 @@ algorithm; see "Server-side sticky assignment" below)
   the bytes of the record batches as stored, compressed when the producer compressed them,
   so a compressible topic returns fewer records per Fetch than Kafka would, never more
   than the limits
+- ✅ Negative limits follow Kafka 3.7 (checked against a 3.7 broker, Fetch v4 to v11): a
+  partition read with a negative limit answers UNKNOWN_SERVER_ERROR with high watermark,
+  last stable offset and log start -1 and no records when it has records below its readable
+  end (Kafka's `LogSegment.read` refuses the limit), and its bounds when it has none. The
+  limit is the smaller of `partition_max_bytes` and what is left of `max_bytes`, and a
+  negative `max_bytes` is left negative only for the first partition read (of a known topic,
+  in request order): after it the limit is 0, so the next partition with records returns its
+  first record (KIP-74; Kafka its first record batch) and the rest none
 - ✅ Broker-side response cap (`pg_kafka.fetch_max_bytes`, default 55 MiB, Kafka's broker
   `fetch.max.bytes`): a request's `max_bytes` is lowered to it and its `min_bytes` to the
   result, as Kafka 3.7's `KafkaApis.handleFetchRequest` does, so a `max_bytes` of `i32::MAX`

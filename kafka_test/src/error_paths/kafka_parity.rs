@@ -1254,3 +1254,158 @@ pub async fn test_create_topics_success_has_a_null_error_message() -> TestResult
     println!("✅ Test PASSED\n");
     Ok(())
 }
+
+/// Fetch `version` of `partitions` (`(partition, offset)`, in that order) of `topic` with the
+/// request-level `max_bytes`, each partition's own limit 1 MiB, no wait: the partitions'
+/// entries in response order. Each Fetch goes on a fresh connection: only a Fetch read while
+/// its connection holds no other response returns a first record past its limits, and the
+/// previous response's charge may outlive the client's read of it by a moment.
+async fn fetch_with_max_bytes(
+    version: i16,
+    topic: &str,
+    partitions: &[(i32, i64)],
+    max_bytes: i32,
+) -> crate::common::DynResult<Vec<kafka_protocol::messages::fetch_response::PartitionData>> {
+    use kafka_protocol::messages::fetch_request::{FetchPartition, FetchRequest, FetchTopic};
+    use kafka_protocol::messages::fetch_response::FetchResponse;
+    let partitions = partitions
+        .iter()
+        .map(|&(partition, offset)| {
+            FetchPartition::default()
+                .with_partition(partition)
+                .with_fetch_offset(offset)
+                .with_partition_max_bytes(1 << 20)
+                .with_log_start_offset(-1)
+                .with_current_leader_epoch(-1)
+                .with_last_fetched_epoch(-1)
+        })
+        .collect();
+    let request = FetchRequest::default()
+        .with_replica_id(kafka_protocol::messages::BrokerId(-1))
+        .with_max_bytes(max_bytes)
+        .with_session_epoch(-1)
+        .with_topics(vec![FetchTopic::default()
+            .with_topic(TopicName(StrBytes::from_string(topic.to_string())))
+            .with_partitions(partitions)]);
+    let mut wire = Wire::connect().await?;
+    let response: FetchResponse = wire.call(version, &request).await?;
+    Ok(response.responses[0].partitions.clone())
+}
+
+/// The record batches of a fetched partition entry.
+fn fetched_batches(p: &kafka_protocol::messages::fetch_response::PartitionData) -> usize {
+    p.records
+        .as_ref()
+        .map_or(0, |r| crate::wire::records::batch_headers(r).len())
+}
+
+/// A Fetch with a negative request-level `max_bytes` is answered as Kafka 3.7 answers it
+/// (checked against a 3.7 broker): the first partition in request order, when it has
+/// records below its readable end, is UNKNOWN_SERVER_ERROR with -1 bounds and no records
+/// (Kafka reads it with the negative limit, which LogSegment.read refuses); after the first
+/// partition the limit is 0, so the next partition with records returns its first batch
+/// (KIP-74) and the rest none. A first partition with nothing to read is answered as usual.
+pub async fn test_negative_max_bytes_is_unknown_server_error_for_the_first_partition() -> TestResult
+{
+    use crate::error_codes::UNKNOWN_SERVER_ERROR;
+    println!(
+        "=== Test: A negative max_bytes is UNKNOWN_SERVER_ERROR for the first partition ===\n"
+    );
+    let ctx = TestContext::new().await?;
+    let topic = TestTopicBuilder::new(&ctx, "parity-neg-max")
+        .with_partitions(3)
+        .build()
+        .await?
+        .name;
+    let mut wire = Wire::connect().await?;
+    for partition in [0, 1] {
+        for _ in 0..3 {
+            let (code, _) = wire
+                .produce(
+                    &topic,
+                    partition,
+                    batch(&["v"], -1, -1, -1, false, None),
+                    None,
+                )
+                .await?;
+            assert_eq!(code, NONE, "produce to partition {partition}");
+        }
+    }
+
+    for version in [4, 11] {
+        for max_bytes in [-1, i32::MIN] {
+            let tag = format!("v{version} max_bytes {max_bytes}");
+            let got = fetch_with_max_bytes(version, &topic, &[(0, 0), (1, 0)], max_bytes).await?;
+            println!(
+                "   {tag} [0, 1]: {:?}",
+                got.iter()
+                    .map(|p| (
+                        p.partition_index,
+                        p.error_code,
+                        p.high_watermark,
+                        fetched_batches(p)
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                got[0].error_code, UNKNOWN_SERVER_ERROR,
+                "{tag}: partition 0"
+            );
+            assert_eq!(
+                (got[0].high_watermark, got[0].last_stable_offset),
+                (-1, -1),
+                "{tag}: partition 0 bounds"
+            );
+            if version >= 5 {
+                assert_eq!(got[0].log_start_offset, -1, "{tag}: partition 0 log start");
+            }
+            assert_eq!(fetched_batches(&got[0]), 0, "{tag}: partition 0 records");
+            assert_eq!(
+                (got[1].error_code, got[1].high_watermark),
+                (NONE, 3),
+                "{tag}"
+            );
+            assert_eq!(
+                fetched_batches(&got[1]),
+                1,
+                "{tag}: partition 1's first batch"
+            );
+        }
+
+        let tag = format!("v{version} max_bytes -1");
+        // An empty first partition reads nothing and is answered as usual; the limit is 0
+        // after it.
+        let got = fetch_with_max_bytes(version, &topic, &[(2, 0), (0, 0), (1, 0)], -1).await?;
+        assert_eq!(
+            (got[0].error_code, got[0].high_watermark),
+            (NONE, 0),
+            "{tag}: [2, 0, 1]"
+        );
+        assert_eq!(
+            (got[1].error_code, fetched_batches(&got[1])),
+            (NONE, 1),
+            "{tag}: [2, 0, 1]"
+        );
+        assert_eq!(
+            (got[2].error_code, fetched_batches(&got[2])),
+            (NONE, 0),
+            "{tag}: [2, 0, 1]"
+        );
+        // So does a first partition fetched at its log end.
+        let got = fetch_with_max_bytes(version, &topic, &[(0, 3), (1, 0)], -1).await?;
+        assert_eq!(
+            (got[0].error_code, fetched_batches(&got[0])),
+            (NONE, 0),
+            "{tag}: [0@3, 1]"
+        );
+        assert_eq!(
+            (got[1].error_code, fetched_batches(&got[1])),
+            (NONE, 1),
+            "{tag}: [0@3, 1]"
+        );
+    }
+
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
