@@ -211,6 +211,40 @@ pub(crate) fn discard_idle_cancel() {
     unsafe { (&raw mut pg_sys::QueryCancelPending).write_volatile(0) };
 }
 
+/// Re-read the configuration files (`ProcessConfigFile(PGC_SIGHUP)`, what a backend does on
+/// SIGHUP) on the main loop, outside any transaction, so that neither a cancel nor an ERROR
+/// exits the worker. Returns the ERROR's message if one was raised (the reload is then
+/// incomplete and the next one retries it).
+///
+/// ProcessConfigFile reports every setting it changes, and every setting it cannot apply
+/// (a postmaster GUC changed in the files, a bad value), at DEBUG2; Postgres's `errfinish`
+/// runs CHECK_FOR_INTERRUPTS after each such message, so with `log_min_messages` at DEBUG2
+/// a pending cancel (`pg_cancel_backend()` on the worker) raised its ERROR there, past every
+/// error boundary, and the worker exited. Interrupts are held for the call (the cancel stays
+/// pending) and an idle cancel is dropped after it ([`discard_idle_cancel`]), as between
+/// transactions; a SIGTERM stays with the main loop's own check. An ERROR from the call
+/// itself (out of memory) is caught and cleaned up like a failed transaction's.
+///
+/// Cost: one pass over the configuration files and the GUC table, as Postgres's own reload;
+/// nothing client-controlled.
+pub(super) fn reload_config_files() -> Result<(), String> {
+    let result = {
+        let _held = crate::InterruptsHeld::hold();
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: on the main thread, outside any transaction, as Postgres's own SIGHUP
+            // handling does; an ERROR in it arrives as a panic caught here.
+            unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
+        }))
+    };
+    let outcome = result.map_err(|payload| {
+        let message = panic_payload_message(payload.as_ref());
+        recover_from_transaction_error();
+        message
+    });
+    discard_idle_cancel();
+    outcome
+}
+
 /// Run `f` in a transaction of its own inside an error boundary: a Postgres ERROR in it (or
 /// in the commit), a cancel included, rolls it back and is returned as `Err(Failed)` instead
 /// of unwinding to the worker's entry point, which would exit the worker. A pending cancel

@@ -82,10 +82,8 @@ macro_rules! pg_debug {
 /// pending cancel or termination request pending instead of raising it. The logging macros
 /// ([`pg_log!`]) hold interrupts around each message.
 #[doc(hidden)]
-#[cfg(not(test))]
 pub struct InterruptsHeld(());
 
-#[cfg(not(test))]
 impl InterruptsHeld {
     /// HOLD_INTERRUPTS(). Only on the backend's main thread (where pgrx's logging macros run).
     pub fn hold() -> Self {
@@ -99,7 +97,6 @@ impl InterruptsHeld {
     }
 }
 
-#[cfg(not(test))]
 impl Drop for InterruptsHeld {
     fn drop(&mut self) {
         // SAFETY: as in `hold`. Saturating: an ERROR raised while the count was held resets it

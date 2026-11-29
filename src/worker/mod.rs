@@ -50,7 +50,7 @@ use schema::{
     reapply_worker_role, refresh_schema_state, wait_for_schema, wait_for_schema_update,
     wait_for_schema_while_serving, SchemaState,
 };
-use txn::{apply_worker_lock_timeout, schema_lost};
+use txn::{apply_worker_lock_timeout, reload_config_files, schema_lost};
 
 /// How long the DB thread blocks waiting for a request before it checks signals and
 /// periodic work again.
@@ -321,10 +321,14 @@ impl MainLoop<'_> {
             self.sighup_pending = false;
             // A background worker sees ALTER SYSTEM changes only after it re-reads the
             // configuration files itself.
-            // SAFETY: on the main thread, outside any transaction, as Postgres's own
-            // SIGHUP handling does.
-            unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
-            pg_log!("ProcessConfigFile called, GUCs reloaded from postgresql.auto.conf");
+            match reload_config_files() {
+                Ok(()) => {
+                    pg_log!("ProcessConfigFile called, GUCs reloaded from postgresql.auto.conf");
+                }
+                Err(e) => pg_warning!(
+                    "pg_kafka: re-reading the configuration files failed ({e}); the next reload retries"
+                ),
+            }
         }
         apply_worker_lock_timeout();
 
