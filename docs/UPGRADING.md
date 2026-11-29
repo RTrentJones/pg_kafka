@@ -105,6 +105,10 @@ changes matter for a database whose 0.1.0 schema an earlier build created:
   'pgkafka_worker' lacks kafka.messages_default:UPDATE; the worker keeps the bootstrap superuser`. Run the GRANT (as the extension
   owner) and restart the worker (`pg_terminate_backend()` on `pg_kafka_listener`): it then
   switches to the role.
+- `GRANT UPDATE ON kafka.txn_partitions, kafka.txn_groups TO pgkafka_worker`: the retention
+  sweep locks a terminal transaction's rows of both with `FOR UPDATE SKIP LOCKED` before
+  its delete cascades to them. Without it the worker keeps the bootstrap superuser with the
+  same kind of WARNING; run the GRANT and restart the worker as above.
 - `kafka.lock_message_tables(regclass)`, which locks only `kafka.messages`, the leaf a
   drop removes and the DEFAULT leaf: an earlier schema has `kafka.lock_message_tables()`,
   which locks every leaf, so a vacuum of any leaf makes leaf creation and drops time out

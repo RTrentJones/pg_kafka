@@ -6,6 +6,7 @@ pub(crate) use drop_extension::MAINTENANCE_LOCK_KEY;
 mod lock_order;
 mod lock_races;
 mod sweep_budget;
+mod sweep_cascades;
 mod sweep_concurrency;
 mod sweep_cost;
 mod sweep_datestyle;
@@ -102,6 +103,8 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         sweep_races::test_sweep_never_deadlocks_with_a_batch_writing_two_rows: sequential,
         sweep_races::test_sweep_never_deadlocks_with_a_batch_holding_a_counter: sequential,
         sweep_races::test_sweep_reaper_never_deadlocks_with_an_ack_batch: sequential,
+        sweep_cascades::test_sweep_never_waits_for_a_cascaded_child_row: sequential,
+        sweep_cascades::test_sweep_never_deadlocks_with_a_delete_topics_batch: sequential,
         sweep_liveness::test_sweep_pass_ends_when_a_writer_waits_for_its_drop: sequential,
         sweep_liveness::test_partition_ddl_ignores_locks_on_other_leaves: sequential,
         sweep_liveness::test_fresh_session_sweep_drops_what_its_probes_find: sequential,

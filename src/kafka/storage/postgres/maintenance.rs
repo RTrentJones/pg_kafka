@@ -5,6 +5,7 @@
 //! are pure functions in [`retention`]; this module runs the statements they call for.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
@@ -254,7 +255,12 @@ impl PostgresStore {
     /// refreshes a producer the pass pruned; an ack batch that updates an outbox row the
     /// reaper waits for and then one it deleted) closed a cycle, and the deadlock detector
     /// failed a client's request or the sweep. Every row delete and lock of the pass
-    /// skips the rows other transactions hold (`FOR UPDATE SKIP LOCKED`), except the
+    /// skips the rows other transactions hold (`FOR UPDATE SKIP LOCKED`), the rows its
+    /// deletes reach through ON DELETE CASCADE or write out with their parent included
+    /// (a terminal transaction's partitions, groups and pending offsets, a producer's
+    /// sequences and their cached batches: a DeleteTopics deletes a topic's rows of them
+    /// without the parent), which it locks first, keeping a parent whose children it
+    /// could not all lock ([`terminal_transactions_batch`], [`producer_prune_sql`]), except the
     /// offset counters whose log start it moves ([`advance_log_start`]), which it cannot
     /// skip and polls for instead, never queueing; a drop, which queues for its table
     /// locks, runs after the pass holds a row only while no session waits for the pass
@@ -1685,77 +1691,244 @@ impl PassStep<SweepPass<'_, '_>, KafkaError> for BatchStep {
 
     fn turn(&mut self, ctx: &mut SweepPass<'_, '_>) -> Result<()> {
         let full = |n| retention::batch_was_full(n, RETENTION_DELETE_BATCH);
-        let (n, caught_up) = match self.batch {
+        // `locked`: the batch holds a row (one it deleted, or a candidate it kept
+        // because a child row was held).
+        let (locked, caught_up) = match self.batch {
             Batch::TerminalTransactions => {
-                let n = terminal_transactions_batch(ctx.client)?;
+                let (n, locked) = terminal_transactions_batch(ctx.client)?;
                 ctx.stats.terminal_transactions += n;
-                (n, !full(n))
+                (locked, !full(n))
             }
             Batch::StaleProducers => {
-                let (n, next) =
+                let (n, locked, next) =
                     stale_producers_batch(ctx.client, SWEEP_STATE.producer_prune.get())?;
                 SWEEP_STATE.producer_prune.set(next);
                 ctx.stats.stale_producers += n;
                 // A short batch reached the end of the candidates.
-                (n, next.is_none())
+                (locked, next.is_none())
             }
             Batch::DeliveredShadowRows => {
                 let n = delivered_shadow_rows_batch(ctx.client)?;
                 ctx.stats.shadow_delivered_rows += n;
-                (n, !full(n))
+                (n > 0, !full(n))
             }
             Batch::OrphanedShadowRows => {
                 // It reads the log starts the turns before it moved.
                 ctx.log_start_moved = false;
                 let n = orphaned_shadow_rows_batch(ctx.client)?;
                 ctx.stats.shadow_orphaned_rows += n;
-                (n, !full(n))
+                (n > 0, !full(n))
             }
         };
-        ctx.holds_rows |= n > 0;
+        ctx.holds_rows |= locked;
         self.caught_up = caught_up;
         Ok(())
     }
 }
 
-/// Terminal transaction rows idle past [`TERMINAL_TXN_RETENTION`], one batch. They go
-/// before the producer prune in a pass's first turns, since their foreign key on
-/// producer_ids keeps those producers (the prune skips a producer still referenced and
-/// examines it again on its next lap). A producer that resumes a terminal transactional
-/// id within the window keeps its row; one that resumes after the prune re-creates it
-/// with InitProducerId, matching Kafka's transactional.id expiration.
+/// A table whose rows a prune's delete reaches without naming them (through ON DELETE
+/// CASCADE, or deleted in the same statement), keyed by the pruned parent's id.
+struct ChildTable {
+    /// The name of the CTE that locks its rows.
+    cte: &'static str,
+    table: &'static str,
+    /// Its primary key, which leads with the parent's id.
+    key: &'static str,
+}
+
+/// The children of a terminal transaction (all cascade from kafka.transactions).
+const TXN_CHILDREN: [ChildTable; 3] = [
+    ChildTable {
+        cte: "parts_locked",
+        table: "kafka.txn_partitions",
+        key: "transactional_id, topic_id, partition_id",
+    },
+    ChildTable {
+        cte: "groups_locked",
+        table: "kafka.txn_groups",
+        key: "transactional_id, group_id",
+    },
+    ChildTable {
+        cte: "offsets_locked",
+        table: "kafka.txn_pending_offsets",
+        key: "transactional_id, group_id, topic_id, partition_id",
+    },
+];
+
+/// The children of a producer: its sequences (deleted with it) and their cached batches
+/// (cascading from them).
+const PRODUCER_CHILDREN: [ChildTable; 2] = [
+    ChildTable {
+        cte: "seqs_locked",
+        table: "kafka.producer_sequences",
+        key: "producer_id, topic_id, partition_id",
+    },
+    ChildTable {
+        cte: "batches_locked",
+        table: "kafka.producer_batches",
+        key: "producer_id, topic_id, partition_id, base_offset",
+    },
+];
+
+/// Which of `children` exist in this schema (a 0.0.0 schema, which an on-demand sweep can
+/// run against, has neither kafka.txn_partitions, kafka.txn_groups nor
+/// kafka.producer_batches). One catalog lookup per table.
+fn present_children<'a>(
+    client: &SpiClient<'_>,
+    children: &'a [ChildTable],
+) -> Result<Vec<&'a ChildTable>> {
+    let names: Vec<&str> = children.iter().map(|c| c.table).collect();
+    let table = client.select(
+        "SELECT to_regclass(u.n) IS NOT NULL AS present
+         FROM unnest($1::text[]) WITH ORDINALITY AS u(n, i) ORDER BY u.i",
+        None,
+        &[names.into()],
+    )?;
+    let mut present = Vec::with_capacity(children.len());
+    for (child, row) in children.iter().zip(table) {
+        if row.get_by_name::<bool, _>("present")?.unwrap_or(false) {
+            present.push(child);
+        }
+    }
+    Ok(present)
+}
+
+/// The CTEs that make a prune skip a parent with a child row it cannot lock: one per
+/// child table locking the children of the parents in `parents` (an SQL array of their
+/// ids) `FOR UPDATE SKIP LOCKED`, and `held`, the ids (column `parent_key`, of SQL type
+/// `key_type`) of the parents with a child that the snapshot sees but the lock did not
+/// take (held by another transaction, or deleted since the snapshot): a hashed EXCEPT
+/// ALL of the two reads, linear in the child rows. Ends with a comma.
+fn held_children_ctes(
+    children: &[&ChildTable],
+    parent_key: &str,
+    key_type: &str,
+    parents: &str,
+) -> String {
+    let mut sql = String::new();
+    let mut held = Vec::new();
+    for c in children {
+        // Writing to a String cannot fail.
+        let _ = write!(
+            sql,
+            "{cte} AS MATERIALIZED (
+                 SELECT {key} FROM {table}
+                 WHERE {parent_key} = ANY ({parents})
+                 FOR UPDATE SKIP LOCKED
+             ),
+             ",
+            cte = c.cte,
+            key = c.key,
+            table = c.table,
+        );
+        held.push(format!(
+            "SELECT h.{parent_key} FROM (
+                 SELECT {key} FROM {table} WHERE {parent_key} = ANY ({parents})
+                 EXCEPT ALL SELECT * FROM {cte}) h",
+            cte = c.cte,
+            key = c.key,
+            table = c.table,
+        ));
+    }
+    if held.is_empty() {
+        held.push(format!(
+            "SELECT NULL::{key_type} AS {parent_key} WHERE false"
+        ));
+    }
+    let _ = write!(
+        sql,
+        "held AS (
+             {}
+         ),",
+        held.join("\n             UNION ALL\n             ")
+    );
+    sql
+}
+
+/// The terminal-transaction prune's statement ([`terminal_transactions_batch`]) for the
+/// child tables of `children` this schema has.
+fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
+    let held = held_children_ctes(
+        children,
+        "transactional_id",
+        "text",
+        "ARRAY(SELECT c.transactional_id FROM candidates c)",
+    );
+    format!(
+        "WITH candidates AS MATERIALIZED (
+             SELECT t.transactional_id FROM kafka.transactions t
+             WHERE t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')
+               AND t.last_updated_at < NOW() - ($1 || ' seconds')::interval
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED
+         ),
+         -- The children of the candidates, locked without waiting: a row another
+         -- transaction holds is left out of the lock but not of the plain read, which
+         -- keeps its parent.
+         {held}
+         doomed AS (
+             DELETE FROM kafka.transactions t
+             WHERE t.transactional_id = ANY (ARRAY(
+                 SELECT c.transactional_id FROM candidates c
+                 EXCEPT SELECT h.transactional_id FROM held h))
+             RETURNING 1
+         )
+         SELECT (SELECT count(*) FROM doomed)::bigint AS deleted,
+                (SELECT count(*) FROM candidates)::bigint AS locked"
+    )
+}
+
+/// Terminal transaction rows idle past [`TERMINAL_TXN_RETENTION`], one batch; returns
+/// the rows deleted and whether the batch locked any (a candidate it keeps stays
+/// locked). They go before the producer prune in a pass's first turns, since their
+/// foreign key on producer_ids keeps those producers (the prune skips a producer still
+/// referenced and examines it again on its next lap). A producer that resumes a terminal
+/// transactional id within the window keeps its row; one that resumes after the prune
+/// re-creates it with InitProducerId, matching Kafka's transactional.id expiration.
 ///
 /// Index-driven and bounded: the partial index idx_transactions_terminal
 /// (last_updated_at) WHERE the state is terminal holds exactly the rows this deletes,
 /// oldest first, so a pass with none due costs one descent; batches of
 /// [`RETENTION_DELETE_BATCH`] rows (the transactional ids are client-chosen, so their
-/// number is too).
+/// number is too). Each candidate's children are found through the primary keys of
+/// kafka.txn_partitions, kafka.txn_groups and kafka.txn_pending_offsets (all lead with
+/// the transactional id), read twice (locked, and from the snapshot) and compared with
+/// hashed set operations: time and memory linear in the candidates plus their child
+/// rows, which the cascade deletes anyway (a transaction's partitions and pending
+/// offsets are bounded by the partition cap, its groups by the request sizes that
+/// added them).
 ///
 /// Concurrency: rows another transaction holds (InitProducerId, EndTxn and
 /// AddPartitionsToTxn update or reference them) are skipped, not waited for, and taken
 /// by a later batch: the worker's group commit holds the rows of every request in its
 /// batch until one commit, so an on-demand sweep that waited for one of them while
-/// holding another the batch then needs was a deadlock. Skipping keeps only this
-/// statement out of such a cycle: the rows it deletes stay held to the end of the pass,
-/// which is why no later statement of the pass waits for a row either ("Lock waits" on
-/// [`PostgresStore::run_retention_sweep`]).
-fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<u64> {
+/// holding another the batch then needs was a deadlock. The same holds for the rows
+/// the delete cascades to: a worker batch's DeleteTopics deletes a topic's
+/// txn_partitions and txn_pending_offsets rows through their foreign keys on
+/// kafka.topics without touching the transaction row, and an operator's transaction can
+/// hold any of them. So each candidate's children are locked `FOR UPDATE SKIP LOCKED`
+/// first, and a candidate with a child the lock skipped (held, or deleted since the
+/// snapshot) is kept, locked, for a later batch: the cascade then deletes only rows this
+/// statement holds. A child row added since the snapshot needs a KEY SHARE lock on its
+/// transaction row, which conflicts with the candidate lock, so it was either committed
+/// before that lock (and nothing holds it) or is not added before this commits. Skipping
+/// keeps only this statement out of such a cycle: the rows it deletes or locks stay held
+/// to the end of the pass, which is why no later statement of the pass waits for a row
+/// either ("Lock waits" on [`PostgresStore::run_retention_sweep`]).
+fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<(u64, bool)> {
+    let children = present_children(client, &TXN_CHILDREN)?;
     let table = client.update(
-        "DELETE FROM kafka.transactions
-         WHERE ctid = ANY (ARRAY(
-             SELECT t.ctid FROM kafka.transactions t
-             WHERE t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')
-               AND t.last_updated_at < NOW() - ($1 || ' seconds')::interval
-             LIMIT $2
-             FOR UPDATE SKIP LOCKED))
-         RETURNING 1",
+        &terminal_txn_prune_sql(&children),
         None,
         &[
             whole_seconds(TERMINAL_TXN_RETENTION).into(),
             RETENTION_DELETE_BATCH.into(),
         ],
     )?;
-    Ok(row_count(table.len()))
+    let row = table.first();
+    let deleted: i64 = row.get_by_name("deleted")?.unwrap_or(0);
+    let locked: i64 = row.get_by_name("locked")?.unwrap_or(0);
+    Ok((u64::try_from(deleted).unwrap_or(0), locked > 0))
 }
 
 /// The stale-producer prune's statement: examine the next [`RETENTION_DELETE_BATCH`]
@@ -1763,7 +1936,8 @@ fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<u64> {
 /// idx_producer_ids_last_active, after the cursor (`$3`, `$4`: last_active_at in epoch
 /// microseconds and the id) when there is one, and delete those not referenced by a
 /// transaction row and without recent sequence activity, with their sequences. Returns
-/// the rows deleted, the candidates examined and the key of the last one.
+/// the rows deleted, the producer rows locked, the candidates examined and the key of the
+/// last one.
 ///
 /// The deletes name their rows by `= ANY (ARRAY(...))`, not a join with the CTE: a join
 /// lets the planner hash the candidates and read kafka.producer_ids (and, for the
@@ -1792,17 +1966,38 @@ fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<u64> {
 /// for more than half the window, the only ones this can take
 /// (`producers::read_producer_state`), before it writes them: a Produce open while this
 /// runs holds the producer row, which this skips; one that comes after this deleted the
-/// row waits for this commit and starts the producer afresh. The sequence rows of a
-/// locked producer are written only by a transaction that holds the producer row
-/// first, so their DELETE does not wait either.
+/// row waits for this commit and starts the producer afresh. The sequence and batch rows
+/// of a locked producer are not only written through the producer row: a worker batch's
+/// DeleteTopics deletes a topic's rows of both through their foreign keys on
+/// kafka.topics, and an operator's transaction can hold any of them. So the children of
+/// the locked producers are locked `FOR UPDATE SKIP LOCKED` too, and a producer with a
+/// child the lock skipped (held, or deleted since the snapshot) is kept, locked, for the
+/// next lap: the deletes of the sequences and the cascade to their batches take only rows
+/// this statement holds. A child row added since the snapshot needs the producer row (a
+/// Produce of a producer idle this long refreshes it first), so it is not added before
+/// this commits, or its Produce committed a newer producer version the lock re-check
+/// keeps. The foreign key of kafka.transactions on each deleted id is checked without a
+/// wait: a transaction row visible to the snapshot keeps the producer above, and one
+/// added since holds a KEY SHARE lock on the producer row until it commits, which the
+/// candidate lock skips.
 ///
-/// Cost: one tuple lock per producer it deletes, no more than the deletes themselves
-/// (at most [`RETENTION_DELETE_BATCH`] a statement); kept candidates are not locked.
+/// Cost: one tuple lock per producer it locks and one per child row of those (no more
+/// than the deletes themselves: at most [`RETENTION_DELETE_BATCH`] producers a statement,
+/// each with a sequence row per partition it wrote and up to 5 cached batches each),
+/// read twice through the primary keys (both lead with producer_id) and compared with
+/// hashed set operations, linear in those rows; candidates not locked cost nothing more.
+/// A producer kept for a held child stays locked to the end of the pass.
 ///
 /// `test_pause_ms` > 0 (`pg_kafka.test_producer_prune_pause_ms`, tests only) adds a
 /// one-time sleep to the candidates, between the statement's snapshot and the victims'
 /// locks.
-fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32) -> String {
+fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32, children: &[&ChildTable]) -> String {
+    let held = held_children_ctes(
+        children,
+        "producer_id",
+        "bigint",
+        "ARRAY(SELECT v.producer_id FROM victims v)",
+    );
     let after = if with_cursor {
         "AND (p.last_active_at, p.producer_id)
              > (TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 microsecond', $4::bigint)"
@@ -1830,15 +2025,14 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32) -> String {
          -- skipped (examined again on the next lap), so this statement never waits
          -- for a producer row and cannot close a lock cycle with a transaction that
          -- writes several of them.
-         victims AS (
+         victims AS MATERIALIZED (
              SELECT p.producer_id FROM kafka.producer_ids p
              WHERE p.producer_id = ANY (ARRAY(SELECT c.producer_id FROM candidates c))
                -- Repeated from candidates: the lock re-checks this condition on the
                -- newest version of a row updated since the statement's snapshot, so
                -- an InitProducerId or epoch bump that revived an idle producer and
                -- committed meanwhile keeps it. It is the only re-check: the DELETE
-               -- below takes exactly the rows locked here, which nothing changes
-               -- before it.
+               -- below takes only rows locked here, which nothing changes before it.
                AND p.last_active_at < NOW() - ($1 || ' seconds')::interval
                AND NOT EXISTS (
                    SELECT 1 FROM kafka.transactions t
@@ -1854,9 +2048,17 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32) -> String {
                )
              FOR UPDATE OF p SKIP LOCKED
          ),
+         -- Their sequences and cached batches, locked without waiting: a worker
+         -- batch's DeleteTopics deletes a topic's rows of both through the foreign
+         -- key on kafka.topics without touching the producer row, and an operator can
+         -- hold any of them. A row left out of the lock but seen by the plain read
+         -- keeps its producer.
+         {held}
          doomed AS (
              DELETE FROM kafka.producer_ids p
-             WHERE p.producer_id = ANY (ARRAY(SELECT v.producer_id FROM victims v))
+             WHERE p.producer_id = ANY (ARRAY(
+                 SELECT v.producer_id FROM victims v
+                 EXCEPT SELECT h.producer_id FROM held h))
              RETURNING p.producer_id
          ),
          seqs AS (
@@ -1864,6 +2066,7 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32) -> String {
              WHERE s.producer_id = ANY (ARRAY(SELECT d.producer_id FROM doomed d))
          )
          SELECT (SELECT count(*) FROM doomed)::bigint AS deleted,
+                (SELECT count(*) FROM victims)::bigint AS locked,
                 (SELECT count(*) FROM candidates)::bigint AS examined,
                 last.at_us, last.producer_id
          FROM (SELECT 1) AS one
@@ -1876,9 +2079,13 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32) -> String {
     )
 }
 
+/// What one producer-prune batch did: the producers it deleted, whether it locked any
+/// producer row, and the cursor for the next batch.
+type PruneBatch = (u64, bool, Option<(i64, i64)>);
+
 /// Producers idle past [`PRODUCER_ID_RETENTION`] and not referenced by any remaining
-/// transaction row, one batch from `cursor`; returns the ids deleted and the cursor for
-/// the next batch ([`retention::next_prune_cursor`]: `None` once it reached the end).
+/// transaction row, one batch from `cursor`; returns the ids deleted, whether it locked
+/// any producer row, and the cursor for the next batch ([`retention::next_prune_cursor`]: `None` once it reached the end).
 /// Their sequences go with them (no foreign key between the two tables, so one
 /// statement keeps it atomic).
 ///
@@ -1895,17 +2102,18 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32) -> String {
 fn stale_producers_batch(
     client: &mut SpiClient<'_>,
     cursor: Option<(i64, i64)>,
-) -> Result<(u64, Option<(i64, i64)>)> {
+) -> Result<PruneBatch> {
     let window = whole_seconds(PRODUCER_ID_RETENTION);
     let pause_ms = crate::config::TEST_PRODUCER_PRUNE_PAUSE_MS.get();
+    let children = present_children(client, &PRODUCER_CHILDREN)?;
     let table = match cursor {
         None => client.update(
-            &producer_prune_sql(false, pause_ms),
+            &producer_prune_sql(false, pause_ms, &children),
             None,
             &[window.into(), RETENTION_DELETE_BATCH.into()],
         )?,
         Some((at_us, producer_id)) => client.update(
-            &producer_prune_sql(true, pause_ms),
+            &producer_prune_sql(true, pause_ms, &children),
             None,
             &[
                 window.into(),
@@ -1917,6 +2125,7 @@ fn stale_producers_batch(
     };
     let row = table.first();
     let n: i64 = row.get_by_name("deleted")?.unwrap_or(0);
+    let locked: i64 = row.get_by_name("locked")?.unwrap_or(0);
     let examined: i64 = row.get_by_name("examined")?.unwrap_or(0);
     let last = match (
         row.get_by_name::<i64, _>("at_us")?,
@@ -1928,6 +2137,7 @@ fn stale_producers_batch(
     let examined = u64::try_from(examined).unwrap_or(0);
     Ok((
         u64::try_from(n).unwrap_or(0),
+        locked > 0,
         retention::next_prune_cursor(examined, RETENTION_DELETE_BATCH, last),
     ))
 }
@@ -2041,22 +2251,107 @@ fn orphaned_shadow_rows_batch(client: &mut SpiClient<'_>) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{producer_prune_sql, AffectedPartitions};
+    use super::{
+        producer_prune_sql, terminal_txn_prune_sql, AffectedPartitions, PRODUCER_CHILDREN,
+        TXN_CHILDREN,
+    };
+
+    fn all<T>(children: &[T]) -> Vec<&T> {
+        children.iter().collect()
+    }
+
+    /// The text between `from` and `to` in `sql` (empty when either is missing).
+    fn between<'a>(sql: &'a str, from: &str, to: &str) -> &'a str {
+        sql.split(from)
+            .nth(1)
+            .and_then(|rest| rest.split(to).next())
+            .unwrap_or_default()
+    }
+
+    /// The prunes lock their child tables' rows FOR UPDATE, which needs UPDATE: the worker
+    /// role has it on each (the privileges test's scan of the worker's SQL does not see
+    /// table names built into a statement).
+    #[test]
+    fn worker_may_lock_every_child_table() {
+        use crate::kafka::storage::privileges::WORKER_TABLE_GRANTS;
+        for child in TXN_CHILDREN.iter().chain(PRODUCER_CHILDREN.iter()) {
+            assert!(
+                WORKER_TABLE_GRANTS
+                    .iter()
+                    .any(|(t, privs)| *t == child.table && privs.contains(&"UPDATE")),
+                "{} needs UPDATE for its row locks",
+                child.table
+            );
+        }
+    }
+
+    /// A schema without a child table (0.0.0 has no txn_partitions, txn_groups or
+    /// producer_batches) gets statements that do not name it, and with no child at all
+    /// an empty `held`.
+    #[test]
+    fn prunes_name_only_the_child_tables_present() {
+        let sql = terminal_txn_prune_sql(&[&TXN_CHILDREN[2]]);
+        assert!(!sql.contains("kafka.txn_partitions") && !sql.contains("kafka.txn_groups"));
+        assert!(sql.contains("kafka.txn_pending_offsets"));
+        let sql = producer_prune_sql(false, 0, &[]);
+        assert!(!sql.contains("kafka.producer_batches") && !sql.contains("_locked"));
+        assert!(sql.contains("SELECT NULL::bigint AS producer_id WHERE false"));
+    }
+
+    /// Every child row a prune's delete reaches (written out or through ON DELETE
+    /// CASCADE) is locked without waiting first, and a parent whose children were not
+    /// all locked is not deleted: a DeleteTopics in a worker batch holds such children
+    /// without their parent.
+    #[test]
+    fn prunes_lock_every_child_row_without_waiting() {
+        for (sql, children, delete) in [
+            (
+                &*terminal_txn_prune_sql(&all(&TXN_CHILDREN)),
+                &[
+                    ("parts_locked AS", "kafka.txn_partitions"),
+                    ("groups_locked AS", "kafka.txn_groups"),
+                    ("offsets_locked AS", "kafka.txn_pending_offsets"),
+                ][..],
+                "DELETE FROM kafka.transactions",
+            ),
+            (
+                &*producer_prune_sql(false, 0, &all(&PRODUCER_CHILDREN)),
+                &[
+                    ("seqs_locked AS", "kafka.producer_sequences"),
+                    ("batches_locked AS", "kafka.producer_batches"),
+                ][..],
+                "DELETE FROM kafka.producer_ids",
+            ),
+        ] {
+            for (cte, table) in children {
+                let body = between(sql, cte, "),");
+                assert!(
+                    body.contains(table) && body.contains("FOR UPDATE SKIP LOCKED"),
+                    "{cte} must lock {table} without waiting: {body}"
+                );
+            }
+            let doomed = between(sql, delete, "RETURNING");
+            assert!(
+                doomed.contains("EXCEPT SELECT h.") && doomed.contains("FROM held h"),
+                "the delete must leave out parents with held children: {doomed}"
+            );
+        }
+    }
 
     /// The prune locks its victims without waiting and repeats the idle condition on
     /// the row itself: it is all the lock re-checks on a concurrently revived producer.
     #[test]
     fn producer_prune_locks_without_waiting_and_rechecks_the_idle_window() {
         for with_cursor in [false, true] {
-            let sql = producer_prune_sql(with_cursor, 0);
+            let sql = producer_prune_sql(with_cursor, 0, &all(&PRODUCER_CHILDREN));
             assert!(
                 !sql.contains("pg_sleep"),
                 "the production statement never sleeps"
             );
             let victims = sql
-                .split("victims AS (")
+                .split("victims AS MATERIALIZED (")
                 .nth(1)
-                .and_then(|rest| rest.split("doomed AS (").next())
+                .and_then(|rest| rest.split("seqs_locked AS").next())
                 .unwrap_or_default();
             assert!(
                 victims.contains("AND p.last_active_at < NOW() - ($1 || ' seconds')::interval"),
@@ -2080,9 +2375,9 @@ mod tests {
     /// The test pause sits in the candidates, before the victims take their locks.
     #[test]
     fn producer_prune_test_pause_precedes_the_locks() {
-        let sql = producer_prune_sql(false, 1500);
+        let sql = producer_prune_sql(false, 1500, &all(&PRODUCER_CHILDREN));
         let pause = sql.find("pg_sleep(1.5)");
-        let victims = sql.find("victims AS (");
+        let victims = sql.find("victims AS MATERIALIZED (");
         assert!(
             matches!((pause, victims), (Some(p), Some(v)) if p < v),
             "{sql}"

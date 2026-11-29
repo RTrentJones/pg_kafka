@@ -992,7 +992,9 @@ CREATE TABLE kafka.txn_partitions (
 CREATE INDEX idx_txn_partitions_topic ON kafka.txn_partitions(topic_id);
 
 GRANT SELECT ON kafka.txn_partitions TO pgkafka_reader;
-GRANT SELECT, INSERT, DELETE ON kafka.txn_partitions TO pgkafka_worker;
+-- UPDATE for the retention sweep, which locks a terminal transaction's rows FOR
+-- UPDATE SKIP LOCKED before its delete cascades to them; the worker never updates them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_partitions TO pgkafka_worker;
 COMMENT ON TABLE kafka.txn_partitions IS 'Partitions added (AddPartitionsToTxn) to the open transaction of each transactional id.';
 
 -- Consumer groups added (AddOffsetsToTxn) to the open transaction of a transactional id.
@@ -1006,7 +1008,9 @@ CREATE TABLE kafka.txn_groups (
 );
 
 GRANT SELECT ON kafka.txn_groups TO pgkafka_reader;
-GRANT SELECT, INSERT, DELETE ON kafka.txn_groups TO pgkafka_worker;
+-- UPDATE for the retention sweep, which locks a terminal transaction's rows FOR
+-- UPDATE SKIP LOCKED before its delete cascades to them; the worker never updates them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_groups TO pgkafka_worker;
 COMMENT ON TABLE kafka.txn_groups IS 'Consumer groups added (AddOffsetsToTxn) to the open transaction of each transactional id.';
 
 -- =============================================================================

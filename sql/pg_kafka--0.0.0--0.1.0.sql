@@ -1261,7 +1261,9 @@ ON kafka.txn_pending_offsets(group_id, topic_id, partition_id);
 GRANT SELECT ON kafka.producer_batches TO pgkafka_reader;
 GRANT SELECT ON kafka.txn_partitions TO pgkafka_reader;
 GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.producer_batches TO pgkafka_worker;
-GRANT SELECT, INSERT, DELETE ON kafka.txn_partitions TO pgkafka_worker;
+-- UPDATE for the retention sweep, which locks a terminal transaction's rows FOR
+-- UPDATE SKIP LOCKED before its delete cascades to them; the worker never updates them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_partitions TO pgkafka_worker;
 
 COMMENT ON TABLE kafka.producer_batches IS 'Last 5 batches per idempotent producer and partition (sequence range, base offset) for duplicate detection.';
 COMMENT ON TABLE kafka.txn_partitions IS 'Partitions added (AddPartitionsToTxn) to the open transaction of each transactional id.';
@@ -1277,7 +1279,9 @@ CREATE TABLE kafka.txn_groups (
 );
 
 GRANT SELECT ON kafka.txn_groups TO pgkafka_reader;
-GRANT SELECT, INSERT, DELETE ON kafka.txn_groups TO pgkafka_worker;
+-- UPDATE for the retention sweep, which locks a terminal transaction's rows FOR
+-- UPDATE SKIP LOCKED before its delete cascades to them; the worker never updates them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_groups TO pgkafka_worker;
 COMMENT ON TABLE kafka.txn_groups IS 'Consumer groups added (AddOffsetsToTxn) to the open transaction of each transactional id.';
 
 -- =============================================================================
