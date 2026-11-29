@@ -777,7 +777,9 @@ impl ConsumerGroup {
 
     /// [`Self::remove_member`] without choosing a new leader or emptying the group: the
     /// caller removing several members follows the last with [`Self::settle_removals`].
-    /// O(1) time.
+    /// Time O(length of `member_id`) for the two lookups by id, plus the member's protocol
+    /// names (each distinct one taken out of the group's per-name counts, hashed once), plus
+    /// freeing what the member held; no other member is visited.
     pub(super) fn take_member(&mut self, member_id: &str, out: &mut Vec<Delivery>) -> bool {
         let Some(removed) = self.members.remove(member_id) else {
             return false;

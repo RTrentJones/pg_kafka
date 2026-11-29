@@ -1098,10 +1098,17 @@ impl GroupCoordinator {
     /// leavers complete is completed and then restarted by the next; here it completes
     /// once, with the members that remain.)
     ///
-    /// Cost, for `n` entries naming members of a group of `m`: one groups lock and one
-    /// lookup; time O(n) plus O(m) once for the reaction; memory O(n) for the codes, plus
-    /// the answers of the removed members' held requests. One LOG line per request that
-    /// removes a member (none otherwise), never a copy of the group id per entry.
+    /// Cost, for `n` entries of `L` member-id bytes in all naming members of a group of
+    /// `m`: one groups lock and one group lookup; time O(L) to look the entries up by id
+    /// (a repeat finds nothing the second time), plus, per member removed,
+    /// [`ConsumerGroup::take_member`] (its protocol names), then once for the reaction:
+    /// choosing a new leader if the leader left (O(m) id comparisons), the state change
+    /// (a join phase it completes answers the held JoinGroups, the leader's listing every
+    /// member's metadata) and one recount (O(m) members and their protocol entries, at most
+    /// `MAX_MEMBER_PROTOCOLS` each). Memory O(n) for the codes, plus the answers of the
+    /// removed members' held requests and of a completed join phase. One LOG line per
+    /// request that removes a member (none otherwise), never a copy of the group id per
+    /// entry.
     pub fn leave_members<'a>(
         &self,
         group_id: &str,

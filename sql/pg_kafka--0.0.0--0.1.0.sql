@@ -662,7 +662,7 @@ BEGIN
             EXIT body;
         END IF;
         -- The maintenance lock first, before this call locks any table (the leaf check
-        -- below opens every leaf). A retention sweep already holds it.
+        -- below locks every leaf, see there). A retention sweep already holds it.
         IF NOT kafka.try_maintenance_lock() THEN
             RAISE WARNING 'pg_kafka: could not drop time partition % (another session holds the maintenance lock); will retry', p_partition;
             lock_timed_out := true;
@@ -670,8 +670,11 @@ BEGIN
         END IF;
         IF NOT EXISTS (SELECT 1 FROM kafka.message_partitions() p
                        WHERE p.partition_oid = p_partition AND NOT p.is_default) THEN
-            -- message_partitions() opens each leaf, so this check can wait behind a
-            -- concurrent drop of p_partition and then miss it: gone is not an error.
+            -- message_partitions() reads each leaf's bound with pg_get_expr(), which
+            -- takes ACCESS SHARE on the leaf, so this check can wait behind a concurrent
+            -- drop of p_partition; once that drop commits, the leaf's pg_class row (still
+            -- in this statement's snapshot) has no bound left and is listed as the
+            -- DEFAULT leaf, so the check fails: a leaf that is gone is not an error.
             IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = p_partition) THEN
                 EXIT body;
             END IF;
