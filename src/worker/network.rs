@@ -77,7 +77,7 @@ pub(super) fn start(
     shadow_store: &ShadowStore<PostgresStore>,
 ) -> Network {
     let securities = build_listener_securities(security)
-        .unwrap_or_else(|e| pgrx::error!("pg_kafka listener security: {}", e));
+        .unwrap_or_else(|e| crate::pg_error!("pg_kafka listener security: {}", e));
     let sockets = bind_listeners(security);
     // SEC-7: warn loudly about listeners reachable from other hosts that do not
     // authenticate clients (and SASL/PLAIN in clear text), so an operator does not
@@ -124,7 +124,7 @@ pub(super) fn start(
     let handle = std::thread::Builder::new()
         .name("pg_kafka-net".to_string())
         .spawn(move || run_network_thread(parts))
-        .unwrap_or_else(|e| pgrx::error!("Failed to spawn network thread: {}", e));
+        .unwrap_or_else(|e| crate::pg_error!("Failed to spawn network thread: {}", e));
 
     Network {
         handle,
@@ -198,14 +198,14 @@ fn bind_listeners(settings: &SecuritySettings) -> Vec<std::net::TcpListener> {
             let addr = spec.bind_addr();
             let listener = std::net::TcpListener::bind(&addr).unwrap_or_else(|e| {
                 if i == 0 {
-                    pgrx::error!(
+                    crate::pg_error!(
                         "FATAL: Cannot bind to {}: {}. Check if port {} is already in use.",
                         addr,
                         e,
                         spec.port
                     );
                 }
-                pgrx::error!(
+                crate::pg_error!(
                     "FATAL: Cannot bind pg_kafka listener {}://{}: {}",
                     spec.protocol.name(),
                     addr,
@@ -213,7 +213,7 @@ fn bind_listeners(settings: &SecuritySettings) -> Vec<std::net::TcpListener> {
                 )
             });
             if let Err(e) = listener.set_nonblocking(true) {
-                pgrx::error!("Failed to set non-blocking mode: {}", e);
+                crate::pg_error!("Failed to set non-blocking mode: {}", e);
             }
             pg_log!("TCP listener bound to {} ({})", addr, spec.protocol.name());
             listener

@@ -31,14 +31,14 @@ const MAX_USERNAME_LEN: usize = 255;
 
 fn check_username(username: &str) {
     if username.is_empty() || username.len() > MAX_USERNAME_LEN {
-        pgrx::error!("Kafka user name must be 1 to {MAX_USERNAME_LEN} bytes long");
+        crate::pg_error!("Kafka user name must be 1 to {MAX_USERNAME_LEN} bytes long");
     }
 }
 
 /// `iterations` if it is in Kafka's accepted range, else an ERROR.
 fn check_iterations(iterations: u32) -> u32 {
     if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
-        pgrx::error!("iterations must be between {MIN_ITERATIONS} and {MAX_ITERATIONS}");
+        crate::pg_error!("iterations must be between {MIN_ITERATIONS} and {MAX_ITERATIONS}");
     }
     iterations
 }
@@ -55,7 +55,7 @@ fn user_exists(username: &str) -> bool {
         "SELECT EXISTS (SELECT 1 FROM kafka.sasl_credentials WHERE username = $1)",
         &[username.into()],
     )
-    .unwrap_or_else(|e| pgrx::error!("{}", e))
+    .unwrap_or_else(|e| crate::pg_error!("{}", e))
     .unwrap_or(false)
 }
 
@@ -80,12 +80,12 @@ fn upsert_credential(username: &str, cred: &ScramCredential) {
             cred.server_key.clone().into(),
         ],
     )
-    .unwrap_or_else(|e| pgrx::error!("{}", e));
+    .unwrap_or_else(|e| crate::pg_error!("{}", e));
 }
 
 fn set_password(username: &str, password: &str, iterations: u32) {
     if password.is_empty() {
-        pgrx::error!("password must not be empty");
+        crate::pg_error!("password must not be empty");
     }
     for m in ScramMechanism::STORED {
         upsert_credential(
@@ -101,7 +101,7 @@ fn set_password(username: &str, password: &str, iterations: u32) {
 fn pg_kafka_create_user(username: &str, password: &str, iterations: default!(i32, 4096)) {
     let iterations = check_user_args(username, iterations);
     if user_exists(username) {
-        pgrx::error!("Kafka user \"{}\" already exists", username);
+        crate::pg_error!("Kafka user \"{}\" already exists", username);
     }
     set_password(username, password, iterations);
 }
@@ -112,7 +112,7 @@ fn pg_kafka_create_user(username: &str, password: &str, iterations: default!(i32
 fn pg_kafka_alter_user(username: &str, password: &str, iterations: default!(i32, 4096)) {
     let iterations = check_user_args(username, iterations);
     if !user_exists(username) {
-        pgrx::error!("Kafka user \"{}\" does not exist", username);
+        crate::pg_error!("Kafka user \"{}\" does not exist", username);
     }
     set_password(username, password, iterations);
 }
@@ -125,7 +125,7 @@ fn pg_kafka_alter_user(username: &str, password: &str, iterations: default!(i32,
 #[pg_extern(volatile)]
 fn pg_kafka_set_user_verifier(username: &str, verifier: &str) {
     let cred = ScramCredential::from_verifier(verifier)
-        .unwrap_or_else(|e| pgrx::error!("invalid SCRAM verifier: {}", e));
+        .unwrap_or_else(|e| crate::pg_error!("invalid SCRAM verifier: {}", e));
     check_username(username);
     check_iterations(cred.iterations);
     upsert_credential(username, &cred);
@@ -140,7 +140,7 @@ fn pg_kafka_drop_user(username: &str) -> bool {
          SELECT count(*) FROM d",
         &[username.into()],
     )
-    .unwrap_or_else(|e| pgrx::error!("{}", e))
+    .unwrap_or_else(|e| crate::pg_error!("{}", e))
     .unwrap_or(0)
         > 0
 }
