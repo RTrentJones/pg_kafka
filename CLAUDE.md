@@ -520,8 +520,11 @@ filter (`RUST_LOG=debug cargo pgrx run pg14`).
 
 - **pgrx 0.16.1:** the extension framework (nightly toolchain)
 - **tokio 1.48:** the network runtime inside the background worker
-- **kafka-protocol 0.17:** wire types, patched (`[patch.crates-io]` in `Cargo.toml`) to a pinned
-  fork that bounds allocation and decompression sizes
+- **kafka-protocol 0.17:** wire types, patched (`[patch.crates-io]` in `Cargo.toml`, also in
+  `fuzz/` and `kafka_test/`) to a vendored copy, `vendor/kafka-protocol`, of a pinned fork that
+  bounds allocation and decompression sizes; the copy also refuses a compact string longer than
+  `i16::MAX` bytes as it is decoded, as Kafka does (a request with one closes the connection).
+  Change it only there, and say so in its `Cargo.toml` header
 - **crossbeam-channel 0.5:** network thread ↔ DB thread
 - **rustls 0.23 (ring):** TLS listeners; ring also provides the SCRAM primitives
 - **rdkafka 0.36:** the shadow-mode producer (system OpenSSL; never `ssl-vendored`) and the E2E client

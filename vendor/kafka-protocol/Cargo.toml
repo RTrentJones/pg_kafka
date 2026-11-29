@@ -1,8 +1,9 @@
 # Vendored from https://github.com/RTrentJones/kafka-protocol-rs at
 # 642043e3a6681e51e2b6d37e5c8b69c2db633ea6 (kafka-protocol 0.17.0 plus pg_kafka's decoder caps),
 # with only the crate itself (src/, licenses, README); the codegen workspace member and the
-# integration tests (testcontainers) are left out. No change on top of that rev. See
-# ../../Cargo.toml [patch.crates-io].
+# integration tests (testcontainers) are left out. Changes on top of that rev: the CompactString
+# decoders refuse a string longer than i16::MAX bytes (protocol/types.rs, StringTooLong), as Kafka's
+# generated readers do at every version. See ../../Cargo.toml [patch.crates-io].
 [package]
 name = "kafka-protocol"
 version = "0.17.0"

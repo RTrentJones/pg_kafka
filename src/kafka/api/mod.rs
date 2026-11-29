@@ -29,7 +29,7 @@ use bytes::{Bytes, BytesMut};
 use crossbeam_channel::Sender;
 use kafka_protocol::messages::ResponseHeader;
 use kafka_protocol::protocol::{
-    Decodable, Encodable, HeaderVersion, Message, Request as WireRequest,
+    types::StringTooLong, Decodable, Encodable, HeaderVersion, Message, Request as WireRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::warn;
@@ -386,6 +386,16 @@ fn decode_wire<A: KafkaApi>(
         Ok(Ok(wire)) => Some(A::decode(wire, header)),
         // A decode the meter stopped looks truncated; the caller reports it.
         Ok(Err(_)) | Err(_) if buf.stopped() => None,
+        // A string longer than Kafka reads (any field, at any version; refused by the
+        // vendored decoder): Kafka's readers throw and the broker closes the connection.
+        // Answering would take the request's ids no further, and a string this long cannot
+        // be encoded back at a non-flexible version.
+        Ok(Err(e)) if e.downcast_ref::<StringTooLong>().is_some() => {
+            warn!("Refusing {} v{version}: {e}", A::NAME);
+            Some(Err(Rejection::Close(
+                "a string field is longer than 32767 bytes",
+            )))
+        }
         Ok(Err(e)) => {
             warn!("Failed to decode {} v{version} body: {e}", A::NAME);
             None

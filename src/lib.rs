@@ -62,7 +62,8 @@ macro_rules! pg_warning {
 /// formatted in unit tests). The message is formatted only when DEBUG1 goes anywhere
 /// ([`debug1_is_logged`]): `pgrx::debug1!` formats it before Postgres decides to drop it, and
 /// with the default `log_min_messages` (WARNING) every call would otherwise cost the
-/// formatting of arguments that may hold client strings of up to 32 KB.
+/// formatting of arguments that may hold client strings of up to 32,767 bytes (the request
+/// decoder refuses a longer one).
 #[macro_export]
 macro_rules! pg_debug {
     ($($arg:tt)*) => {{

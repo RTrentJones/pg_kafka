@@ -426,6 +426,47 @@ impl<T: NewType<StrBytes>> Decoder<T> for String {
     }
 }
 
+/// The longest string field Kafka reads, in bytes. Kafka's generated readers refuse a longer
+/// string at every version, compact or not; a non-compact length (an `i16`) cannot exceed it.
+pub const MAX_STRING_LENGTH: usize = i16::MAX as usize;
+
+/// A [`CompactString`] decoded with a length over [`MAX_STRING_LENGTH`]. It is the error a
+/// decode returns (inside the `anyhow::Error`, for `downcast_ref`), so a broker can tell it from
+/// a malformed body: Kafka refuses such a request, and a string this long could not be encoded
+/// back at a non-flexible version (`String` refuses it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StringTooLong {
+    /// The length the request gave, in bytes.
+    pub length: u64,
+}
+
+impl std::fmt::Display for StringTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "string length {} exceeds the maximum of {MAX_STRING_LENGTH} bytes",
+            self.length
+        )
+    }
+}
+
+impl std::error::Error for StringTooLong {}
+
+/// The byte length of a compact string or null whose length prefix is `n` (`None` for null),
+/// refusing one over [`MAX_STRING_LENGTH`] before anything is read or allocated for it.
+fn compact_string_length(n: u32) -> Result<Option<usize>> {
+    match n {
+        0 => Ok(None),
+        n => {
+            let len = n - 1;
+            if len as usize > MAX_STRING_LENGTH {
+                return Err(StringTooLong { length: len.into() }.into());
+            }
+            Ok(Some(len as usize))
+        }
+    }
+}
+
 /// A string whose length is encoded with a `u32` or varint.
 #[derive(Debug, Copy, Clone, Default)]
 pub struct CompactString;
@@ -525,10 +566,9 @@ impl<T: NewType<StrBytes>> Encoder<&T> for CompactString {
 
 impl Decoder<Option<StdString>> for CompactString {
     fn decode<B: ByteBuf>(&self, buf: &mut B) -> Result<Option<StdString>> {
-        match UnsignedVarInt.decode(buf)? {
-            0 => Ok(None),
-            n => {
-                let len = (n - 1) as usize;
+        match compact_string_length(UnsignedVarInt.decode(buf)?)? {
+            None => Ok(None),
+            Some(len) => {
                 if len > buf.remaining() {
                     bail!(
                         "String length {len} exceeds remaining buffer ({})",
@@ -545,10 +585,10 @@ impl Decoder<Option<StdString>> for CompactString {
 
 impl<T: NewType<StrBytes>> Decoder<Option<T>> for CompactString {
     fn decode<B: ByteBuf>(&self, buf: &mut B) -> Result<Option<T>> {
-        match UnsignedVarInt.decode(buf)? {
-            0 => Ok(None),
-            n => {
-                let strbuf = StrBytes::try_from(buf.try_get_bytes((n - 1) as usize)?)?;
+        match compact_string_length(UnsignedVarInt.decode(buf)?)? {
+            None => Ok(None),
+            Some(len) => {
+                let strbuf = StrBytes::try_from(buf.try_get_bytes(len)?)?;
                 Ok(Some(strbuf.into()))
             }
         }
