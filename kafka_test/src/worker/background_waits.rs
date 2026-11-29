@@ -8,6 +8,7 @@ use crate::common::TestResult;
 use crate::wire::Wire;
 use crate::worker::{boxed, into_test_result, session, SendResult};
 use kafka_protocol::messages::metadata_request::MetadataRequest;
+use kafka_protocol::messages::ApiVersionsRequest;
 use std::time::{Duration, Instant};
 
 /// How long the test holds the gauge rows: several flush intervals (1 s each).
@@ -261,6 +262,20 @@ async fn maintenance_behind_reader() -> SendResult<()> {
 }
 
 /// The rows of kafka.broker_api_stats.
+/// The API keys of kafka.broker_api_stats, ascending.
+async fn api_stats_keys(db: &tokio_postgres::Client) -> SendResult<Vec<i16>> {
+    Ok(db
+        .query(
+            "SELECT api_key FROM kafka.broker_api_stats ORDER BY api_key",
+            &[],
+        )
+        .await
+        .map_err(boxed)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+}
+
 async fn api_stats_rows(db: &tokio_postgres::Client) -> SendResult<i64> {
     Ok(db
         .query_one("SELECT count(*) FROM kafka.broker_api_stats", &[])
@@ -277,8 +292,8 @@ async fn api_stats_rows(db: &tokio_postgres::Client) -> SendResult<i64> {
 /// was called again.
 ///
 /// Asserts: after DROP EXTENSION and CREATE EXTENSION under a running worker, once the
-/// worker serves and has flushed a Metadata request, kafka.broker_api_stats has a row
-/// for every API it had before (every known API).
+/// worker serves and has flushed a Metadata request, the API keys of kafka.broker_api_stats
+/// are exactly the ones ApiVersions lists (every API the broker implements, each once).
 pub async fn test_metrics_rewritten_after_extension_recreated() -> TestResult {
     into_test_result(metrics_after_recreate().await)
 }
@@ -323,15 +338,25 @@ async fn metrics_after_recreate() -> SendResult<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // The flush that wrote Metadata wrote everything it was going to.
-    let after = api_stats_rows(&db).await?;
-    println!("Step 2: after the re-creation, kafka.broker_api_stats has {after} rows");
-    if after < before {
+    let after = api_stats_keys(&db).await?;
+    println!(
+        "Step 2: after the re-creation, kafka.broker_api_stats has {} rows",
+        after.len()
+    );
+    let versions = wire
+        .call(0, &ApiVersionsRequest::default())
+        .await
+        .map_err(|e| boxed(e.to_string()))?;
+    let mut listed: Vec<i16> = versions.api_keys.iter().map(|k| k.api_key).collect();
+    listed.sort_unstable();
+    if after != listed {
         return Err(format!(
-            "after DROP/CREATE EXTENSION the metrics flush wrote {after} of the {before} API \
-             rows: only the APIs called since"
+            "after DROP/CREATE EXTENSION kafka.broker_api_stats holds the API keys {after:?}, \
+             not the {} ApiVersions lists ({listed:?}); before it held {before} rows",
+            listed.len()
         )
         .into());
     }
-    println!("✅ the first flush into the new tables wrote every API");
+    println!("✅ the first flush into the new tables wrote every API ApiVersions lists");
     Ok(())
 }
