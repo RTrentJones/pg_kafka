@@ -57,7 +57,7 @@ async fn wait_for_row_wait_or_done(
     Ok(false)
 }
 
-async fn backend_pid(db: &Client) -> SendResult<i32> {
+pub(super) async fn backend_pid(db: &Client) -> SendResult<i32> {
     Ok(db
         .query_one("SELECT pg_backend_pid()", &[])
         .await
@@ -99,7 +99,7 @@ async fn sweep_against_writer(
 
 /// The worker's sweep skips while this session holds the maintenance lock; the
 /// session's own sweeps re-enter it.
-async fn sweeper_session() -> SendResult<Client> {
+pub(super) async fn sweeper_session() -> SendResult<Client> {
     let sweeper = session().await?;
     sweeper
         .batch_execute("SET statement_timeout = '30s'")
@@ -112,7 +112,7 @@ async fn sweeper_session() -> SendResult<Client> {
     Ok(sweeper)
 }
 
-async fn release(sweeper: &Client) -> SendResult<()> {
+pub(super) async fn release(sweeper: &Client) -> SendResult<()> {
     sweeper
         .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
         .await
@@ -365,7 +365,7 @@ async fn log_start_race() -> SendResult<()> {
 }
 
 /// A Wire error (not `Send`) as the suite's error type.
-fn wire_err(e: &dyn std::error::Error) -> Box<dyn std::error::Error + Send + Sync> {
+pub(super) fn wire_err(e: &dyn std::error::Error) -> Box<dyn std::error::Error + Send + Sync> {
     e.to_string().into()
 }
 
@@ -409,7 +409,7 @@ async fn listener(db: &Client) -> SendResult<i32> {
 }
 
 /// A one-partition topic with infinite retention; returns its name and id.
-async fn plain_topic(db: &Client, base: &str) -> SendResult<(String, i32)> {
+pub(super) async fn plain_topic(db: &Client, base: &str) -> SendResult<(String, i32)> {
     let name = unique(base);
     let topic: i32 = db
         .query_one(
@@ -714,7 +714,7 @@ async fn produce_after_prune() -> SendResult<()> {
 /// What [`sweep_against_two_writes`] saw: the sweep's rows (category, deleted) or its
 /// error, the writer's error, and whether the sweep waited for (or polled for) one of
 /// the writer's rows.
-type TwoWrites = (Result<Vec<(String, i64)>, String>, Option<String>, bool);
+pub(super) type TwoWrites = (Result<Vec<(String, i64)>, String>, Option<String>, bool);
 
 /// Run an on-demand sweep on `sweeper` (autocommit) against `writer`, which holds an
 /// open transaction that has run `hold`: once the sweep waits for one of the writer's
@@ -722,7 +722,7 @@ type TwoWrites = (Result<Vec<(String, i64)>, String>, Option<String>, bool);
 /// sweep may already have deleted (the order of two requests in one group-commit
 /// batch), and commits. Returns what both saw ([`TwoWrites`]); the writer's
 /// transaction ends either way.
-async fn sweep_against_two_writes(
+pub(super) async fn sweep_against_two_writes(
     sweeper: &Client,
     observer: &Client,
     writer: &Client,
@@ -922,7 +922,7 @@ async fn two_row_batch() -> SendResult<()> {
 }
 
 /// The count of `category` in a sweep's rows (0 when absent).
-fn count_of(rows: &[(String, i64)], category: &str) -> i64 {
+pub(super) fn count_of(rows: &[(String, i64)], category: &str) -> i64 {
     rows.iter()
         .find(|(c, _)| c == category)
         .map_or(0, |(_, n)| *n)
@@ -976,7 +976,7 @@ async fn partition_state(db: &Client, topic: i32) -> SendResult<(Vec<i64>, i64, 
     Ok((offsets, row.get(0), row.get(1)))
 }
 
-async fn drop_topics(db: &Client, topics: &[i32]) -> SendResult<()> {
+pub(super) async fn drop_topics(db: &Client, topics: &[i32]) -> SendResult<()> {
     for sql in [
         "DELETE FROM kafka.shadow_tracking WHERE topic_id = ANY ($1)",
         "DELETE FROM kafka.messages WHERE topic_id = ANY ($1)",

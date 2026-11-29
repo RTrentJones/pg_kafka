@@ -2,10 +2,12 @@
 //! (ADR-001).
 
 mod drop_extension;
+mod function_settings;
 pub(crate) use drop_extension::MAINTENANCE_LOCK_KEY;
 mod lock_order;
 mod lock_races;
 mod sweep_budget;
+mod sweep_cascades;
 mod sweep_concurrency;
 mod sweep_cost;
 mod sweep_datestyle;
@@ -75,6 +77,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         drop_extension::test_partition_maintenance_vs_drop_extension: sequential,
         drop_extension::test_retention_sweep_waits_for_drop_extension_first: sequential,
         drop_extension::test_maintenance_functions_refuse_public: sequential,
+        function_settings::test_partition_functions_keep_the_callers_lock_timeout: sequential,
         sweep_concurrency::test_concurrent_sweeps_and_maintenance_do_not_deadlock: sequential,
         sweep_concurrency::test_worker_sweep_skips_while_maintenance_lock_held: sequential,
         sweep_cost::test_sweep_reads_only_what_it_deletes: sequential,
@@ -102,6 +105,8 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         sweep_races::test_sweep_never_deadlocks_with_a_batch_writing_two_rows: sequential,
         sweep_races::test_sweep_never_deadlocks_with_a_batch_holding_a_counter: sequential,
         sweep_races::test_sweep_reaper_never_deadlocks_with_an_ack_batch: sequential,
+        sweep_cascades::test_sweep_never_waits_for_a_cascaded_child_row: sequential,
+        sweep_cascades::test_sweep_never_deadlocks_with_a_delete_topics_batch: sequential,
         sweep_liveness::test_sweep_pass_ends_when_a_writer_waits_for_its_drop: sequential,
         sweep_liveness::test_partition_ddl_ignores_locks_on_other_leaves: sequential,
         sweep_liveness::test_fresh_session_sweep_drops_what_its_probes_find: sequential,

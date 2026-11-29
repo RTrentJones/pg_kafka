@@ -2631,3 +2631,49 @@ fn test_remove_group_looks_only_at_its_own_pending_answers() {
         );
     }
 }
+
+/// The smallest `pg_kafka.max_group_memory` admits a lone member of the largest protocol list
+/// a JoinGroup may carry with the longest strings a request field may hold (`i16::MAX` bytes:
+/// group id, client id and so the generated member id, host, protocol type, instance id).
+/// The worst list is one protocol whose name takes all of `MAX_MEMBER_PROTOCOL_BYTES`: a name
+/// counts twice in the member (its copy in the group's per-name counts) and once more as the
+/// group's protocol name. At the earlier 2 MB minimum such a member could never join, though
+/// the bound claimed it fits.
+#[test]
+fn test_the_smallest_memory_budget_admits_the_largest_member() {
+    use crate::kafka::limits::{
+        MAX_MEMBER_PROTOCOLS, MAX_MEMBER_PROTOCOL_BYTES, MIN_MAX_GROUP_MEMORY_KB,
+    };
+    let budget = usize::try_from(MIN_MAX_GROUP_MEMORY_KB).unwrap() * 1024;
+    let longest = |c: char| c.to_string().repeat(usize::from(i16::MAX.unsigned_abs()));
+    let one_name = vec![("n".repeat(MAX_MEMBER_PROTOCOL_BYTES), Vec::new())];
+    let many_names: Vec<(String, Vec<u8>)> = (0..MAX_MEMBER_PROTOCOLS)
+        .map(|i| {
+            let name = format!(
+                "{i:02}{}",
+                "m".repeat(MAX_MEMBER_PROTOCOL_BYTES / MAX_MEMBER_PROTOCOLS - 2)
+            );
+            (name, Vec::new())
+        })
+        .collect();
+    let half_metadata = vec![(
+        "h".repeat(MAX_MEMBER_PROTOCOL_BYTES / 2),
+        vec![7; MAX_MEMBER_PROTOCOL_BYTES / 2],
+    )];
+    for protocols in [one_name, many_names, half_metadata] {
+        let c = GroupCoordinator::new();
+        c.set_memory_limit(budget);
+        let mut p = params(&longest('g'), None, &[]);
+        p.client_id = longest('c');
+        p.client_host = longest('h');
+        p.protocol_type = longest('t');
+        p.group_instance_id = Some(longest('i'));
+        p.protocols = protocols;
+        let bytes: usize = p.protocols.iter().map(|(n, m)| n.len() + m.len()).sum();
+        assert!(bytes <= MAX_MEMBER_PROTOCOL_BYTES && p.protocols.len() <= MAX_MEMBER_PROTOCOLS);
+        let r = joined(&join_with(&c, &p));
+        assert_eq!(r.generation_id, 1);
+        assert!(c.held_bytes() <= budget, "{} > {budget}", c.held_bytes());
+        assert_eq!(c.held_bytes(), counted_afresh(&c));
+    }
+}

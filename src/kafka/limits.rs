@@ -99,9 +99,13 @@ pub const MAX_ASSIGNMENT_STEPS: usize = 10_000_000;
 /// recovery. Real member state is small (a subscription and an assignment, typically well
 /// under 10 kB per member), so 128 MB holds over ten thousand members.
 pub const DEFAULT_MAX_GROUP_MEMORY_KB: i32 = 128 * 1024;
-/// Lower bound of `pg_kafka.max_group_memory`, in kB: one member of the largest protocol list
-/// must fit.
-pub const MIN_MAX_GROUP_MEMORY_KB: i32 = 2 * 1024;
+/// Lower bound of `pg_kafka.max_group_memory`, in kB: a lone member of the largest protocol
+/// list must fit in a new group, as the coordinator counts it. The worst list is one protocol
+/// whose name takes all of [`MAX_MEMBER_PROTOCOL_BYTES`]: the name counts twice in the member
+/// (its copy in the group's per-name counts) and once more as the group's protocol name,
+/// 3 MiB, and the request's other strings (group id, client id and member id, host,
+/// protocol type, instance id) add up to about 320 kB at `i16::MAX` bytes each.
+pub const MIN_MAX_GROUP_MEMORY_KB: i32 = 4 * 1024;
 /// `DEFAULT_MAX_GROUP_MEMORY_KB` in bytes.
 pub const DEFAULT_MAX_GROUP_MEMORY_BYTES: usize = DEFAULT_MAX_GROUP_MEMORY_KB as usize * 1024;
 
@@ -157,7 +161,7 @@ pub fn register_gucs() {
     GucRegistry::define_int_guc(
         c"pg_kafka.max_group_memory",
         c"Maximum memory consumer group member state may take in the coordinator",
-        c"The member ids, protocols, metadata and assignments of all groups together (each protocol name counted twice, for the per-name member counts a group keeps); a group's copies of its leader's id and of its protocol name count as its longest member id and protocol name. Empty groups (no members) are forgotten, least recently active first, to make room; a JoinGroup or a leader's SyncGroup whose state does not fit even so gets COORDINATOR_NOT_AVAILABLE (retriable; the memory frees as members leave or time out). Default 128MB. Reloadable.",
+        c"The member ids, protocols, metadata and assignments of all groups together (each protocol name counted twice, for the per-name member counts a group keeps); a group's copies of its leader's id and of its protocol name count as its longest member id and protocol name. Empty groups (no members) are forgotten, least recently active first, to make room; a JoinGroup or a leader's SyncGroup whose state does not fit even so gets COORDINATOR_NOT_AVAILABLE (retriable; the memory frees as members leave or time out). Default 128MB; the minimum, 4MB, holds a lone member of the largest protocol list. Reloadable.",
         &MAX_GROUP_MEMORY_KB,
         MIN_MAX_GROUP_MEMORY_KB,
         i32::MAX,
@@ -332,8 +336,12 @@ mod tests {
         assert_eq!(max_consumer_groups(), DEFAULT_MAX_CONSUMER_GROUPS as usize);
         assert_eq!(max_group_memory_bytes(), DEFAULT_MAX_GROUP_MEMORY_BYTES);
         assert_eq!(DEFAULT_MAX_GROUP_MEMORY_BYTES, 128 << 20);
-        // The smallest budget holds one member of the largest protocol list.
-        assert!(MIN_MAX_GROUP_MEMORY_KB as usize * 1024 >= MAX_MEMBER_PROTOCOL_BYTES + (64 << 10));
+        // The smallest budget holds the largest protocol list as the coordinator counts it
+        // (three times its name bytes) and the longest strings of the request; joined for
+        // real in coordinator::tests::test_the_smallest_memory_budget_admits_the_largest_member.
+        assert!(
+            MIN_MAX_GROUP_MEMORY_KB as usize * 1024 >= 3 * MAX_MEMBER_PROTOCOL_BYTES + (512 << 10)
+        );
         assert_eq!(auto_create_partitions(3), 3);
         assert_eq!(
             auto_create_partitions(50_000),

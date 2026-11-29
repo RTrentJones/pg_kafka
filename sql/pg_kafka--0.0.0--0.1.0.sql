@@ -389,95 +389,109 @@ DECLARE
                            ELSE to_char(p_lower AT TIME ZONE 'UTC', '"_"US') END;
     v_moved BIGINT := 0;
     v_move BOOLEAN;
+    v_result INT := 1;
+    v_caller_lock_timeout TEXT := current_setting('lock_timeout');
 BEGIN
     -- Lock waits: at most 2 s each, or the caller's lock_timeout when that is lower
-    -- (the worker bounds its own maintenance far below its 5 s); the function's SET
-    -- clauses make every setting changed here revert when it returns.
+    -- (the worker bounds its own maintenance far below its 5 s). A set_config(.., true)
+    -- inside a function lasts to the end of the caller's transaction (only a setting
+    -- the function's SET clauses name reverts on return, and a SET clause cannot carry
+    -- the caller's value), so every return goes through the end of the block below,
+    -- which sets the caller's value back; an error rolls back the caller's transaction
+    -- or subtransaction, which reverts it as well.
     PERFORM set_config('lock_timeout',
         CASE WHEN NULLIF(current_setting('lock_timeout'), '0')::INTERVAL < INTERVAL '2s'
              THEN current_setting('lock_timeout') ELSE '2s' END, true);
-    IF p_lower IS NULL OR p_upper IS NULL OR p_lower >= p_upper THEN
-        RAISE EXCEPTION 'invalid partition range [%, %)', p_lower, p_upper;
-    END IF;
+    <<body>>
     BEGIN
-        v_move := EXISTS (SELECT 1 FROM kafka.messages_default
-                          WHERE created_at >= p_lower AND created_at < p_upper);
-        -- Moving rows (DELETE from the DEFAULT leaf + INSERT into the new leaf) must not
-        -- overlap any worker transaction: an UPDATE of the worker (EndTxn's txn_state
-        -- change, DeleteRecords) that met a moved row would skip it and never see its
-        -- copy. Every worker transaction holds the pg_kafka schema lock in SHARE mode
-        -- from its start, so a move needs it EXCLUSIVE. ensure_message_partitions
-        -- queues for it before its first leaf, while it holds no table lock; here it is
-        -- only tried, never waited for: an earlier leaf of the same pass holds
-        -- kafka.messages ACCESS EXCLUSIVE to commit, and a worker transaction waiting
-        -- for that table while holding the schema lock would close a lock cycle.
-        IF v_move AND NOT pg_try_advisory_xact_lock(8099547369649367906) THEN
-            RAISE WARNING 'pg_kafka: could not create time partition kafka.% (rows of kafka.messages_default to move, schema lock taken); will retry', v_name;
-            RETURN 0;
+        IF p_lower IS NULL OR p_upper IS NULL OR p_lower >= p_upper THEN
+            RAISE EXCEPTION 'invalid partition range [%, %)', p_lower, p_upper;
         END IF;
-        -- CREATE ... PARTITION OF / ATTACH PARTITION lock kafka.messages, the DEFAULT
-        -- leaf (its partition constraint changes) and, to clone the topic_id foreign
-        -- key, kafka.topics: take them first, without ever waiting long enough to
-        -- deadlock with a worker transaction.
-        PERFORM kafka.lock_message_tables();
-        -- Rows can reach the DEFAULT leaf while lock_message_tables waits, and CREATE
-        -- ... PARTITION OF fails (check_violation) on any of the new leaf's range. With
-        -- kafka.messages held ACCESS EXCLUSIVE none can arrive now: check again and
-        -- move them. The check reads the transaction's snapshot, so under REPEATABLE
-        -- READ or SERIALIZABLE (a manual pass) it misses rows committed during the
-        -- wait; the check_violation handler below skips the leaf then.
-        IF NOT v_move THEN
+        BEGIN
             v_move := EXISTS (SELECT 1 FROM kafka.messages_default
                               WHERE created_at >= p_lower AND created_at < p_upper);
+            -- Moving rows (DELETE from the DEFAULT leaf + INSERT into the new leaf) must not
+            -- overlap any worker transaction: an UPDATE of the worker (EndTxn's txn_state
+            -- change, DeleteRecords) that met a moved row would skip it and never see its
+            -- copy. Every worker transaction holds the pg_kafka schema lock in SHARE mode
+            -- from its start, so a move needs it EXCLUSIVE. ensure_message_partitions
+            -- queues for it before its first leaf, while it holds no table lock; here it is
+            -- only tried, never waited for: an earlier leaf of the same pass holds
+            -- kafka.messages ACCESS EXCLUSIVE to commit, and a worker transaction waiting
+            -- for that table while holding the schema lock would close a lock cycle.
             IF v_move AND NOT pg_try_advisory_xact_lock(8099547369649367906) THEN
                 RAISE WARNING 'pg_kafka: could not create time partition kafka.% (rows of kafka.messages_default to move, schema lock taken); will retry', v_name;
-                RETURN 0;
+                v_result := 0;
+                EXIT body;
             END IF;
+            -- CREATE ... PARTITION OF / ATTACH PARTITION lock kafka.messages, the DEFAULT
+            -- leaf (its partition constraint changes) and, to clone the topic_id foreign
+            -- key, kafka.topics: take them first, without ever waiting long enough to
+            -- deadlock with a worker transaction.
+            PERFORM kafka.lock_message_tables();
+            -- Rows can reach the DEFAULT leaf while lock_message_tables waits, and CREATE
+            -- ... PARTITION OF fails (check_violation) on any of the new leaf's range. With
+            -- kafka.messages held ACCESS EXCLUSIVE none can arrive now: check again and
+            -- move them. The check reads the transaction's snapshot, so under REPEATABLE
+            -- READ or SERIALIZABLE (a manual pass) it misses rows committed during the
+            -- wait; the check_violation handler below skips the leaf then.
+            IF NOT v_move THEN
+                v_move := EXISTS (SELECT 1 FROM kafka.messages_default
+                                  WHERE created_at >= p_lower AND created_at < p_upper);
+                IF v_move AND NOT pg_try_advisory_xact_lock(8099547369649367906) THEN
+                    RAISE WARNING 'pg_kafka: could not create time partition kafka.% (rows of kafka.messages_default to move, schema lock taken); will retry', v_name;
+                    v_result := 0;
+                    EXIT body;
+                END IF;
+            END IF;
+            IF v_move THEN
+                EXECUTE format('CREATE TABLE kafka.%I (LIKE kafka.messages INCLUDING DEFAULTS INCLUDING CONSTRAINTS)', v_name);
+                EXECUTE format(
+                    'WITH moved AS (DELETE FROM kafka.messages_default
+                                    WHERE created_at >= $1 AND created_at < $2 RETURNING *)
+                     INSERT INTO kafka.%I SELECT * FROM moved', v_name)
+                USING p_lower, p_upper;
+                GET DIAGNOSTICS v_moved = ROW_COUNT;
+                EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (topic_id, partition_id, partition_offset)',
+                               v_name || '_offset_key', v_name);
+                EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (global_offset)',
+                               v_name || '_global_offset_key', v_name);
+                EXECUTE format('ALTER TABLE kafka.messages ATTACH PARTITION kafka.%I FOR VALUES FROM (%L) TO (%L)',
+                               v_name, p_lower, p_upper);
+            ELSE
+                EXECUTE format('CREATE TABLE kafka.%I PARTITION OF kafka.messages FOR VALUES FROM (%L) TO (%L)',
+                               v_name, p_lower, p_upper);
+                EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (topic_id, partition_id, partition_offset)',
+                               v_name || '_offset_key', v_name);
+                EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (global_offset)',
+                               v_name || '_global_offset_key', v_name);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_depend
+                           WHERE classid = 'pg_class'::regclass
+                             AND objid = format('kafka.%I', v_name)::regclass
+                             AND deptype = 'e') THEN
+                EXECUTE format('ALTER EXTENSION pg_kafka ADD TABLE kafka.%I', v_name);
+            END IF;
+        EXCEPTION
+            WHEN lock_not_available THEN
+                RAISE WARNING 'pg_kafka: could not create time partition kafka.% (lock timeout); will retry', v_name;
+                v_result := 0;
+                EXIT body;
+            -- The DEFAULT leaf holds rows of the range this transaction's snapshot does not
+            -- see (committed after a REPEATABLE READ or SERIALIZABLE snapshot was taken):
+            -- the leaf is skipped and a later pass, with a newer snapshot, moves them.
+            WHEN check_violation THEN
+                RAISE WARNING 'pg_kafka: could not create time partition kafka.% (kafka.messages_default holds rows of its range this snapshot does not see); will retry', v_name;
+                v_result := 0;
+                EXIT body;
+        END;
+        IF v_moved > 0 THEN
+            RAISE LOG 'pg_kafka: created time partition kafka.% and moved % row(s) into it from kafka.messages_default',
+                v_name, v_moved;
         END IF;
-        IF v_move THEN
-            EXECUTE format('CREATE TABLE kafka.%I (LIKE kafka.messages INCLUDING DEFAULTS INCLUDING CONSTRAINTS)', v_name);
-            EXECUTE format(
-                'WITH moved AS (DELETE FROM kafka.messages_default
-                                WHERE created_at >= $1 AND created_at < $2 RETURNING *)
-                 INSERT INTO kafka.%I SELECT * FROM moved', v_name)
-            USING p_lower, p_upper;
-            GET DIAGNOSTICS v_moved = ROW_COUNT;
-            EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (topic_id, partition_id, partition_offset)',
-                           v_name || '_offset_key', v_name);
-            EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (global_offset)',
-                           v_name || '_global_offset_key', v_name);
-            EXECUTE format('ALTER TABLE kafka.messages ATTACH PARTITION kafka.%I FOR VALUES FROM (%L) TO (%L)',
-                           v_name, p_lower, p_upper);
-        ELSE
-            EXECUTE format('CREATE TABLE kafka.%I PARTITION OF kafka.messages FOR VALUES FROM (%L) TO (%L)',
-                           v_name, p_lower, p_upper);
-            EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (topic_id, partition_id, partition_offset)',
-                           v_name || '_offset_key', v_name);
-            EXECUTE format('CREATE UNIQUE INDEX %I ON kafka.%I (global_offset)',
-                           v_name || '_global_offset_key', v_name);
-        END IF;
-        IF NOT EXISTS (SELECT 1 FROM pg_depend
-                       WHERE classid = 'pg_class'::regclass
-                         AND objid = format('kafka.%I', v_name)::regclass
-                         AND deptype = 'e') THEN
-            EXECUTE format('ALTER EXTENSION pg_kafka ADD TABLE kafka.%I', v_name);
-        END IF;
-    EXCEPTION
-        WHEN lock_not_available THEN
-            RAISE WARNING 'pg_kafka: could not create time partition kafka.% (lock timeout); will retry', v_name;
-            RETURN 0;
-        -- The DEFAULT leaf holds rows of the range this transaction's snapshot does not
-        -- see (committed after a REPEATABLE READ or SERIALIZABLE snapshot was taken):
-        -- the leaf is skipped and a later pass, with a newer snapshot, moves them.
-        WHEN check_violation THEN
-            RAISE WARNING 'pg_kafka: could not create time partition kafka.% (kafka.messages_default holds rows of its range this snapshot does not see); will retry', v_name;
-            RETURN 0;
-    END;
-    IF v_moved > 0 THEN
-        RAISE LOG 'pg_kafka: created time partition kafka.% and moved % row(s) into it from kafka.messages_default',
-            v_name, v_moved;
-    END IF;
-    RETURN 1;
+    END body;
+    PERFORM set_config('lock_timeout', v_caller_lock_timeout, true);
+    RETURN v_result;
 END;
 $$;
 
@@ -501,83 +515,92 @@ DECLARE
     v_hi TIMESTAMPTZ;
     v_ov RECORD;
     v_created INT := 0;
+    v_caller_lock_timeout TEXT := current_setting('lock_timeout');
 BEGIN
     -- Lock waits: at most 2 s each, or the caller's lock_timeout when that is lower
-    -- (the worker bounds its own maintenance far below its 5 s); the function's SET
-    -- clauses make every setting changed here revert when it returns.
+    -- (the worker bounds its own maintenance far below its 5 s). A set_config(.., true)
+    -- inside a function lasts to the end of the caller's transaction (only a setting
+    -- the function's SET clauses name reverts on return, and a SET clause cannot carry
+    -- the caller's value), so every return goes through the end of the block below,
+    -- which sets the caller's value back; an error rolls back the caller's transaction
+    -- or subtransaction, which reverts it as well.
     PERFORM set_config('lock_timeout',
         CASE WHEN NULLIF(current_setting('lock_timeout'), '0')::INTERVAL < INTERVAL '2s'
              THEN current_setting('lock_timeout') ELSE '2s' END, true);
-    IF p_width_minutes IS NULL OR p_width_minutes < 1 THEN
-        RAISE EXCEPTION 'partition width must be at least 1 minute, got %', p_width_minutes;
-    END IF;
-    v_width_s := p_width_minutes::BIGINT * 60;
-    v_width := make_interval(secs => v_width_s);
-    -- Serializes concurrent maintenance (worker and manual calls, retention sweeps
-    -- included). Key: 'pg_kafka'. Bounded: a session that ran maintenance and stayed
-    -- open must not stall the next pass (the worker's included) indefinitely; this pass
-    -- is skipped instead.
-    IF NOT kafka.try_maintenance_lock() THEN
-        RAISE WARNING 'pg_kafka: partition maintenance skipped: another session holds the maintenance lock; will retry';
-        RETURN 0;
-    END IF;
-    -- kafka.messages before any of its leaves, the order every statement through the
-    -- parent takes them in: the reads of kafka.messages_default below lock only that
-    -- leaf, and a pass holding it without the parent then waits (in lock_message_tables)
-    -- for kafka.messages behind a session that already holds it ACCESS EXCLUSIVE and
-    -- waits for the leaf (LOCK TABLE kafka.messages, ALTER TABLE, partition DDL): a
-    -- lock cycle, which deadlock detection breaks by failing that session, or which
-    -- holds it until this pass's lock_timeout gives up the leaf. ACCESS SHARE on the
-    -- parent alone (ONLY) conflicts with no worker statement.
+    <<body>>
     BEGIN
-        LOCK TABLE ONLY kafka.messages IN ACCESS SHARE MODE;
-    EXCEPTION WHEN lock_not_available THEN
-        RAISE WARNING 'pg_kafka: partition maintenance skipped: kafka.messages is locked (lock timeout); will retry';
-        RETURN 0;
-    END;
-    -- Rows in the DEFAULT leaf are moved by some leaf of this pass, and a move needs the
-    -- schema lock EXCLUSIVE (see create_message_partition). Queue for it here, bounded
-    -- by lock_timeout, before any leaf locks kafka.messages: this transaction holds no
-    -- lock a worker transaction waits for, so the wait cannot close a cycle. On a
-    -- timeout the leaves that move rows are left to the next pass; the others are made.
-    IF EXISTS (SELECT 1 FROM kafka.messages_default) THEN
+        IF p_width_minutes IS NULL OR p_width_minutes < 1 THEN
+            RAISE EXCEPTION 'partition width must be at least 1 minute, got %', p_width_minutes;
+        END IF;
+        v_width_s := p_width_minutes::BIGINT * 60;
+        v_width := make_interval(secs => v_width_s);
+        -- Serializes concurrent maintenance (worker and manual calls, retention sweeps
+        -- included). Key: 'pg_kafka'. Bounded: a session that ran maintenance and stayed
+        -- open must not stall the next pass (the worker's included) indefinitely; this pass
+        -- is skipped instead.
+        IF NOT kafka.try_maintenance_lock() THEN
+            RAISE WARNING 'pg_kafka: partition maintenance skipped: another session holds the maintenance lock; will retry';
+            EXIT body;
+        END IF;
+        -- kafka.messages before any of its leaves, the order every statement through the
+        -- parent takes them in: the reads of kafka.messages_default below lock only that
+        -- leaf, and a pass holding it without the parent then waits (in lock_message_tables)
+        -- for kafka.messages behind a session that already holds it ACCESS EXCLUSIVE and
+        -- waits for the leaf (LOCK TABLE kafka.messages, ALTER TABLE, partition DDL): a
+        -- lock cycle, which deadlock detection breaks by failing that session, or which
+        -- holds it until this pass's lock_timeout gives up the leaf. ACCESS SHARE on the
+        -- parent alone (ONLY) conflicts with no worker statement.
         BEGIN
-            PERFORM pg_advisory_xact_lock(8099547369649367906);
+            LOCK TABLE ONLY kafka.messages IN ACCESS SHARE MODE;
         EXCEPTION WHEN lock_not_available THEN
-            RAISE WARNING 'pg_kafka: rows of kafka.messages_default not moved (schema lock wait timed out); will retry';
+            RAISE WARNING 'pg_kafka: partition maintenance skipped: kafka.messages is locked (lock timeout); will retry';
+            EXIT body;
         END;
-    END IF;
-    FOR v_bucket IN
-        SELECT DISTINCT b FROM (
-            SELECT to_timestamp((floor(extract(epoch FROM now()) / v_width_s) + g) * v_width_s) AS b
-            FROM generate_series(0, GREATEST(COALESCE(p_ahead, 2), 0)) AS g
-            UNION
-            SELECT to_timestamp(floor(extract(epoch FROM d.created_at) / v_width_s) * v_width_s)
-            FROM kafka.messages_default d
-        ) buckets
-        ORDER BY b
-    LOOP
-        -- Fill the gaps of [v_bucket, v_bucket + width) not covered by an existing leaf.
-        v_cur := v_bucket;
-        v_hi := v_bucket + v_width;
-        WHILE v_cur < v_hi LOOP
-            SELECT p.lower_bound, p.upper_bound INTO v_ov
-            FROM kafka.message_partitions() p
-            WHERE NOT p.is_default
-              AND COALESCE(p.upper_bound, 'infinity') > v_cur
-              AND COALESCE(p.lower_bound, '-infinity') < v_hi
-            ORDER BY p.lower_bound NULLS FIRST
-            LIMIT 1;
-            IF NOT FOUND THEN
-                v_created := v_created + kafka.create_message_partition(v_cur, v_hi);
-                EXIT;
-            END IF;
-            IF COALESCE(v_ov.lower_bound, '-infinity') > v_cur THEN
-                v_created := v_created + kafka.create_message_partition(v_cur, v_ov.lower_bound);
-            END IF;
-            v_cur := COALESCE(v_ov.upper_bound, 'infinity');
+        -- Rows in the DEFAULT leaf are moved by some leaf of this pass, and a move needs the
+        -- schema lock EXCLUSIVE (see create_message_partition). Queue for it here, bounded
+        -- by lock_timeout, before any leaf locks kafka.messages: this transaction holds no
+        -- lock a worker transaction waits for, so the wait cannot close a cycle. On a
+        -- timeout the leaves that move rows are left to the next pass; the others are made.
+        IF EXISTS (SELECT 1 FROM kafka.messages_default) THEN
+            BEGIN
+                PERFORM pg_advisory_xact_lock(8099547369649367906);
+            EXCEPTION WHEN lock_not_available THEN
+                RAISE WARNING 'pg_kafka: rows of kafka.messages_default not moved (schema lock wait timed out); will retry';
+            END;
+        END IF;
+        FOR v_bucket IN
+            SELECT DISTINCT b FROM (
+                SELECT to_timestamp((floor(extract(epoch FROM now()) / v_width_s) + g) * v_width_s) AS b
+                FROM generate_series(0, GREATEST(COALESCE(p_ahead, 2), 0)) AS g
+                UNION
+                SELECT to_timestamp(floor(extract(epoch FROM d.created_at) / v_width_s) * v_width_s)
+                FROM kafka.messages_default d
+            ) buckets
+            ORDER BY b
+        LOOP
+            -- Fill the gaps of [v_bucket, v_bucket + width) not covered by an existing leaf.
+            v_cur := v_bucket;
+            v_hi := v_bucket + v_width;
+            WHILE v_cur < v_hi LOOP
+                SELECT p.lower_bound, p.upper_bound INTO v_ov
+                FROM kafka.message_partitions() p
+                WHERE NOT p.is_default
+                  AND COALESCE(p.upper_bound, 'infinity') > v_cur
+                  AND COALESCE(p.lower_bound, '-infinity') < v_hi
+                ORDER BY p.lower_bound NULLS FIRST
+                LIMIT 1;
+                IF NOT FOUND THEN
+                    v_created := v_created + kafka.create_message_partition(v_cur, v_hi);
+                    EXIT;
+                END IF;
+                IF COALESCE(v_ov.lower_bound, '-infinity') > v_cur THEN
+                    v_created := v_created + kafka.create_message_partition(v_cur, v_ov.lower_bound);
+                END IF;
+                v_cur := COALESCE(v_ov.upper_bound, 'infinity');
+            END LOOP;
         END LOOP;
-    END LOOP;
+    END body;
+    PERFORM set_config('lock_timeout', v_caller_lock_timeout, true);
     RETURN v_created;
 END;
 $$;
@@ -613,91 +636,103 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_contents RECORD;
+    v_caller_lock_timeout TEXT := current_setting('lock_timeout');
 BEGIN
     -- Lock waits: at most 2 s each, or the caller's lock_timeout when that is lower
-    -- (the worker bounds its own maintenance far below its 5 s); the function's SET
-    -- clauses make every setting changed here revert when it returns.
+    -- (the worker bounds its own maintenance far below its 5 s). A set_config(.., true)
+    -- inside a function lasts to the end of the caller's transaction (only a setting
+    -- the function's SET clauses name reverts on return, and a SET clause cannot carry
+    -- the caller's value), so every return goes through the end of the block below,
+    -- which sets the caller's value back; an error rolls back the caller's transaction
+    -- or subtransaction, which reverts it as well.
     PERFORM set_config('lock_timeout',
         CASE WHEN NULLIF(current_setting('lock_timeout'), '0')::INTERVAL < INTERVAL '2s'
              THEN current_setting('lock_timeout') ELSE '2s' END, true);
-    dropped := false;
-    lock_timed_out := false;
-    -- Already gone (a concurrent sweep dropped it): nothing to do, not an error.
-    IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = p_partition) THEN
-        RETURN;
-    END IF;
-    IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE WARNING 'pg_kafka: did not drop time partition % (a % snapshot cannot see rows committed while the drop waits for its locks); a READ COMMITTED sweep drops it',
-            p_partition, upper(current_setting('transaction_isolation'));
-        RETURN;
-    END IF;
-    -- The maintenance lock first, before this call locks any table (the leaf check
-    -- below opens every leaf). A retention sweep already holds it.
-    IF NOT kafka.try_maintenance_lock() THEN
-        RAISE WARNING 'pg_kafka: could not drop time partition % (another session holds the maintenance lock); will retry', p_partition;
-        lock_timed_out := true;
-        RETURN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM kafka.message_partitions() p
-                   WHERE p.partition_oid = p_partition AND NOT p.is_default) THEN
-        -- message_partitions() opens each leaf, so this check can wait behind a
-        -- concurrent drop of p_partition and then miss it: gone is not an error.
-        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = p_partition) THEN
-            RETURN;
-        END IF;
-        RAISE EXCEPTION '% is not a time partition of kafka.messages', p_partition;
-    END IF;
+    <<body>>
     BEGIN
-        -- Every lock wait is inside this block, so a lock timeout skips this leaf
-        -- (the next sweep retries) instead of failing the caller's whole sweep.
-        -- DROP takes ACCESS EXCLUSIVE on the parent and, to drop the leaf's foreign
-        -- key, SHARE ROW EXCLUSIVE on kafka.topics, and ACCESS EXCLUSIVE on the leaf and
-        -- on kafka.messages_default (whose partition constraint the drop changes); take
-        -- them first (parent, then leaves, the order inserts use) so the contents check
-        -- below cannot race a writer, which reaches the leaf through the parent or by
-        -- its name.
-        PERFORM kafka.lock_message_tables(p_partition);
-        -- Re-check under the locks: a concurrent drop of the same leaf may have
-        -- committed while this call waited for them. Each statement here takes a new
-        -- snapshot (READ COMMITTED, checked above), so the contents check sees every
-        -- row committed during the wait.
-        IF NOT EXISTS (SELECT 1 FROM pg_inherits
-                       WHERE inhrelid = p_partition AND inhparent = 'kafka.messages'::regclass) THEN
-            RETURN;
-        END IF;
-        SELECT * INTO v_contents FROM kafka.message_partition_contents(p_partition);
-        topic_ids := v_contents.topic_ids;
-        partition_ids := v_contents.partition_ids;
-        -- Some topic in the leaf that is not listed: a hashed EXCEPT, linear in both
-        -- arrays (one entry per (topic, partition) pair, one per expired topic, each
-        -- up to the partition cap), not the array operator <@, which compares every
-        -- element of one with every element of the other (40,000 of each: 1.5 s,
-        -- holding the locks taken above).
-        IF v_contents.has_pending
-           OR EXISTS (SELECT unnest(v_contents.topic_ids)
-                      EXCEPT SELECT unnest(p_expired_topics)) THEN
-            RETURN;
-        END IF;
-        IF EXISTS (SELECT 1 FROM pg_depend
-                   WHERE classid = 'pg_class'::regclass AND objid = p_partition AND deptype = 'e') THEN
-            EXECUTE format('ALTER EXTENSION pg_kafka DROP TABLE %s', p_partition);
-        END IF;
-        EXECUTE format(
-            'SELECT COALESCE(array_agg((SELECT MAX(l.partition_offset) + 1 FROM %s l
-                                        WHERE l.topic_id = u.t AND l.partition_id = u.p)
-                                       ORDER BY u.n), ''{}'')
-             FROM unnest($1, $2) WITH ORDINALITY AS u(t, p, n)', p_partition)
-        INTO next_offsets USING topic_ids, partition_ids;
-        EXECUTE format('DROP TABLE %s', p_partition);
-        dropped := true;
-    EXCEPTION WHEN lock_not_available THEN
-        RAISE WARNING 'pg_kafka: could not drop time partition % (lock timeout); will retry', p_partition;
         dropped := false;
-        lock_timed_out := true;
-        topic_ids := NULL;
-        partition_ids := NULL;
-        next_offsets := NULL;
-    END;
+        lock_timed_out := false;
+        -- Already gone (a concurrent sweep dropped it): nothing to do, not an error.
+        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = p_partition) THEN
+            EXIT body;
+        END IF;
+        IF current_setting('transaction_isolation') <> 'read committed' THEN
+            RAISE WARNING 'pg_kafka: did not drop time partition % (a % snapshot cannot see rows committed while the drop waits for its locks); a READ COMMITTED sweep drops it',
+                p_partition, upper(current_setting('transaction_isolation'));
+            EXIT body;
+        END IF;
+        -- The maintenance lock first, before this call locks any table (the leaf check
+        -- below locks every leaf, see there). A retention sweep already holds it.
+        IF NOT kafka.try_maintenance_lock() THEN
+            RAISE WARNING 'pg_kafka: could not drop time partition % (another session holds the maintenance lock); will retry', p_partition;
+            lock_timed_out := true;
+            EXIT body;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM kafka.message_partitions() p
+                       WHERE p.partition_oid = p_partition AND NOT p.is_default) THEN
+            -- message_partitions() reads each leaf's bound with pg_get_expr(), which
+            -- takes ACCESS SHARE on the leaf, so this check can wait behind a concurrent
+            -- drop of p_partition; once that drop commits, the leaf's pg_class row (still
+            -- in this statement's snapshot) has no bound left and is listed as the
+            -- DEFAULT leaf, so the check fails: a leaf that is gone is not an error.
+            IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = p_partition) THEN
+                EXIT body;
+            END IF;
+            RAISE EXCEPTION '% is not a time partition of kafka.messages', p_partition;
+        END IF;
+        BEGIN
+            -- Every lock wait is inside this block, so a lock timeout skips this leaf
+            -- (the next sweep retries) instead of failing the caller's whole sweep.
+            -- DROP takes ACCESS EXCLUSIVE on the parent and, to drop the leaf's foreign
+            -- key, SHARE ROW EXCLUSIVE on kafka.topics, and ACCESS EXCLUSIVE on the leaf and
+            -- on kafka.messages_default (whose partition constraint the drop changes); take
+            -- them first (parent, then leaves, the order inserts use) so the contents check
+            -- below cannot race a writer, which reaches the leaf through the parent or by
+            -- its name.
+            PERFORM kafka.lock_message_tables(p_partition);
+            -- Re-check under the locks: a concurrent drop of the same leaf may have
+            -- committed while this call waited for them. Each statement here takes a new
+            -- snapshot (READ COMMITTED, checked above), so the contents check sees every
+            -- row committed during the wait.
+            IF NOT EXISTS (SELECT 1 FROM pg_inherits
+                           WHERE inhrelid = p_partition AND inhparent = 'kafka.messages'::regclass) THEN
+                EXIT body;
+            END IF;
+            SELECT * INTO v_contents FROM kafka.message_partition_contents(p_partition);
+            topic_ids := v_contents.topic_ids;
+            partition_ids := v_contents.partition_ids;
+            -- Some topic in the leaf that is not listed: a hashed EXCEPT, linear in both
+            -- arrays (one entry per (topic, partition) pair, one per expired topic, each
+            -- up to the partition cap), not the array operator <@, which compares every
+            -- element of one with every element of the other (40,000 of each: 1.5 s,
+            -- holding the locks taken above).
+            IF v_contents.has_pending
+               OR EXISTS (SELECT unnest(v_contents.topic_ids)
+                          EXCEPT SELECT unnest(p_expired_topics)) THEN
+                EXIT body;
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_depend
+                       WHERE classid = 'pg_class'::regclass AND objid = p_partition AND deptype = 'e') THEN
+                EXECUTE format('ALTER EXTENSION pg_kafka DROP TABLE %s', p_partition);
+            END IF;
+            EXECUTE format(
+                'SELECT COALESCE(array_agg((SELECT MAX(l.partition_offset) + 1 FROM %s l
+                                            WHERE l.topic_id = u.t AND l.partition_id = u.p)
+                                           ORDER BY u.n), ''{}'')
+                 FROM unnest($1, $2) WITH ORDINALITY AS u(t, p, n)', p_partition)
+            INTO next_offsets USING topic_ids, partition_ids;
+            EXECUTE format('DROP TABLE %s', p_partition);
+            dropped := true;
+        EXCEPTION WHEN lock_not_available THEN
+            RAISE WARNING 'pg_kafka: could not drop time partition % (lock timeout); will retry', p_partition;
+            dropped := false;
+            lock_timed_out := true;
+            topic_ids := NULL;
+            partition_ids := NULL;
+            next_offsets := NULL;
+        END;
+    END body;
+    PERFORM set_config('lock_timeout', v_caller_lock_timeout, true);
 END;
 $$;
 
@@ -1261,7 +1296,9 @@ ON kafka.txn_pending_offsets(group_id, topic_id, partition_id);
 GRANT SELECT ON kafka.producer_batches TO pgkafka_reader;
 GRANT SELECT ON kafka.txn_partitions TO pgkafka_reader;
 GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.producer_batches TO pgkafka_worker;
-GRANT SELECT, INSERT, DELETE ON kafka.txn_partitions TO pgkafka_worker;
+-- UPDATE for the retention sweep, which locks a terminal transaction's rows FOR
+-- UPDATE SKIP LOCKED before its delete cascades to them; the worker never updates them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_partitions TO pgkafka_worker;
 
 COMMENT ON TABLE kafka.producer_batches IS 'Last 5 batches per idempotent producer and partition (sequence range, base offset) for duplicate detection.';
 COMMENT ON TABLE kafka.txn_partitions IS 'Partitions added (AddPartitionsToTxn) to the open transaction of each transactional id.';
@@ -1277,7 +1314,9 @@ CREATE TABLE kafka.txn_groups (
 );
 
 GRANT SELECT ON kafka.txn_groups TO pgkafka_reader;
-GRANT SELECT, INSERT, DELETE ON kafka.txn_groups TO pgkafka_worker;
+-- UPDATE for the retention sweep, which locks a terminal transaction's rows FOR
+-- UPDATE SKIP LOCKED before its delete cascades to them; the worker never updates them.
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_groups TO pgkafka_worker;
 COMMENT ON TABLE kafka.txn_groups IS 'Consumer groups added (AddOffsetsToTxn) to the open transaction of each transactional id.';
 
 -- =============================================================================

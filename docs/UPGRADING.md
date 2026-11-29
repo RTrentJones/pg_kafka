@@ -95,49 +95,121 @@ EXTENSION pg_kafka` has run, without a restart.
 ## A 0.1.0 schema made by an earlier build of 0.1.0
 
 0.1.0 has not been released; its schema changed while it was developed, and `ALTER
-EXTENSION pg_kafka UPDATE` changes nothing between two builds of the same version. These
-changes matter for a database whose 0.1.0 schema an earlier build created:
+EXTENSION pg_kafka UPDATE` changes nothing between two builds of the same version. A
+database whose 0.1.0 schema an earlier build created differs from this build's in these
+ways:
 
-- `GRANT SELECT, UPDATE, DELETE ON kafka.messages_default TO pgkafka_worker`: the
-  retention sweep locks the rows it deletes from the DEFAULT leaf with `FOR UPDATE SKIP
-  LOCKED`, which needs UPDATE. Without it the worker finds `pgkafka_worker` lacking a
-  privilege and keeps the bootstrap superuser, with the WARNING `pg_kafka.run_as_role
-  'pgkafka_worker' lacks kafka.messages_default:UPDATE; the worker keeps the bootstrap superuser`. Run the GRANT (as the extension
-  owner) and restart the worker (`pg_terminate_backend()` on `pg_kafka_listener`): it then
-  switches to the role.
-- `kafka.lock_message_tables(regclass)`, which locks only `kafka.messages`, the leaf a
-  drop removes and the DEFAULT leaf: an earlier schema has `kafka.lock_message_tables()`,
-  which locks every leaf, so a vacuum of any leaf makes leaf creation and drops time out
-  (retried, but the DEFAULT leaf collects rows meanwhile). Re-create the extension, or
-  run the definitions of `kafka.lock_message_tables`, `kafka.create_message_partition` and
-  `kafka.drop_message_partition` (and their REVOKE) from `sql/bootstrap.sql` as the
-  extension owner.
-- `kafka.ensure_message_partitions(int, int)` without a `SET lock_timeout` clause: an
-  earlier schema's definition sets `lock_timeout = '2s'` for its own run, which replaces
-  the 200 ms the worker's partition maintenance sets, so each leaf it creates behind a
-  session holding `kafka.messages` (an open reader, autovacuum on the DEFAULT leaf) can
-  stop the DB thread, and every client, for 2 s instead of 200 ms. Run its definition
-  (and its REVOKE and GRANT) from `sql/bootstrap.sql` as the extension owner, with the
-  other partition functions above.
-- `group_id` of `kafka.consumer_offsets` and `kafka.txn_pending_offsets` in byte order:
-  ListGroups walks the distinct group ids of both tables in byte order (`COLLATE "C"`),
-  which their primary-key indexes serve only when the columns have that collation. In a
-  database whose default collation is not `C`, an earlier schema's columns have the
-  default one, and each step of the walk reads and sorts every offset row instead of one
-  index entry (seconds instead of a millisecond per ListGroups, on the DB thread). Run, as the
-  extension owner:
-
-  ```sql
-  ALTER TABLE kafka.consumer_offsets ALTER COLUMN group_id TYPE TEXT COLLATE "C";
-  ALTER TABLE kafka.txn_pending_offsets ALTER COLUMN group_id TYPE TEXT COLLATE "C";
-  ```
-
-  Each rewrites its table and indexes under ACCESS EXCLUSIVE (offset commits and fetches
-  wait meanwhile).
+- privileges the worker role needs: `SELECT, UPDATE, DELETE` on `kafka.messages_default`
+  and `UPDATE` on `kafka.txn_partitions` and `kafka.txn_groups` (the retention sweep locks
+  rows of them `FOR UPDATE SKIP LOCKED`, which needs UPDATE). Without them the worker finds
+  `pgkafka_worker` lacking a privilege and keeps the bootstrap superuser, with a WARNING
+  such as `pg_kafka.run_as_role 'pgkafka_worker' lacks kafka.messages_default:UPDATE; the
+  worker keeps the bootstrap superuser`;
+- the partition functions. An earlier schema has `kafka.lock_message_tables()`, which
+  locks every leaf (a vacuum of any leaf then makes leaf creation and drops time out),
+  and `kafka.create_message_partition`, `kafka.ensure_message_partitions` and
+  `kafka.drop_message_partition` with a `SET lock_timeout = '2s'` clause, which replaces
+  the 200 ms the worker's partition maintenance sets (each leaf it creates behind a
+  session holding `kafka.messages` can stop the DB thread, and every client, for 2 s);
+  some earlier schemas also return a different OUT list from `drop_message_partition`.
+  `CREATE OR REPLACE` cannot change a function's OUT list, and creating
+  `lock_message_tables(regclass)` beside the old `lock_message_tables()` makes the call
+  without arguments ambiguous, so every leaf creation fails: the old functions must be
+  dropped first, and since they are extension members, removed from the extension before;
+- `group_id` of `kafka.consumer_offsets` and `kafka.txn_pending_offsets` in byte order
+  (`COLLATE "C"`): ListGroups walks the distinct group ids of both tables in byte order,
+  which their primary-key indexes serve only with that collation. In a database whose
+  default collation is not `C`, each step of the walk otherwise reads and sorts every
+  offset row instead of one index entry (seconds per ListGroups, on the DB thread). The
+  views `kafka.metrics` and `kafka.consumer_lag` read `consumer_offsets.group_id`, so the
+  column cannot change type while they exist.
 
 Re-creating the extension (`DROP EXTENSION pg_kafka CASCADE; CREATE EXTENSION pg_kafka`,
-which deletes its data) applies every such change at once. A 0.0.0 schema upgraded with
-this build's `ALTER EXTENSION pg_kafka UPDATE` has them all.
+which deletes its data) applies every change at once and is the way for any schema older
+than the ones this recipe was checked against. To keep the data, run the following as the
+extension owner, in the database the worker serves, from the root of this build's source
+tree (it reads the definitions from `sql/bootstrap.sql`). It holds the maintenance lock
+throughout, so no sweep or partition maintenance runs meanwhile (the worker's skip their
+pass and retry); the two `ALTER TABLE`s rewrite their tables and indexes under ACCESS
+EXCLUSIVE, so offset commits and fetches wait for them.
+
+```sh
+awk '/^CREATE FUNCTION kafka\.(lock_message_tables|create_message_partition|ensure_message_partitions|drop_message_partition)\(/,/^\$\$;/' \
+    sql/bootstrap.sql > partition_functions.sql
+awk '/^CREATE VIEW kafka\.(metrics|consumer_lag) AS/,/;$/' sql/bootstrap.sql > views.sql
+psql -X -v ON_ERROR_STOP=1 -d <database> -f recipe.sql
+```
+
+with `recipe.sql`:
+
+```sql
+BEGIN;
+-- The maintenance lock: no retention sweep or partition maintenance runs meanwhile
+-- (the worker's skip the pass and retry).
+SELECT pg_advisory_xact_lock(8099547369649367905);
+-- The partition functions, whatever their signatures or OUT lists in this schema.
+DO $$
+DECLARE
+    f regprocedure;
+BEGIN
+    FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
+             WHERE p.pronamespace = 'kafka'::regnamespace
+               AND p.proname IN ('lock_message_tables', 'create_message_partition',
+                                 'ensure_message_partitions', 'drop_message_partition')
+    LOOP
+        EXECUTE format('ALTER EXTENSION pg_kafka DROP FUNCTION %s', f);
+        EXECUTE format('DROP FUNCTION %s', f);
+    END LOOP;
+END
+$$;
+\i partition_functions.sql
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.lock_message_tables(regclass);
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.create_message_partition(timestamptz, timestamptz);
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.ensure_message_partitions(int, int);
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.drop_message_partition(regclass, int[]);
+REVOKE EXECUTE ON FUNCTION kafka.lock_message_tables(regclass),
+                           kafka.create_message_partition(timestamptz, timestamptz),
+                           kafka.ensure_message_partitions(int, int),
+                           kafka.drop_message_partition(regclass, int[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION kafka.ensure_message_partitions(int, int),
+                          kafka.drop_message_partition(regclass, int[]) TO pgkafka_worker;
+-- The rows the retention sweep locks FOR UPDATE SKIP LOCKED.
+GRANT SELECT, UPDATE, DELETE ON kafka.messages_default TO pgkafka_worker;
+GRANT UPDATE ON kafka.txn_partitions, kafka.txn_groups TO pgkafka_worker;
+-- group_id in byte order. The views kafka.metrics and kafka.consumer_lag read
+-- consumer_offsets.group_id, so they are dropped first and created again after.
+CREATE TEMP TABLE view_comments ON COMMIT DROP AS
+SELECT v, obj_description(v::regclass, 'pg_class') AS comment
+FROM unnest(ARRAY['kafka.metrics', 'kafka.consumer_lag']) AS v;
+ALTER EXTENSION pg_kafka DROP VIEW kafka.metrics;
+ALTER EXTENSION pg_kafka DROP VIEW kafka.consumer_lag;
+DROP VIEW kafka.metrics, kafka.consumer_lag;
+ALTER TABLE kafka.consumer_offsets ALTER COLUMN group_id TYPE TEXT COLLATE "C";
+ALTER TABLE kafka.txn_pending_offsets ALTER COLUMN group_id TYPE TEXT COLLATE "C";
+\i views.sql
+ALTER EXTENSION pg_kafka ADD VIEW kafka.metrics;
+ALTER EXTENSION pg_kafka ADD VIEW kafka.consumer_lag;
+GRANT SELECT ON kafka.metrics, kafka.consumer_lag TO pgkafka_reader;
+DO $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT * FROM view_comments LOOP
+        EXECUTE format('COMMENT ON VIEW %s IS %L', r.v, r.comment);
+    END LOOP;
+END
+$$;
+COMMIT;
+```
+
+Then restart the worker (`pg_terminate_backend()` on `pg_kafka_listener`) so it checks
+its privileges again and switches to `pgkafka_worker`. Checked against a schema created by
+the builds of 25 November 2026 in a database created with `LC_COLLATE` `C.UTF-8`, holding committed
+offsets: afterwards the schema comparison of `scripts/check-upgrade.sh` finds no difference
+from a fresh install but the version label, the offsets are kept, partition maintenance
+creates its leaves, a sweep drops an expired leaf, and the partition functions leave the
+caller's `lock_timeout` as it was. A 0.0.0 schema upgraded with this build's `ALTER
+EXTENSION pg_kafka UPDATE` needs none of this.
 
 ## 0.0.0 -> 0.1.0
 

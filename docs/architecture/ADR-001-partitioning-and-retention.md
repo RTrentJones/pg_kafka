@@ -346,7 +346,16 @@ and every worker transaction (whose extension lock queues behind the DROP) with 
   outbox reaper waited for an ack batch whose next ack was a row it had reaped. So every
   row delete and lock of a pass skips the rows others hold (`FOR UPDATE SKIP LOCKED`:
   message and outbox batches, the producer and transaction prunes), and those rows go to a
-  later pass. The offset counters cannot be skipped once a turn deleted rows of their
+  later pass. That includes the rows a prune's delete reaches without naming them: the
+  `ON DELETE CASCADE` children of a terminal transaction (`kafka.txn_partitions`,
+  `kafka.txn_groups`, `kafka.txn_pending_offsets`) and a pruned producer's sequences with
+  their cached batches. A worker batch's DeleteTopics deletes a topic's rows of those
+  tables through their foreign keys on `kafka.topics` without touching the parent, and an
+  operator can hold them too: a prune that waited for one in its cascade while holding the
+  parent (and the rest of the pass) deadlocked with a batch whose next request wrote a row
+  of the pass. So each prune locks its candidates' children `FOR UPDATE SKIP LOCKED` too
+  and keeps, for a later pass, a candidate whose children it could not all lock
+  (`kafka_test/src/part/sweep_cascades.rs`). The offset counters cannot be skipped once a turn deleted rows of their
   partitions: each turn locks them right after its delete, in the same subtransaction, the
   free ones `SKIP LOCKED` and each held one by polling `FOR UPDATE NOWAIT` (every 20 ms, for
   at most 1 s), every attempt after checking that no session waits for the sweep (a sweep
