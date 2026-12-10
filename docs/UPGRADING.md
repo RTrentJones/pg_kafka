@@ -249,31 +249,40 @@ EXTENSION pg_kafka UPDATE` needs none of this.
 
 ## Ids and settings an earlier build accepted
 
-### Ids over 32,767 bytes
+### Group ids, transactional ids and topic names over 32,767 bytes
 
 Kafka strings are at most 32,767 bytes (`i16::MAX`), and this build refuses a request
 carrying a longer one. Earlier builds (0.0.0, and 0.1.0 before the cap) stored group ids
-and transactional ids of any length. Such a row cannot be reached or removed through Kafka
-any more (DeleteGroups refuses the id), and a listing that includes it breaks:
-ListGroups v0-v2 cannot encode the response (the connection is closed) and the Java
-client cannot read a longer string (`kafka-consumer-groups --list` fails). Find them in
-the database the worker serves:
+and transactional ids of any length, and topic names too through auto-creation. Such a row
+cannot be reached or removed through Kafka any more (DeleteGroups refuses the id), and a
+listing that includes it breaks: ListGroups v0-v2 cannot encode the response (the
+connection is closed) and the Java admin client cannot read a longer string
+(`kafka-consumer-groups --list` fails). Find them, as a superuser in the database the
+worker serves:
 
 ```sql
-SELECT 'consumer_offsets' AS tbl, count(*) FROM kafka.consumer_offsets
- WHERE octet_length(group_id) > 32767
+SELECT 'consumer_offsets' AS tbl, left(group_id, 40) AS id_prefix,
+       octet_length(group_id) AS bytes
+FROM kafka.consumer_offsets WHERE octet_length(group_id) > 32767
 UNION ALL
-SELECT 'txn_groups', count(*) FROM kafka.txn_groups
- WHERE octet_length(transactional_id) > 32767 OR octet_length(group_id) > 32767
+SELECT 'txn_groups', left(transactional_id, 20) || ' / ' || left(group_id, 20),
+       greatest(octet_length(transactional_id), octet_length(group_id))
+FROM kafka.txn_groups
+WHERE octet_length(transactional_id) > 32767 OR octet_length(group_id) > 32767
 UNION ALL
-SELECT 'txn_pending_offsets', count(*) FROM kafka.txn_pending_offsets
- WHERE octet_length(transactional_id) > 32767 OR octet_length(group_id) > 32767
+SELECT 'txn_pending_offsets', left(transactional_id, 20) || ' / ' || left(group_id, 20),
+       greatest(octet_length(transactional_id), octet_length(group_id))
+FROM kafka.txn_pending_offsets
+WHERE octet_length(transactional_id) > 32767 OR octet_length(group_id) > 32767
 UNION ALL
-SELECT 'transactions', count(*) FROM kafka.transactions
- WHERE octet_length(transactional_id) > 32767
+SELECT 'transactions', left(transactional_id, 40), octet_length(transactional_id)
+FROM kafka.transactions WHERE octet_length(transactional_id) > 32767
 UNION ALL
-SELECT 'producer_ids', count(*) FROM kafka.producer_ids
- WHERE octet_length(transactional_id) > 32767;
+SELECT 'producer_ids', left(transactional_id, 40), octet_length(transactional_id)
+FROM kafka.producer_ids WHERE octet_length(transactional_id) > 32767
+UNION ALL
+SELECT 'topics', left(name, 40), octet_length(name)
+FROM kafka.topics WHERE octet_length(name) > 32767;
 ```
 
 and remove them (their clients cannot use them either: every request naming them is
@@ -315,6 +324,10 @@ DELETE FROM kafka.consumer_offsets WHERE octet_length(group_id) > 32767;
 COMMIT;
 ```
 
+A topic with such a name goes with `DELETE FROM kafka.topics WHERE octet_length(name) >
+32767`, which, as DeleteTopics, deletes its messages, offsets and the rest of its rows
+through their foreign keys (one statement over all its messages: run it in a quiet period).
+
 A group with such an id that still has members lives only in the worker's memory and is
 gone after the restart of step 2.
 
@@ -325,8 +338,10 @@ setting, such as `3MB`, is out of range: at server start Postgres logs a WARNING
 outside the valid range for parameter "pg_kafka.max_group_memory" (4096 kB .. 2147483647
 kB)`) and the worker uses the default, **128MB**, not the smaller value; a reload with it
 logs the same at LOG level (`configuration file ... contains errors; unaffected changes were
-applied`) and keeps the value in effect. Set it to 4MB or more before the restart of step 2
-if it was lower.
+applied`) and keeps the value in effect. Before upgrading, check `SHOW
+pg_kafka.max_group_memory` (and the setting in `postgresql.conf` or `ALTER SYSTEM`), raise
+a value under 4MB to at least 4MB and reload. The minimum holds one member of the largest
+JoinGroup a client can send, as the coordinator counts it.
 
 ## 0.0.0 -> 0.1.0
 
