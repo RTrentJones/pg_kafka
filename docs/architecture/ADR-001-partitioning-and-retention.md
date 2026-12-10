@@ -152,7 +152,10 @@ later pass.
    and those rows are expired too (the log start stays at the oldest surviving row).
 5. **Auxiliary tables**, one 10,000-row batch a turn, each step until a batch comes back short:
    terminal transactions (through a partial index on `last_updated_at` of the terminal rows;
-   their first turn comes before the producer prune's, whose candidates they reference) and
+   their first turn comes before the producer prune's, whose candidates they reference; the
+   batch names its candidates and their children by `ctid` and compares a transactional id,
+   client-chosen and up to 32,767 bytes, only in one primary-key probe per child table, so
+   its memory and time do not grow with the ids' length beyond reading each row) and
    stale producers (through an index on `(last_active_at, producer_id)`, resuming after the last
    candidate the previous batch examined, since the ones it keeps stay idle by that column; the
    batch names its rows by `= ANY (ARRAY(...))`, so each candidate costs index probes of
