@@ -15,7 +15,7 @@ use kafka_protocol::messages::delete_topics_response::{
 use kafka_protocol::messages::{GroupId, TopicName};
 use kafka_protocol::protocol::StrBytes;
 
-use super::helpers::{resolve_topics, validate_topic_name};
+use super::helpers::{bounded_message, resolve_topics, validate_topic_name};
 use crate::kafka::constants::{
     ERROR_GROUP_ID_NOT_FOUND, ERROR_INVALID_PARTITIONS, ERROR_INVALID_REPLICATION_FACTOR,
     ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_NON_EMPTY_GROUP,
@@ -289,7 +289,7 @@ fn failed_topic(name: &str, error_code: i16, message: String) -> CreatableTopicR
     result.num_partitions = -1;
     result.replication_factor = -1;
     result.error_code = error_code;
-    result.error_message = Some(StrBytes::from_string(message));
+    result.error_message = Some(bounded_message(message));
     result
 }
 
@@ -359,9 +359,8 @@ pub fn handle_delete_topics(
                     }
                     Err(e) => {
                         result.error_code = ERROR_UNKNOWN_SERVER_ERROR;
-                        result.error_message = Some(StrBytes::from_string(format!(
-                            "Failed to delete topic: {e}"
-                        )));
+                        result.error_message =
+                            Some(bounded_message(format!("Failed to delete topic: {e}")));
                     }
                 }
             }
@@ -425,7 +424,7 @@ pub fn handle_create_partitions(
             Ok(Some(current_count)) => {
                 if topic.count < current_count {
                     result.error_code = ERROR_INVALID_PARTITIONS;
-                    result.error_message = Some(StrBytes::from_string(format!(
+                    result.error_message = Some(bounded_message(format!(
                         "Cannot reduce partition count from {} to {}",
                         current_count, topic.count
                     )));
@@ -433,7 +432,7 @@ pub fn handle_create_partitions(
                     // Kafka rejects a no-op partition count as INVALID_PARTITIONS
                     // ("Topic already has N partitions") rather than silently succeeding.
                     result.error_code = ERROR_INVALID_PARTITIONS;
-                    result.error_message = Some(StrBytes::from_string(format!(
+                    result.error_message = Some(bounded_message(format!(
                         "Topic already has {current_count} partitions"
                     )));
                 } else if let Err(msg) = crate::kafka::limits::check_partition_count(
@@ -442,11 +441,11 @@ pub fn handle_create_partitions(
                 ) {
                     // The per-topic partition cap applies to growth too.
                     result.error_code = ERROR_INVALID_PARTITIONS;
-                    result.error_message = Some(StrBytes::from_string(msg));
+                    result.error_message = Some(bounded_message(msg));
                 } else if let Err((code, msg)) = budget.take(topic.count - current_count) {
                     // So does the cap on all topics' partitions.
                     result.error_code = code;
-                    result.error_message = Some(StrBytes::from_string(msg));
+                    result.error_message = Some(bounded_message(msg));
                 } else if validate_only {
                     // Validation passed
                     result.error_code = ERROR_NONE;
@@ -458,7 +457,7 @@ pub fn handle_create_partitions(
                         }
                         Err(e) => {
                             result.error_code = ERROR_UNKNOWN_SERVER_ERROR;
-                            result.error_message = Some(StrBytes::from_string(format!(
+                            result.error_message = Some(bounded_message(format!(
                                 "Failed to increase partitions: {e}"
                             )));
                         }
