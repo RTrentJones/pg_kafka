@@ -163,22 +163,25 @@ pub(super) fn reload_shadow_config(shadow_store: &ShadowStore<PostgresStore>) {
 const OUTBOX_TICK_LOCK_TIMEOUT_MS: i32 = 50;
 
 /// SH-9: one tick of the durable shadow outbox: apply the forward acks the network
-/// thread returned, then dispatch the next due batch, in one transaction; the applied
-/// acks are made final after its commit. Failures (for example a dropped schema) pause
+/// thread returned, add the counts not written yet to `kafka.shadow_metrics`, then
+/// dispatch the next due batch, in one transaction; the applied acks and the written
+/// counts are made final after its commit. Failures (for example a dropped schema) pause
 /// the tick exponentially and are logged sparsely (`note_outbox_tick`).
 ///
 /// Lock waits: the tick's statements update outbox rows, which other sessions hold
 /// across statements: `kafka.replay_shadow_messages` holds every row it re-queues until
 /// its caller commits (seconds, or as long as an operator keeps the transaction open),
 /// and an on-demand retention sweep holds the rows it reaped until its pass commits. The
-/// claim, the ack statements and the dead-flag sync never wait for such a row: they lock
-/// theirs `FOR UPDATE SKIP LOCKED`, the claim cuts each partition at its first held row
-/// (so a held row stops only its own partition, in order) and a skipped ack stays queued
-/// for a later tick (see `SpiShadowDb` in `shadow/outbox.rs`). What can still wait (a
-/// relation lock held by DDL, a `kafka.shadow_metrics` row an operator holds) runs with a
-/// transaction-local `lock_timeout` of [`OUTBOX_TICK_LOCK_TIMEOUT_MS`] (or the worker's,
-/// if lower): a wait that runs out fails the ack subtransaction or the poll like any
-/// ERROR, and the next tick comes after the usual interval
+/// claim, the ack statements, the metrics write and the dead-flag sync never wait for
+/// such a row: they lock theirs `FOR UPDATE SKIP LOCKED`, the claim cuts each partition
+/// at its first held row (so a held row stops only its own partition, in order), a
+/// skipped ack stays queued for a later tick and a held `kafka.shadow_metrics` row's
+/// counts stay in memory (see `SpiShadowDb` in `shadow/outbox.rs`). What can still wait
+/// (a relation lock held by DDL or `LOCK TABLE`, a metrics row inserted by a transaction
+/// still open) runs with a transaction-local `lock_timeout` of
+/// [`OUTBOX_TICK_LOCK_TIMEOUT_MS`] (or the worker's, if lower): a wait that runs out
+/// fails the ack subtransaction, the metrics write or the poll like any ERROR, and the
+/// next tick comes after the usual interval
 /// ([`TickOutcome::LockTimedOut`]: no exponential backoff, which kept forwarding stopped
 /// up to 30 s after the holder was gone). A failed ack application keeps its acks (they
 /// stay in `unapplied_acks` until a tick that applied them commits) and their rows in
@@ -202,6 +205,17 @@ pub(super) fn tick_shadow_outbox(shadow_store: &ShadowStore<PostgresStore>) {
                 "ack application failed, rolled back: {}",
                 panic.message
             ));
+        }
+        // The kafka.shadow_metrics counts (the acks' and the requests' sampled-out
+        // records) in a subtransaction of their own: a row another session holds is
+        // skipped, but a relation lock (DDL, LOCK TABLE) still makes it wait, and that
+        // must not roll the acks back.
+        if let Err(panic) = run_in_subtransaction(|| {
+            shadow_store.add_metrics_to_db();
+        }) {
+            lock_timeouts_only &= panic.lock_timeout;
+            let msg = format!("metrics write failed, rolled back: {}", panic.message);
+            failure = Some(failure.map_or(msg.clone(), |f| format!("{f}; {msg}")));
         }
         let mut poll_error: Option<String> = None;
         let result = run_in_subtransaction(|| match shadow_store.poll_and_forward_outbox() {

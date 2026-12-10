@@ -17,6 +17,11 @@
 //! - `InMemoryShadowDb` (test builds only, in [`fake`]) models the `kafka.shadow_tracking`
 //!   outbox, the `kafka.messages` rows it points at, and `kafka.shadow_metrics`
 //!   in memory, so the claim/ack/retry/dead-letter behaviour is unit-tested.
+//!
+//! No statement a client request runs writes `kafka.shadow_metrics`: its rows are
+//! shared counters another session can hold (an operator's `SELECT ... FOR UPDATE`),
+//! and a request waiting for one stalled the DB thread. The counts are kept in memory
+//! and added by the outbox tick ([`ShadowDb::add_metrics`]), which skips a held row.
 
 use super::config::TopicShadowConfig;
 use super::{ForwardRecord, KeyColumns, RowKey};
@@ -40,7 +45,7 @@ pub struct OutboxSettings {
     pub retry_backoff_ms: i64,
     /// `pg_kafka.shadow_batch_size`: rows claimed per outbox poll.
     pub batch_size: i64,
-    /// `pg_kafka.shadow_metrics_enabled`: write `kafka.shadow_metrics`.
+    /// `pg_kafka.shadow_metrics_enabled`: count in `kafka.shadow_metrics`.
     pub metrics_enabled: bool,
     /// `pg_kafka.shadow_sync_timeout_ms`: how long a sync-mode produce response is
     /// held for the external ack (0 = not held).
@@ -145,11 +150,50 @@ impl ClaimedRows {
     }
 }
 
+/// Counts to add to one partition's `kafka.shadow_metrics` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetricsDelta {
+    /// Records delivered (`messages_forwarded`).
+    pub forwarded: i64,
+    /// Records percentage routing sampled out (`messages_skipped`).
+    pub skipped: i64,
+    /// Failed forward attempts (`messages_failed`).
+    pub failed: i64,
+    /// The highest local offset delivered (`last_forwarded_offset`), -1 for none.
+    pub last_forwarded_offset: i64,
+}
+
+impl Default for MetricsDelta {
+    fn default() -> Self {
+        Self {
+            forwarded: 0,
+            skipped: 0,
+            failed: 0,
+            last_forwarded_offset: -1,
+        }
+    }
+}
+
+impl MetricsDelta {
+    /// Add `other`'s counts to these (saturating) and keep the higher offset.
+    pub fn merge(&mut self, other: &Self) {
+        self.forwarded = self.forwarded.saturating_add(other.forwarded);
+        self.skipped = self.skipped.saturating_add(other.skipped);
+        self.failed = self.failed.saturating_add(other.failed);
+        self.last_forwarded_offset = self.last_forwarded_offset.max(other.last_forwarded_offset);
+    }
+}
+
+/// Per-partition `kafka.shadow_metrics` counts not written yet.
+pub type MetricsDeltas = HashMap<(i32, i32), MetricsDelta>;
+
 /// What one batch of failure acks did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FailedApplied {
     /// Rows that recorded the failure.
     pub transitioned: usize,
+    /// Their keys (`transitioned` of them).
+    pub rows: Vec<RowKey>,
     /// Rows that reached the dead-letter cap with this failure, with the error.
     pub dead_lettered: Vec<(RowKey, String)>,
     /// Pending rows another transaction holds: their acks were not applied (see
@@ -162,11 +206,62 @@ pub struct FailedApplied {
 pub struct AcksApplied {
     /// Rows the acks finalized.
     pub transitioned: usize,
+    /// Their keys (`transitioned` of them; delivery acks only).
+    pub rows: Vec<RowKey>,
     /// Pending rows another transaction holds (`kafka.replay_shadow_messages` until its
     /// caller commits, an operator's UPDATE): the ack statements skip them instead of
     /// waiting, so these acks were not applied and are applied again by a later tick.
     pub held: Vec<RowKey>,
 }
+
+/// Add per-partition counts to `kafka.shadow_metrics` ([`ShadowDb::add_metrics`];
+/// `$1`/`$2` the keys, `$3`-`$5` the forwarded, skipped and failed counts, `$6` the
+/// highest offset delivered or -1). A partition's existing row is locked
+/// `FOR UPDATE SKIP LOCKED` (a primary-key probe per partition) and updated; one another
+/// transaction holds is left out. A missing row is inserted (`ON CONFLICT DO NOTHING`: a
+/// row committed since the statement's snapshot is left for the next call). Returns the
+/// keys of the rows updated or inserted. `last_forwarded_at` moves only with deliveries.
+/// Cost: one probe and at most one write per partition with counts.
+const ADD_METRICS_SQL: &str = "
+WITH d AS (
+    SELECT * FROM unnest($1::int4[], $2::int4[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
+        AS d(t, p, f, s, x, o)
+),
+locked AS (
+    SELECT d.* FROM d
+    CROSS JOIN LATERAL (
+        SELECT 1 FROM kafka.shadow_metrics m
+        WHERE m.topic_id = d.t AND m.partition_id = d.p
+        FOR UPDATE SKIP LOCKED
+    ) l
+),
+missing AS (
+    SELECT d.* FROM d
+    WHERE NOT EXISTS (
+        SELECT 1 FROM kafka.shadow_metrics m WHERE m.topic_id = d.t AND m.partition_id = d.p
+    )
+),
+upd AS (
+    UPDATE kafka.shadow_metrics m SET
+        messages_forwarded = m.messages_forwarded + l.f,
+        messages_skipped = m.messages_skipped + l.s,
+        messages_failed = m.messages_failed + l.x,
+        last_forwarded_offset = GREATEST(m.last_forwarded_offset, l.o),
+        last_forwarded_at = CASE WHEN l.f > 0 THEN NOW() ELSE m.last_forwarded_at END
+    FROM locked l
+    WHERE m.topic_id = l.t AND m.partition_id = l.p
+    RETURNING m.topic_id, m.partition_id
+),
+ins AS (
+    INSERT INTO kafka.shadow_metrics (topic_id, partition_id, messages_forwarded,
+        messages_skipped, messages_failed, last_forwarded_offset, last_forwarded_at)
+    SELECT t, p, f, s, x, o, CASE WHEN f > 0 THEN NOW() END FROM missing
+    ON CONFLICT (topic_id, partition_id) DO NOTHING
+    RETURNING topic_id, partition_id
+)
+SELECT topic_id, partition_id FROM upd
+UNION ALL
+SELECT topic_id, partition_id FROM ins";
 
 /// Lock the outbox rows of a batch of acks (`$1`-`$3`, their keys) and report what it
 /// found: the ctids and keys of the pending rows it locked (one primary-key probe per
@@ -336,9 +431,12 @@ pub trait ShadowDb {
     /// existing rows are left alone.
     fn insert_outbox_rows(&self, rows: &[RowKey]) -> Result<()>;
 
-    /// Count `n` records of a partition that percentage routing sampled out
-    /// (`kafka.shadow_metrics.messages_skipped`), in the current transaction.
-    fn record_skipped(&self, topic_id: i32, partition_id: i32, n: i64) -> Result<()>;
+    /// Add per-partition counts to `kafka.shadow_metrics`, in the current transaction,
+    /// creating missing rows. A row another transaction holds is skipped, not waited
+    /// for (only the outbox tick calls this; client requests never write the table).
+    /// Returns the partitions whose counts were added; the others' are to be added
+    /// again later.
+    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>>;
 
     /// Insert, in the current transaction, a pending outbox row for each pending
     /// (uncommitted) record of the producer's transaction that routing selects: every
@@ -377,23 +475,16 @@ pub trait ShadowDb {
     /// round-robin across partitions up to `batch_limit`.
     fn claim_due_outbox_rows(&self, claim: &OutboxClaim) -> Result<ClaimedRows>;
 
-    /// Mark pending rows delivered at their external offsets (and count them in
-    /// `kafka.shadow_metrics` when `metrics`). Returns how many transitioned (a
-    /// duplicate ack or an unknown row does not) and the rows another transaction
-    /// holds, whose acks were not applied ([`AcksApplied::held`]).
-    fn apply_delivered(&self, rows: &[(RowKey, i64)], metrics: bool) -> Result<AcksApplied>;
+    /// Mark pending rows delivered at their external offsets. Returns the rows that
+    /// transitioned (a duplicate ack or an unknown row does not) and the rows another
+    /// transaction holds, whose acks were not applied ([`AcksApplied::held`]).
+    fn apply_delivered(&self, rows: &[(RowKey, i64)]) -> Result<AcksApplied>;
 
     /// Record failed attempts: `retry_count + 1`, the error, attempt closed,
     /// `forwarded_at` = now (start of the backoff), `dead` = the new `retry_count`
-    /// at `max_retries` or above (see `DEAD_LETTER_SYNC_SQL`); counted in
-    /// `kafka.shadow_metrics.messages_failed` when `metrics`. Rows another transaction
+    /// at `max_retries` or above (see `DEAD_LETTER_SYNC_SQL`). Rows another transaction
     /// holds are skipped and returned ([`FailedApplied::held`]).
-    fn apply_failed(
-        &self,
-        rows: &[(RowKey, String)],
-        max_retries: i64,
-        metrics: bool,
-    ) -> Result<FailedApplied>;
+    fn apply_failed(&self, rows: &[(RowKey, String)], max_retries: i64) -> Result<FailedApplied>;
 
     /// Close attempts that never reached the broker (no retry counted). Returns the
     /// rows another transaction holds, whose acks were not applied.
@@ -402,9 +493,10 @@ pub trait ShadowDb {
     /// Every row of `kafka.shadow_config`, parsed. `None` if the query failed.
     fn load_topic_configs(&self) -> Option<Vec<TopicShadowConfig>>;
 
-    /// The xid of the current (sub)transaction, or 0 if it has none. Taken right
-    /// after a sync-mode produce writes its outbox rows, so it identifies the
-    /// innermost subtransaction those writes belong to.
+    /// The xid of the current (sub)transaction, assigning one if it has none. Taken
+    /// right after a sync-mode produce writes its outbox rows, or a request routes
+    /// records out, so it identifies the innermost subtransaction whose commit makes
+    /// them count.
     fn current_transaction_id(&self) -> u32;
 
     /// Whether `xid` committed — for a subtransaction xid, whether it and every
@@ -994,18 +1086,41 @@ impl ShadowDb for SpiShadowDb {
         })
     }
 
-    fn record_skipped(&self, topic_id: i32, partition_id: i32, n: i64) -> Result<()> {
+    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
         use pgrx::prelude::*;
+        if deltas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let topics: Vec<i32> = deltas.iter().map(|((t, _), _)| *t).collect();
+        let partitions: Vec<i32> = deltas.iter().map(|((_, p), _)| *p).collect();
+        let forwarded: Vec<i64> = deltas.iter().map(|(_, d)| d.forwarded).collect();
+        let skipped: Vec<i64> = deltas.iter().map(|(_, d)| d.skipped).collect();
+        let failed: Vec<i64> = deltas.iter().map(|(_, d)| d.failed).collect();
+        let offsets: Vec<i64> = deltas
+            .iter()
+            .map(|(_, d)| d.last_forwarded_offset)
+            .collect();
         Spi::connect_mut(|client| {
-            client.update(
-                "INSERT INTO kafka.shadow_metrics (topic_id, partition_id, messages_skipped) \
-                 VALUES ($1, $2, $3) \
-                 ON CONFLICT (topic_id, partition_id) DO UPDATE SET \
-                    messages_skipped = kafka.shadow_metrics.messages_skipped + EXCLUDED.messages_skipped",
+            let table = client.update(
+                ADD_METRICS_SQL,
                 None,
-                &[topic_id.into(), partition_id.into(), n.into()],
+                &[
+                    topics.into(),
+                    partitions.into(),
+                    forwarded.into(),
+                    skipped.into(),
+                    failed.into(),
+                    offsets.into(),
+                ],
             )?;
-            Ok(())
+            let mut written = Vec::with_capacity(table.len());
+            for row in table {
+                written.push((
+                    row.get_by_name("topic_id")?.unwrap_or(0),
+                    row.get_by_name("partition_id")?.unwrap_or(0),
+                ));
+            }
+            Ok(written)
         })
     }
 
@@ -1138,18 +1253,19 @@ impl ShadowDb for SpiShadowDb {
         })
     }
 
-    fn apply_delivered(&self, rows: &[(RowKey, i64)], metrics: bool) -> Result<AcksApplied> {
+    fn apply_delivered(&self, rows: &[(RowKey, i64)]) -> Result<AcksApplied> {
         use pgrx::prelude::*;
         if rows.is_empty() {
             return Ok(AcksApplied::default());
         }
         // The update is guarded by `external_offset IS NULL`, so a duplicate ack updates
-        // nothing and counts nothing: the metric counts exactly the rows it returns.
+        // nothing and returns nothing: the metric counts exactly the rows it returns.
         Spi::connect_mut(|client| {
             let locked = lock_ack_rows(client, rows.iter().map(|(k, _)| k).collect())?;
             if locked.locked.is_empty() {
                 return Ok(AcksApplied {
                     transitioned: 0,
+                    rows: Vec::new(),
                     held: locked.held,
                 });
             }
@@ -1171,42 +1287,15 @@ impl ShadowDb for SpiShadowDb {
                     &[ctids.into(), external.into()],
                 )?)
             })?;
-            // The upsert cannot skip a row another session holds: it waits for it (the
-            // tick's lock_timeout) and then fails, and these acks of every topic with it
-            // (docs/SHADOW_MODE_FLOW_DIAGRAM.md, "A held kafka.shadow_metrics row").
-            if metrics && !done.is_empty() {
-                let keys: KeyColumns = done.iter().collect();
-                client.update(
-                    "INSERT INTO kafka.shadow_metrics \
-                         (topic_id, partition_id, messages_forwarded, last_forwarded_offset, last_forwarded_at) \
-                     SELECT t, p, COUNT(*), MAX(o), NOW() \
-                     FROM unnest($1::int4[], $2::int4[], $3::int8[]) AS d(t, p, o) \
-                     GROUP BY t, p \
-                     ON CONFLICT (topic_id, partition_id) DO UPDATE SET \
-                        messages_forwarded = kafka.shadow_metrics.messages_forwarded + EXCLUDED.messages_forwarded, \
-                        last_forwarded_offset = GREATEST(kafka.shadow_metrics.last_forwarded_offset, EXCLUDED.last_forwarded_offset), \
-                        last_forwarded_at = NOW()",
-                    None,
-                    &[
-                        keys.topic_ids.into(),
-                        keys.partition_ids.into(),
-                        keys.local_offsets.into(),
-                    ],
-                )?;
-            }
             Ok(AcksApplied {
                 transitioned: done.len(),
+                rows: done,
                 held: locked.held,
             })
         })
     }
 
-    fn apply_failed(
-        &self,
-        rows: &[(RowKey, String)],
-        max_retries: i64,
-        metrics: bool,
-    ) -> Result<FailedApplied> {
+    fn apply_failed(&self, rows: &[(RowKey, String)], max_retries: i64) -> Result<FailedApplied> {
         use pgrx::prelude::*;
         if rows.is_empty() {
             return Ok(FailedApplied::default());
@@ -1256,18 +1345,7 @@ impl ShadowDb for SpiShadowDb {
                 Ok(())
             })?;
             out.transitioned = failed_keys.len();
-            if metrics && !failed_keys.is_empty() {
-                let keys: KeyColumns = failed_keys.iter().collect();
-                client.update(
-                    "INSERT INTO kafka.shadow_metrics (topic_id, partition_id, messages_failed) \
-                     SELECT t, p, COUNT(*) FROM unnest($1::int4[], $2::int4[]) AS d(t, p) \
-                     GROUP BY t, p \
-                     ON CONFLICT (topic_id, partition_id) DO UPDATE SET \
-                        messages_failed = kafka.shadow_metrics.messages_failed + EXCLUDED.messages_failed",
-                    None,
-                    &[keys.topic_ids.into(), keys.partition_ids.into()],
-                )?;
-            }
+            out.rows = failed_keys;
             Ok(out)
         })
     }
@@ -1282,6 +1360,7 @@ impl ShadowDb for SpiShadowDb {
             if locked.locked.is_empty() {
                 return Ok(AcksApplied {
                     transitioned: 0,
+                    rows: Vec::new(),
                     held: locked.held,
                 });
             }
@@ -1302,6 +1381,7 @@ impl ShadowDb for SpiShadowDb {
             })?;
             Ok(AcksApplied {
                 transitioned: usize::try_from(n).unwrap_or(0),
+                rows: Vec::new(),
                 held: locked.held,
             })
         })
@@ -1333,8 +1413,10 @@ impl ShadowDb for SpiShadowDb {
     }
 
     fn current_transaction_id(&self) -> u32 {
-        // SAFETY: reads the backend's own transaction state; no allocation.
-        unsafe { pgrx::pg_sys::GetCurrentTransactionIdIfAny() }.into_inner()
+        // SAFETY: on the DB thread inside the request's (sub)transaction; assigns an xid
+        // (and one to each enclosing transaction without one) if it has none, as any
+        // write would.
+        unsafe { pgrx::pg_sys::GetCurrentTransactionId() }.into_inner()
     }
 
     fn transaction_committed(&self, xid: u32) -> bool {

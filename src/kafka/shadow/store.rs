@@ -31,6 +31,12 @@
 //!   response is held by the forwarder until the rows are delivered or
 //!   `pg_kafka.shadow_sync_timeout_ms` passes. Forwarding only after commit
 //!   means a request that rolls back never leaves a copy on the external broker.
+//! - **Metrics** (`kafka.shadow_metrics`, when `pg_kafka.shadow_metrics_enabled`)
+//!   are counted in memory: a request's sampled-out records once its
+//!   transaction committed, the forward acks once the tick that applied them
+//!   committed. The outbox tick adds them to the table, skipping a row another
+//!   session holds (its counts wait for a later tick); no client request writes
+//!   the table, so a held row never makes a request wait or fail.
 //! - **Reads** of an external-primary topic (`ExternalOnly`) are suppressed, so
 //!   consumers cut over to the external cluster; a dead-lettered forward lifts
 //!   the suppression unless `pg_kafka.shadow_external_primary_strict`.
@@ -42,7 +48,9 @@
 
 use super::config::{SyncMode, TopicConfigCache, TopicShadowConfig, WriteMode};
 use super::license::LicenseValidator;
-use super::outbox::{OutboxClaim, ShadowDb, SpiShadowDb, OUTBOX_MAX_BACKOFF_MS};
+use super::outbox::{
+    MetricsDelta, MetricsDeltas, OutboxClaim, ShadowDb, SpiShadowDb, OUTBOX_MAX_BACKOFF_MS,
+};
 use super::primary::PrimaryStatus;
 use super::routing::{make_forward_decision, ForwardDecision};
 use super::{
@@ -61,6 +69,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+/// A request's sampled-out records: the xid of its (sub)transaction and the partition.
+type BatchSkipKey = (u32, (i32, i32));
 
 /// In-memory forwarding counters since the last [`ShadowStore::flush_metrics_to_db`]
 /// (the durable per-partition counts are in `kafka.shadow_metrics`).
@@ -179,6 +190,16 @@ pub struct ShadowStore<S: KafkaStore, D: ShadowDb = SpiShadowDb> {
     /// `commit_applied_acks` once its transaction committed (as the acks are), so
     /// no transaction's status is ever looked up after the fact.
     staged_dead_flags: Mutex<Option<i64>>,
+    /// Sampled-out records of the requests of the current batch, by the xid of the
+    /// (sub)transaction that routed them and partition: they count once that
+    /// transaction committed (see `take_sync_holds`).
+    batch_skips: Mutex<HashMap<BatchSkipKey, u64>>,
+    /// Counts for `kafka.shadow_metrics` whose transaction committed and that are not
+    /// in the table yet: the outbox tick adds them (`add_metrics_to_db`).
+    unwritten_metrics: Mutex<MetricsDeltas>,
+    /// The partitions the current tick's `add_metrics_to_db` wrote, made final (their
+    /// counts leave `unwritten_metrics`) by `commit_applied_acks`.
+    staged_metrics_written: Mutex<Option<Vec<(i32, i32)>>>,
     /// The schema epoch: moved by [`forget_dropped_schema`](Self::forget_dropped_schema).
     /// Acks of another epoch answer forwards of a dropped schema and are ignored.
     epoch: AtomicU64,
@@ -206,6 +227,9 @@ struct StagedAcks {
     dead_lettered: Vec<(RowKey, String)>,
     /// `pg_kafka.shadow_max_retries` when they were applied (for the WARNING).
     max_retries: i64,
+    /// What the applied acks add to `kafka.shadow_metrics` (empty while
+    /// `pg_kafka.shadow_metrics_enabled` is off).
+    metrics: MetricsDeltas,
 }
 
 /// The outbox tick's failure backoff.
@@ -273,6 +297,9 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             staged_acks: Mutex::new(None),
             dead_flags: Mutex::new(None),
             staged_dead_flags: Mutex::new(None),
+            batch_skips: Mutex::new(HashMap::new()),
+            unwritten_metrics: Mutex::new(HashMap::new()),
+            staged_metrics_written: Mutex::new(None),
             epoch: AtomicU64::new(0),
             reset_pending: AtomicBool::new(false),
         }
@@ -413,10 +440,15 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         }
     }
 
-    /// Count sampled-out records of one partition in
-    /// `kafka.shadow_metrics.messages_skipped` (when
-    /// `pg_kafka.shadow_metrics_enabled`) and in the in-RAM counter.
-    fn count_skipped(&self, (topic_id, partition_id): (i32, i32), n: u64, metrics_enabled: bool) {
+    /// Count sampled-out records of one partition in the in-RAM counter and (when
+    /// `pg_kafka.shadow_metrics_enabled`) for `kafka.shadow_metrics.messages_skipped`.
+    ///
+    /// Nothing is written here: the request's statement would have to wait for the
+    /// partition's metrics row whenever another session holds it, on the DB thread,
+    /// and then fail the request. The count is noted under the xid of the request's
+    /// (sub)transaction and kept in memory once that committed (`take_sync_holds`);
+    /// the outbox tick writes it.
+    fn count_skipped(&self, partition: (i32, i32), n: u64, metrics_enabled: bool) {
         if n == 0 {
             return;
         }
@@ -424,12 +456,10 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         if !metrics_enabled {
             return;
         }
-        let Ok(n) = i64::try_from(n) else {
-            return;
-        };
-        if let Err(e) = self.db.record_skipped(topic_id, partition_id, n) {
-            tracing::warn!("Shadow: failed to count skipped records: {e:?}");
-        }
+        let xid = self.db.current_transaction_id();
+        let mut skips = lock(&self.batch_skips);
+        let count = skips.entry((xid, partition)).or_default();
+        *count = count.saturating_add(n);
     }
 
     /// Enqueue the records of a transaction about to commit into the durable
@@ -553,9 +583,12 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
     /// After the batch committed: the sync-mode rows of every request whose
     /// writes committed, by request slot (a row from a rolled-back request is
     /// dropped: its outbox row is gone too). Asks for an immediate outbox poll
-    /// so the rows go out at once.
+    /// so the rows go out at once. The sampled-out records of the requests that
+    /// committed are kept for the outbox tick to count; those of the others are
+    /// dropped (so are those of a batch whose commit failed, at the next call).
     pub fn take_sync_holds(&self) -> HashMap<u64, Vec<RowKey>> {
         let queued = std::mem::take(&mut *lock(&self.sync_pending));
+        let skips = std::mem::take(&mut *lock(&self.batch_skips));
         let mut holds: HashMap<u64, Vec<RowKey>> = HashMap::new();
         let mut committed: HashMap<u32, bool> = HashMap::new();
         for SyncPending { slot, xid, key } in queued {
@@ -564,6 +597,21 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 .or_insert_with(|| self.db.transaction_committed(xid));
             if ok {
                 holds.entry(slot).or_default().push(key);
+            }
+        }
+        if !skips.is_empty() {
+            let mut unwritten = lock(&self.unwritten_metrics);
+            for ((xid, partition), n) in skips {
+                let ok = *committed
+                    .entry(xid)
+                    .or_insert_with(|| self.db.transaction_committed(xid));
+                if ok {
+                    let delta = MetricsDelta {
+                        skipped: i64::try_from(n).unwrap_or(i64::MAX),
+                        ..MetricsDelta::default()
+                    };
+                    unwritten.entry(partition).or_default().merge(&delta);
+                }
             }
         }
         if !holds.is_empty() {
@@ -767,6 +815,10 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         lock(&self.unapplied_acks).clear();
         lock(&self.staged_acks).take();
         lock(&self.sync_pending).clear();
+        // Counts of the old schema's partitions (a re-created one reuses topic ids).
+        lock(&self.batch_skips).clear();
+        lock(&self.unwritten_metrics).clear();
+        lock(&self.staged_metrics_written).take();
         self.forget_dead_flags_sync();
         self.acks_only_not_attempted.store(false, Ordering::Relaxed);
         self.reset_pending.store(true, Ordering::Relaxed);
@@ -821,10 +873,11 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
     /// COMMIT failed) are applied again by the next call, before new ones; so
     /// are acks whose statement failed.
     pub fn drain_forward_acks(&self) -> usize {
-        // A staged application (or sync) whose commit was not reported was
-        // rolled back.
+        // A staged application (or sync, or metrics write) whose commit was not
+        // reported was rolled back.
         lock(&self.staged_acks).take();
         lock(&self.staged_dead_flags).take();
+        lock(&self.staged_metrics_written).take();
         let acks: Vec<ForwardAck> = {
             let mut unapplied = lock(&self.unapplied_acks);
             let guard = read_lock(&self.forward_ack_rx);
@@ -866,7 +919,23 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         if let Some(cap) = lock(&self.staged_dead_flags).take() {
             *lock(&self.dead_flags) = Some(cap);
         }
-        let Some(staged) = lock(&self.staged_acks).take() else {
+        let staged = lock(&self.staged_acks).take();
+        {
+            // The acks' counts join those not written yet; the partitions the tick wrote
+            // (it wrote both) leave.
+            let mut unwritten = lock(&self.unwritten_metrics);
+            if let Some(staged) = &staged {
+                for (partition, delta) in &staged.metrics {
+                    unwritten.entry(*partition).or_default().merge(delta);
+                }
+            }
+            if let Some(written) = lock(&self.staged_metrics_written).take() {
+                for partition in written {
+                    unwritten.remove(&partition);
+                }
+            }
+        }
+        let Some(staged) = staged else {
             return;
         };
         *lock(&self.unapplied_acks) = staged.retry;
@@ -902,7 +971,8 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
     /// stays pending with `retry_count + 1` and the error, and is re-attempted
     /// after its backoff; at `pg_kafka.shadow_max_retries` it is a dead letter.
     /// NotAttempted → the attempt is closed without counting. The forward metric
-    /// in `kafka.shadow_metrics` is counted exactly once, on the transition.
+    /// in `kafka.shadow_metrics` is counted exactly once, on the transition (staged in
+    /// [`StagedAcks::metrics`], written by `add_metrics_to_db`).
     fn apply_acks(&self, acks: &[ForwardAck]) -> StagedAcks {
         let settings = self.db.settings();
         let mut staged = StagedAcks {
@@ -927,12 +997,22 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         // stay queued with their rows in flight until a later tick applies them.
         let mut held: HashSet<RowKey> = HashSet::new();
         let mut delivered_ok = true;
-        match self
-            .db
-            .apply_delivered(&delivered, settings.metrics_enabled)
-        {
+        match self.db.apply_delivered(&delivered) {
             Ok(applied) => {
                 staged.forwarded = applied.transitioned as u64;
+                if settings.metrics_enabled {
+                    for row in &applied.rows {
+                        staged
+                            .metrics
+                            .entry(row.partition())
+                            .or_default()
+                            .merge(&MetricsDelta {
+                                forwarded: 1,
+                                last_forwarded_offset: row.local_offset,
+                                ..MetricsDelta::default()
+                            });
+                    }
+                }
                 held.extend(applied.held);
             }
             Err(e) => {
@@ -949,12 +1029,21 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 *synced = None;
             }
         }
-        match self
-            .db
-            .apply_failed(&failed, settings.max_retries, settings.metrics_enabled)
-        {
+        match self.db.apply_failed(&failed, settings.max_retries) {
             Ok(applied) => {
                 staged.failed = applied.transitioned as u64;
+                if settings.metrics_enabled {
+                    for row in &applied.rows {
+                        staged
+                            .metrics
+                            .entry(row.partition())
+                            .or_default()
+                            .merge(&MetricsDelta {
+                                failed: 1,
+                                ..MetricsDelta::default()
+                            });
+                    }
+                }
                 staged.dead_lettered = applied.dead_lettered;
                 held.extend(applied.held);
             }
@@ -988,6 +1077,45 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             }
         }
         staged
+    }
+
+    /// Add the counts not written yet (requests' sampled-out records, and the acks the
+    /// current tick applied) to `kafka.shadow_metrics`, in the current transaction (the
+    /// outbox tick's, in a subtransaction of its own after the acks). A row another
+    /// session holds is skipped: its counts stay in memory for a later tick. Staged like
+    /// the acks: [`commit_applied_acks`](Self::commit_applied_acks) drops the written
+    /// counts once the transaction committed. With `pg_kafka.shadow_metrics_enabled` off
+    /// nothing is written and the unwritten counts are dropped. Returns the number of
+    /// partitions written.
+    pub fn add_metrics_to_db(&self) -> usize {
+        lock(&self.staged_metrics_written).take();
+        if !self.db.settings().metrics_enabled {
+            lock(&self.unwritten_metrics).clear();
+            return 0;
+        }
+        let mut deltas: MetricsDeltas = lock(&self.unwritten_metrics).clone();
+        if let Some(staged) = lock(&self.staged_acks).as_ref() {
+            for (partition, delta) in &staged.metrics {
+                deltas.entry(*partition).or_default().merge(delta);
+            }
+        }
+        if deltas.is_empty() {
+            return 0;
+        }
+        let mut deltas: Vec<((i32, i32), MetricsDelta)> = deltas.into_iter().collect();
+        // A stable order: two ticks never lock the same rows in another order.
+        deltas.sort_unstable_by_key(|(partition, _)| *partition);
+        match self.db.add_metrics(&deltas) {
+            Ok(written) => {
+                let n = written.len();
+                *lock(&self.staged_metrics_written) = Some(written);
+                n
+            }
+            Err(e) => {
+                tracing::warn!("Shadow: failed to write kafka.shadow_metrics (retried): {e:?}");
+                0
+            }
+        }
     }
 
     /// Reload the per-topic configuration from `kafka.shadow_config` (at

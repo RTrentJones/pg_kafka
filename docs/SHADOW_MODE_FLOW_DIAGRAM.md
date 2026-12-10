@@ -21,9 +21,10 @@ produce → ShadowStore::insert_records
    1. inner.insert_records        → kafka.messages
    2. enqueue_outbox: percentage routing; INSERT pending
       rows into kafka.shadow_tracking (same subtxn);
-      sampled-out records counted in shadow_metrics
+      sampled-out records counted in memory (by xid)
    3. sync topic: rows noted under the request's slot
 commit (group commit)
+   counts of the requests that committed kept for the tick
    sync produce: response handed over ──Hold──────────▶ forwarder holds it until its records
    (other responses released at once)                   are delivered or shadow_sync_timeout_ms
 
@@ -199,8 +200,11 @@ once (`HeldRelease` releases on drop), so a client is never left hanging.
 locally. Otherwise it writes locally (real offsets), then, when the topic forwards
 (`mode = 'shadow'`, `forward_percentage > 0`), `enqueue_outbox()` routes each record
 (`make_forward_decision`: murmur2 of the key, or the offset for a null key, `% 100 < pct`), counts
-the skipped ones in `kafka.shadow_metrics.messages_skipped`, and inserts one pending
-`kafka.shadow_tracking` row per selected record in the same subtransaction. `dual_write` and
+the skipped ones in memory, and inserts one pending `kafka.shadow_tracking` row per selected record
+in the same subtransaction. The skipped count is noted under the xid of the request's
+subtransaction and kept once the batch committed (a rolled-back request counts nothing); the
+outbox tick adds it to `kafka.shadow_metrics.messages_skipped` (see "Metrics" below). An EndTxn
+commit routes its transaction's records the same way. `dual_write` and
 `external_only` write identically; `write_mode` only governs reads.
 
 ### Read Path (external_only)
@@ -352,24 +356,32 @@ or rolls back, the next tick (within about 250 ms) forwards them.
 
 The tick runs with a transaction-local `lock_timeout` of 50 ms (or `pg_kafka.worker_lock_timeout_ms`,
 if lower) for the waits that remain: a relation lock (DDL on an outbox table, or a `LOCK TABLE`) or
-a `kafka.shadow_metrics` row another session holds. Each of the tick's statements waits at most
-that long; a wait that runs out ends its subtransaction (the acks, or the poll), and the tick runs
-those two, so a tick stops the DB thread for at most about 2 x 50 ms of lock waits (plus a wait
-that ended just short of the timeout in an earlier statement of the same subtransaction). A tick
+a `kafka.shadow_metrics` row inserted by a transaction still open. Each of the tick's statements
+waits at most that long; a wait that runs out ends its subtransaction (the acks, the metrics write,
+or the poll), and the tick runs those three, so a tick stops the DB thread for at most about
+3 x 50 ms of lock waits (plus a wait that ended just short of the timeout in an earlier statement
+of the same subtransaction). A tick
 that ran out of a lock wait keeps its acks (their rows in flight) and is followed by the next one
 after the usual 250 ms: it does not back off, since the wait ends when its holder commits, not
 when the outbox recovers. The tick cannot stay in a lock cycle with a session that locks the
 same rows in another order: its wait ends within the timeout, long before that session's deadlock
 check.
 
-A held `kafka.shadow_metrics` row stops more than its own partition. Each kind of ack (delivered,
-failed, not attempted) is applied for every topic by one set of statements in one subtransaction,
-and the metrics upsert, which cannot skip a row, is part of it: while another session holds one
-partition's metrics row (an operator's `SELECT ... FOR UPDATE` or `UPDATE` in an open
-transaction), every tick's delivery acks time out on it and are rolled back, every topic's. Their
-rows stay in flight, so forwarding goes on until the worker's in-flight window (8 192 rows) is full
-and then stops for every topic, until that transaction ends; the next tick then applies them all.
-Do not hold `kafka.shadow_metrics` rows open; read them without a locking clause.
+### Metrics
+
+`kafka.shadow_metrics` rows are shared counters, one per partition, that another session can hold
+(an operator's `SELECT ... FOR UPDATE` or `UPDATE` in an open transaction). No client request
+writes them: a Produce, or an EndTxn commit, to a sampled topic counts its sampled-out records in
+memory, and the delivery and failure acks count theirs in memory once the tick that applied them
+committed. Each tick then adds every count not written yet, in a subtransaction of its own after
+the acks, with one statement that locks each partition's row `FOR UPDATE SKIP LOCKED` (inserting a
+missing one): a held row is skipped and its counts stay in memory until a tick finds it free, so
+a held row delays only its own partition's counters (by as long as it is held), and neither a
+request nor the acks, of any topic, wait for it. A relation lock on the table (`LOCK TABLE`,
+`VACUUM FULL`, DDL) makes the metrics write wait the tick's 50 ms and roll back, alone. The counts
+not written yet live in the worker's memory (one entry per partition): a worker restart loses
+them, so the counters can fall short by what the last ticks before a crash had not written (the
+outbox rows themselves, and so forwarding and `lag`, are unaffected).
 
 ```sql
 SELECT kafka.replay_shadow_messages(

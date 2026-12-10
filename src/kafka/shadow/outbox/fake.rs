@@ -80,6 +80,8 @@ pub struct State {
     /// Outbox rows another transaction holds (`kafka.replay_shadow_messages` open):
     /// the claim and the acks skip them, as `FOR UPDATE SKIP LOCKED` does.
     pub held: std::collections::HashSet<RowKey>,
+    /// `kafka.shadow_metrics` rows another transaction holds: `add_metrics` skips them.
+    pub held_metrics: std::collections::HashSet<(i32, i32)>,
     /// What `current_transaction_id` returns.
     pub current_xid: u32,
     /// Xids `transaction_committed` reports as committed.
@@ -305,13 +307,27 @@ impl ShadowDb for InMemoryShadowDb {
         Ok(())
     }
 
-    fn record_skipped(&self, topic_id: i32, partition_id: i32, n: i64) -> Result<()> {
-        self.state()
-            .metrics
-            .entry((topic_id, partition_id))
-            .or_default()
-            .messages_skipped += n;
-        Ok(())
+    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
+        let mut s = self.state();
+        let mut written = Vec::new();
+        for (partition, d) in deltas {
+            if s.held_metrics.contains(partition) {
+                continue;
+            }
+            let m = s.metrics.entry(*partition).or_default();
+            m.messages_forwarded += d.forwarded;
+            m.messages_skipped += d.skipped;
+            m.messages_failed += d.failed;
+            if d.last_forwarded_offset >= 0 {
+                m.last_forwarded_offset = Some(
+                    m.last_forwarded_offset
+                        .unwrap_or(i64::MIN)
+                        .max(d.last_forwarded_offset),
+                );
+            }
+            written.push(*partition);
+        }
+        Ok(written)
     }
 
     fn enqueue_pending_txn_records(
@@ -398,7 +414,7 @@ impl ShadowDb for InMemoryShadowDb {
         Ok(out)
     }
 
-    fn apply_delivered(&self, rows: &[(RowKey, i64)], metrics: bool) -> Result<AcksApplied> {
+    fn apply_delivered(&self, rows: &[(RowKey, i64)]) -> Result<AcksApplied> {
         let mut s = self.state();
         if s.fail_apply_delivered {
             return Err(KafkaError::Internal("apply_delivered failed".to_string()));
@@ -408,7 +424,7 @@ impl ShadowDb for InMemoryShadowDb {
             panic!("ERROR: apply_delivered raised");
         }
         let now = s.now_ms;
-        let mut n = 0;
+        let mut done = Vec::new();
         let mut held = Vec::new();
         for &(key, external_offset) in rows {
             let is_held = s.held.contains(&key);
@@ -426,29 +442,16 @@ impl ShadowDb for InMemoryShadowDb {
             row.forwarded_at = Some(now);
             row.error_message = None;
             row.attempt_open = false;
-            n += 1;
-            if metrics {
-                let m = s.metrics.entry(key.partition()).or_default();
-                m.messages_forwarded += 1;
-                m.last_forwarded_offset = Some(
-                    m.last_forwarded_offset
-                        .unwrap_or(i64::MIN)
-                        .max(key.local_offset),
-                );
-            }
+            done.push(key);
         }
         Ok(AcksApplied {
-            transitioned: n,
+            transitioned: done.len(),
+            rows: done,
             held,
         })
     }
 
-    fn apply_failed(
-        &self,
-        rows: &[(RowKey, String)],
-        max_retries: i64,
-        metrics: bool,
-    ) -> Result<FailedApplied> {
+    fn apply_failed(&self, rows: &[(RowKey, String)], max_retries: i64) -> Result<FailedApplied> {
         let mut s = self.state();
         let now = s.now_ms;
         let mut out = FailedApplied::default();
@@ -469,14 +472,9 @@ impl ShadowDb for InMemoryShadowDb {
             row.forwarded_at = Some(now);
             row.attempt_open = false;
             out.transitioned += 1;
+            out.rows.push(*key);
             if row.retry_count >= max_retries {
                 out.dead_lettered.push((*key, error.clone()));
-            }
-            if metrics {
-                s.metrics
-                    .entry(key.partition())
-                    .or_default()
-                    .messages_failed += 1;
             }
         }
         Ok(out)

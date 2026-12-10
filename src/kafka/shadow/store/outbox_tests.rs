@@ -78,11 +78,22 @@ fn skipped_ack(key: RowKey) -> ForwardAck {
     ForwardAck::new(key, ForwardOutcome::NotAttempted("fenced".to_string()))
 }
 
-/// One ack application whose transaction committed (the worker's tick).
+/// One ack application and metrics write whose transaction committed (the worker's
+/// tick, without the poll).
 fn drain(h: &Harness) -> usize {
     let applied = h.store.drain_forward_acks();
+    h.store.add_metrics_to_db();
     h.store.commit_applied_acks();
     applied
+}
+
+/// The requests run so far count as committed (their batch committed), as after the
+/// worker's batch commit; then a committed tick writes their counts.
+fn commit_batch_and_tick(h: &Harness) {
+    let xid = h.store.db().state().current_xid;
+    h.store.db().state().committed_xids.insert(xid);
+    h.store.take_sync_holds();
+    drain(h);
 }
 
 /// Seed messages and pending outbox rows for `keys`.
@@ -392,7 +403,9 @@ fn commit_routes_a_sampled_topic_like_a_plain_produce() {
         }
     }
 
+    h.store.db().state().current_xid = 5;
     h.store.commit_transaction("txn", 100, 0).unwrap();
+    commit_batch_and_tick(&h);
 
     let s = h.store.db().state();
     let enqueued: Vec<RowKey> = s.tracking.keys().copied().collect();
@@ -725,6 +738,7 @@ fn dead_flag_syncs(h: &Harness) -> Vec<i64> {
 /// One poll whose tick committed (the worker's tick: acks, then the poll).
 fn committed_poll(h: &Harness) {
     h.store.drain_forward_acks();
+    h.store.add_metrics_to_db();
     h.store.poll_and_forward_outbox().unwrap();
     h.store.commit_applied_acks();
 }
@@ -1170,7 +1184,11 @@ fn skipped_records_are_counted_in_shadow_metrics() {
         .count();
     let expected = i64::try_from(expected).unwrap();
     assert!(expected > 0);
+    h.store.db().state().current_xid = 11;
     h.store.insert_records(T, 0, &records).unwrap();
+    // The request writes nothing to kafka.shadow_metrics itself.
+    assert!(h.store.db().state().metrics.is_empty());
+    commit_batch_and_tick(&h);
     assert_eq!(
         h.store.db().state().metrics[&(T, 0)].messages_skipped,
         expected
@@ -1178,11 +1196,112 @@ fn skipped_records_are_counted_in_shadow_metrics() {
 
     // shadow_metrics_enabled = off: the table is not written.
     h.store.db().state().settings.metrics_enabled = false;
+    h.store.db().state().current_xid = 12;
     h.store.insert_records(T, 0, &records).unwrap();
+    commit_batch_and_tick(&h);
+    h.store.db().state().settings.metrics_enabled = true;
+    drain(&h);
     assert_eq!(
         h.store.db().state().metrics[&(T, 0)].messages_skipped,
         expected
     );
+}
+
+/// The sampled-out records of a request count only if its (sub)transaction committed:
+/// a rolled-back request, or one of a batch whose commit failed, counts nothing.
+#[test]
+fn skipped_records_count_only_once_their_request_committed() {
+    let mut mock = MockKafkaStore::new();
+    mock.expect_insert_records().returning(|_, _, _| Ok(0));
+    let mut cfg = topic_config(SyncMode::Async, WriteMode::DualWrite);
+    cfg.forward_percentage = 50;
+    let h = harness(mock, vec![cfg], 16);
+    let records: Vec<Record> = (0..20u8).map(|i| record(&[i], b"v")).collect();
+    let per_request = (0..20u8)
+        .filter(|&i| make_forward_decision(Some(&[i]), i64::from(i), 50) == ForwardDecision::Skip)
+        .count();
+    let per_request = i64::try_from(per_request).unwrap();
+
+    // Two requests of one batch: xid 21 committed, xid 22 rolled back.
+    h.store.db().state().current_xid = 21;
+    h.store.insert_records(T, 0, &records).unwrap();
+    h.store.db().state().current_xid = 22;
+    h.store.insert_records(T, 0, &records).unwrap();
+    h.store.db().state().committed_xids.insert(21);
+    h.store.take_sync_holds();
+    drain(&h);
+    assert_eq!(
+        h.store.db().state().metrics[&(T, 0)].messages_skipped,
+        per_request
+    );
+
+    // A batch whose commit failed: the next batch's settlement drops its counts.
+    h.store.db().state().current_xid = 23;
+    h.store.insert_records(T, 0, &records).unwrap();
+    h.store.db().state().current_xid = 24;
+    h.store.take_sync_holds();
+    drain(&h);
+    assert_eq!(
+        h.store.db().state().metrics[&(T, 0)].messages_skipped,
+        per_request
+    );
+}
+
+/// A kafka.shadow_metrics row another session holds: the tick skips it and keeps its
+/// counts (skipped and forwarded) in memory, applies the acks all the same, and adds
+/// the counts once, when the row is free again. A tick that rolled back writes them
+/// again; one that committed does not.
+#[test]
+fn a_held_metrics_row_keeps_its_counts_for_a_later_tick() {
+    let mut mock = MockKafkaStore::new();
+    mock.expect_insert_records().returning(|_, _, _| Ok(0));
+    let mut cfg = topic_config(SyncMode::Async, WriteMode::DualWrite);
+    cfg.forward_percentage = 50;
+    let h = harness(mock, vec![cfg], 16);
+    let records: Vec<Record> = (0..20u8).map(|i| record(&[i], b"v")).collect();
+    let skipped = (0..20u8)
+        .filter(|&i| make_forward_decision(Some(&[i]), i64::from(i), 50) == ForwardDecision::Skip)
+        .count();
+    let skipped = i64::try_from(skipped).unwrap();
+    h.store.db().state().held_metrics.insert((T, 0));
+
+    h.store.db().state().current_xid = 31;
+    h.store.insert_records(T, 0, &records).unwrap();
+    commit_batch_and_tick(&h);
+    seed_rows(&h.store, &[RowKey::new(T, 0, 100), RowKey::new(T, 1, 5)]);
+    h.store.poll_and_forward_outbox().unwrap();
+    sent_records(&h);
+    h.acks.send(ok_ack(RowKey::new(T, 0, 100), 1)).unwrap();
+    h.acks.send(ok_ack(RowKey::new(T, 1, 5), 2)).unwrap();
+    assert_eq!(
+        drain(&h),
+        2,
+        "the acks are applied while the metrics row is held"
+    );
+    {
+        let s = h.store.db().state();
+        assert!(
+            !s.metrics.contains_key(&(T, 0)),
+            "the held row is not written"
+        );
+        assert_eq!(s.metrics[&(T, 1)].messages_forwarded, 1, "the free row is");
+        assert_eq!(s.tracking[&RowKey::new(T, 0, 100)].external_offset, Some(1));
+    }
+
+    // Released: a tick that rolls back (its commit never reported) writes the counts,
+    // the next one writes them again (the rollback undid the first write), and the one
+    // after that has nothing left to write.
+    h.store.db().state().held_metrics.clear();
+    h.store.drain_forward_acks();
+    assert_eq!(h.store.add_metrics_to_db(), 1);
+    h.store.db().state().metrics.remove(&(T, 0));
+    drain(&h);
+    drain(&h);
+    let s = h.store.db().state();
+    assert_eq!(s.metrics[&(T, 0)].messages_skipped, skipped);
+    assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 1);
+    assert_eq!(s.metrics[&(T, 0)].last_forwarded_offset, Some(100));
+    assert_eq!(s.metrics[&(T, 1)].messages_forwarded, 1);
 }
 
 #[test]

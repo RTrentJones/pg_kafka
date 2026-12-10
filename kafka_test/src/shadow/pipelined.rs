@@ -903,18 +903,26 @@ pub async fn test_shadow_gucs_take_effect_on_reload() -> TestResult {
                 .await
                 .map_err(|(e, _)| e)?;
         }
-        let row = ctx
-            .db()
-            .query_one(
-                "SELECT total_skipped, (SELECT COUNT(*) FROM kafka.shadow_tracking st \
-                 WHERE st.topic_id = t.id)::bigint \
-                 FROM kafka.shadow_status s JOIN kafka.topics t ON t.name = s.topic_name \
-                 WHERE s.topic_name = $1",
-                &[&sampled],
-            )
-            .await?;
-        let skipped: i64 = row.get(0);
-        let queued: i64 = row.get(1);
+        // The outbox tick writes the counts (within about one 250 ms tick).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (skipped, queued) = loop {
+            let row = ctx
+                .db()
+                .query_one(
+                    "SELECT total_skipped, (SELECT COUNT(*) FROM kafka.shadow_tracking st \
+                     WHERE st.topic_id = t.id)::bigint \
+                     FROM kafka.shadow_status s JOIN kafka.topics t ON t.name = s.topic_name \
+                     WHERE s.topic_name = $1",
+                    &[&sampled],
+                )
+                .await?;
+            let skipped: i64 = row.get(0);
+            let queued: i64 = row.get(1);
+            if skipped + queued >= 40 || Instant::now() >= deadline {
+                break (skipped, queued);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
         println!("sampled topic: {queued} queued, {skipped} skipped");
         assert!(skipped > 0, "50% routing must skip some records");
         assert_eq!(skipped + queued, 40, "every record is either queued or counted skipped");
