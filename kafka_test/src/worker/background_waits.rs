@@ -261,7 +261,6 @@ async fn maintenance_behind_reader() -> SendResult<()> {
     Ok(())
 }
 
-/// The rows of kafka.broker_api_stats.
 /// The API keys of kafka.broker_api_stats, ascending.
 async fn api_stats_keys(db: &tokio_postgres::Client) -> SendResult<Vec<i16>> {
     Ok(db
@@ -276,6 +275,7 @@ async fn api_stats_keys(db: &tokio_postgres::Client) -> SendResult<Vec<i16>> {
         .collect())
 }
 
+/// The number of rows of kafka.broker_api_stats.
 async fn api_stats_rows(db: &tokio_postgres::Client) -> SendResult<i64> {
     Ok(db
         .query_one("SELECT count(*) FROM kafka.broker_api_stats", &[])
