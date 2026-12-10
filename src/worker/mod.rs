@@ -140,6 +140,7 @@ pub extern "C-unwind" fn pg_kafka_listener_main(_arg: pg_sys::Datum) {
         env: &env,
         schema,
         sighup_pending: false,
+        config_files_unread: false,
         config_reload: Periodic::new(config_reload_interval()),
         last_outbox_tick: Instant::now(),
         member_timeouts: Periodic::new(MEMBER_TIMEOUT_CHECK_INTERVAL),
@@ -196,6 +197,9 @@ struct MainLoop<'a> {
     schema: SchemaState,
     /// A SIGHUP arrived: reload the configuration on this iteration.
     sighup_pending: bool,
+    /// The last re-read of the configuration files failed: the next reload (the next
+    /// SIGHUP, or the periodic one) re-reads them again.
+    config_files_unread: bool,
     config_reload: Periodic,
     /// SH-9: when the shadow outbox last ticked. Its poll interval and the back-off
     /// after failed ticks live in the ShadowStore (`outbox_tick_due`).
@@ -308,26 +312,35 @@ impl MainLoop<'_> {
         self.retention_sweep.ran();
     }
 
-    /// Reload the configuration: the GUCs (after a SIGHUP, from the configuration
-    /// files), the worker's lock timeout, the schema state (an ALTER EXTENSION
-    /// UPDATE), the RuntimeContext snapshot, and the shadow configuration. Postmaster
-    /// GUCs (port, host) still need a restart.
+    /// Reload the configuration: the GUCs (after a SIGHUP, or when the last re-read
+    /// failed, from the configuration files), the worker's lock timeout, the schema state
+    /// (an ALTER EXTENSION UPDATE), the RuntimeContext snapshot, and the shadow
+    /// configuration. Postmaster GUCs (port, host) still need a restart.
     fn reload_config(&mut self) {
         if self.sighup_pending {
             pg_log!(
                 "Immediate config reload triggered by SIGHUP (interval={}ms)",
                 crate::config::CONFIG_RELOAD_INTERVAL_MS.get()
             );
+        }
+        if self.sighup_pending || self.config_files_unread {
             self.sighup_pending = false;
             // A background worker sees ALTER SYSTEM changes only after it re-reads the
-            // configuration files itself.
+            // configuration files itself. A failed re-read is retried by the next reload,
+            // the periodic one at the latest (`pg_kafka.config_reload_interval_ms`): the
+            // SIGHUP that asked for it has been consumed.
             match reload_config_files() {
                 Ok(()) => {
+                    self.config_files_unread = false;
                     pg_log!("ProcessConfigFile called, GUCs reloaded from postgresql.auto.conf");
                 }
-                Err(e) => pg_warning!(
-                    "pg_kafka: re-reading the configuration files failed ({e}); the next reload retries"
-                ),
+                Err(e) => {
+                    self.config_files_unread = true;
+                    pg_warning!(
+                        "pg_kafka: re-reading the configuration files failed ({e}); the next \
+                         reload (within pg_kafka.config_reload_interval_ms) retries"
+                    );
+                }
             }
         }
         apply_worker_lock_timeout();

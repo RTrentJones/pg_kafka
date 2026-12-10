@@ -13,7 +13,7 @@ worker starts: reload, then `pg_terminate_backend()` the `pg_kafka_listener` wor
 `SET` it in a session, but only the server-wide value (reload) reaches the worker. A string shown
 as "(unset)" has no boot value; the code then applies the default its description names.
 
-<!--gen:guc-count-->53<!--/gen--> settings:
+<!--gen:guc-count-->54<!--/gen--> settings:
 
 <!--gen:guc-table-->
 | Name | Type | Default | Range | Changes take effect | Description |
@@ -64,6 +64,7 @@ as "(unset)" has no boot value; the code then applies the default its descriptio
 | `pg_kafka.ssl_ca_file` | string | (unset) |  | reload | PEM CA bundle for client certificates; when set, TLS listeners require a client certificate (mutual TLS). Empty (default) = no client certificates. Read when the worker starts. |
 | `pg_kafka.ssl_cert_file` | string | (unset) |  | reload | PEM certificate chain for SSL / SASL_SSL listeners. Read when the worker starts. |
 | `pg_kafka.ssl_key_file` | string | (unset) |  | reload | PEM private key for SSL / SASL_SSL listeners. Read when the worker starts. |
+| `pg_kafka.test_fail_config_reread` | bool | `off` |  | reload | TEST ONLY: fail the worker's re-read of the configuration files. Fault-injection knob for the configuration-reload E2E test: the worker's re-read of the configuration files (on SIGHUP) raises an ERROR after reading them, so the worker retries it at its next reload. off (default) disables it. Do not set in production. Reloadable via SIGHUP. |
 | `pg_kafka.test_forward_ack_delay_ms` | integer | `0` | 0-30000 | reload | TEST ONLY: delay (ms) before the shadow forwarder returns each ForwardAck. Fault-injection knob for the shadow outbox in-flight gate E2E test (issue #93): the network-thread forwarder sleeps this long after a delivery before acking it to the DB thread. 0 (default) disables it. Do not set in production. Reloadable via SIGHUP. |
 | `pg_kafka.test_pre_commit_delay_ms` | integer | `0` | 0-10000 | reload | TEST ONLY: delay (ms) between a Produce handler and its commit. Fault-injection knob for the response-after-commit barrier E2E test: sleeps on the DB thread inside the transaction after a Produce handler runs, before commit. 0 (default) disables it. Do not set in production. Reloadable via SIGHUP. |
 | `pg_kafka.test_producer_prune_pause_ms` | integer | `0` | 0-10000 | superuser SET, reload | TEST ONLY: pause inside the sweep's producer prune before it locks (ms). Fault-injection knob for the retention-sweep E2E tests: the stale-producer prune statement sleeps this long after taking its snapshot and before locking the producers it deletes. 0 (default) means no pause. Do not set in production. Superuser SET. |

@@ -297,6 +297,18 @@ gucs! {
         range: (0, 120_000),
     }
 
+    /// Test-only fault injection: the worker's re-read of the configuration files raises
+    /// an ERROR after ProcessConfigFile, so the E2E suite can check that a failed re-read
+    /// is retried by the next reload. Never set in production: every re-read fails.
+    pub(crate) bool TEST_FAIL_CONFIG_REREAD = false => c"pg_kafka.test_fail_config_reread" {
+        short: c"TEST ONLY: fail the worker's re-read of the configuration files",
+        long: c"Fault-injection knob for the configuration-reload E2E test: the worker's \
+          re-read of the configuration files (on SIGHUP) raises an ERROR after reading \
+          them, so the worker retries it at its next reload. off (default) disables it. \
+          Do not set in production. Reloadable via SIGHUP.",
+        context: Sighup,
+    }
+
     /// RB-1 test-only fault injection: the worker sleeps this long inside the
     /// transaction after a Produce handler and before the commit, widening the
     /// response-send to commit window so the E2E suite can check that an acked produce is

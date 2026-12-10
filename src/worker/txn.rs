@@ -214,7 +214,7 @@ pub(crate) fn discard_idle_cancel() {
 /// Re-read the configuration files (`ProcessConfigFile(PGC_SIGHUP)`, what a backend does on
 /// SIGHUP) on the main loop, outside any transaction, so that neither a cancel nor an ERROR
 /// exits the worker. Returns the ERROR's message if one was raised (the reload is then
-/// incomplete and the next one retries it).
+/// incomplete; the caller re-reads the files again at its next reload).
 ///
 /// ProcessConfigFile reports every setting it changes, and every setting it cannot apply
 /// (a postmaster GUC changed in the files, a bad value), at DEBUG2; Postgres's `errfinish`
@@ -234,6 +234,9 @@ pub(super) fn reload_config_files() -> Result<(), String> {
             // SAFETY: on the main thread, outside any transaction, as Postgres's own SIGHUP
             // handling does; an ERROR in it arrives as a panic caught here.
             unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
+            if crate::config::TEST_FAIL_CONFIG_REREAD.get() {
+                crate::pg_error!("pg_kafka.test_fail_config_reread: injected re-read failure");
+            }
         }))
     };
     let outcome = result.map_err(|payload| {

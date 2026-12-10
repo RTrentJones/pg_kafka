@@ -212,6 +212,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         debug_log::test_pg_debug_logs_when_debug1_is_logged: sequential, // changes log_min_messages
         cancel::test_cancel_does_not_restart_the_worker: sequential, // signals the listener
         cancel::test_cancel_during_config_reload_keeps_the_worker: sequential, // ALTER SYSTEM, signals
+        cancel::test_failed_config_reread_is_retried: sequential, // ALTER SYSTEM
         background_waits::test_metrics_flush_skips_held_rows: sequential,
         background_waits::test_worker_maintenance_waits_briefly_behind_a_reader: sequential,
         background_waits::test_metrics_rewritten_after_extension_recreated: sequential,

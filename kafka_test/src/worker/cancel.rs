@@ -249,3 +249,100 @@ async fn cancel_reload_rounds(
     println!("✅ The worker kept pid {pid} and answered a Produce after every round");
     Ok(())
 }
+
+/// The settings [`test_failed_config_reread_is_retried`] changes, restored when it ends.
+const REREAD_TEST_GUCS: [&str; 3] = [
+    "pg_kafka.config_reload_interval_ms",
+    "pg_kafka.test_fail_config_reread",
+    "pg_kafka.test_pre_commit_delay_ms",
+];
+
+/// The delay the test puts in `postgresql.auto.conf` without a SIGHUP.
+const REREAD_DELAY_MS: u64 = 1500;
+
+/// A failed re-read of the configuration files is retried. The worker re-reads the files
+/// on a SIGHUP; when that raised an ERROR it logged "the next reload retries", but the
+/// SIGHUP had been consumed before the call and the periodic reload never re-reads the
+/// files, so a change made with ALTER SYSTEM stayed unseen by the worker until the next
+/// SIGHUP.
+///
+/// Asserts: with `pg_kafka.config_reload_interval_ms = 300`, after a SIGHUP whose re-read
+/// fails (`pg_kafka.test_fail_config_reread = on`, an injected ERROR after the files are
+/// read), an ALTER SYSTEM that turns the injection off and sets
+/// `pg_kafka.test_pre_commit_delay_ms = 1500` with no SIGHUP reaches the worker within
+/// 2 s: a Produce then takes at least 1.2 s. A Produce before the change takes less. The
+/// three settings are restored to what `postgresql.auto.conf` held, on every path.
+pub async fn test_failed_config_reread_is_retried() -> TestResult {
+    into_test_result(failed_reread().await)
+}
+
+async fn failed_reread() -> SendResult<()> {
+    println!("=== Test: a failed configuration re-read is retried ===\n");
+    let db = session().await?;
+    wait_for_serving_listener(&db, None, Duration::from_secs(30)).await?;
+    let topic = unique("reread");
+    let producer = quick_producer("15000")?;
+    send(&producer, &topic, "before").await?;
+
+    let guard = AutoConfRestore {
+        saved: Some(auto_conf_values(&db, &REREAD_TEST_GUCS).await?),
+    };
+    let result = failed_reread_steps(&db, &producer, &topic).await;
+    let restored = guard.restore(&db).await;
+    result?;
+    restored?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+async fn failed_reread_steps(
+    db: &tokio_postgres::Client,
+    producer: &rdkafka::producer::FutureProducer,
+    topic: &str,
+) -> SendResult<()> {
+    for sql in [
+        "ALTER SYSTEM SET pg_kafka.config_reload_interval_ms = 300",
+        "SELECT pg_reload_conf()",
+    ] {
+        db.batch_execute(sql).await.map_err(boxed)?;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for sql in [
+        "ALTER SYSTEM SET pg_kafka.test_fail_config_reread = on",
+        "SELECT pg_reload_conf()",
+    ] {
+        db.batch_execute(sql).await.map_err(boxed)?;
+    }
+    // The worker re-reads the files at its next loop iteration (at most 100 ms when idle)
+    // and the injected ERROR fails the re-read.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = std::time::Instant::now();
+    send(producer, topic, "after-failed-reread").await?;
+    let fast = started.elapsed();
+    println!("Step 1: the SIGHUP's re-read failed; a Produce took {fast:?}");
+    assert!(
+        fast < Duration::from_millis(REREAD_DELAY_MS * 8 / 10),
+        "no delay is configured yet, a Produce took {fast:?}"
+    );
+
+    // No SIGHUP from here on: only the worker's own retry can see these.
+    for sql in [
+        "ALTER SYSTEM RESET pg_kafka.test_fail_config_reread".to_string(),
+        format!("ALTER SYSTEM SET pg_kafka.test_pre_commit_delay_ms = {REREAD_DELAY_MS}"),
+    ] {
+        db.batch_execute(&sql).await.map_err(boxed)?;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let started = std::time::Instant::now();
+    send(producer, topic, "after-retry").await?;
+    let took = started.elapsed();
+    println!("Step 2: settings changed without a SIGHUP; a Produce took {took:?}");
+    assert!(
+        took >= Duration::from_millis(REREAD_DELAY_MS * 8 / 10),
+        "the worker never re-read the configuration files after the failed re-read: \
+         pg_kafka.test_pre_commit_delay_ms = {REREAD_DELAY_MS} was not applied (a Produce took \
+         {took:?})"
+    );
+    println!("✅ The next periodic reload re-read the files");
+    Ok(())
+}
