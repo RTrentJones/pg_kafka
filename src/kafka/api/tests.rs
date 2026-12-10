@@ -588,3 +588,107 @@ fn network_thread_apis_are_advertised_but_never_reach_the_worker() {
     }
     assert!(worker_apis().all(|info| info.key != API_KEY_SASL_HANDSHAKE));
 }
+
+/// EndTxn's handle answers the handler's response and wakes the `read_committed` long
+/// polls of the transaction's partitions, which commit and abort move.
+#[test]
+fn end_txn_handle_wakes_the_partitions_it_ended() {
+    use crate::kafka::notifications::InternalNotification;
+    use crate::kafka::storage::TransactionState;
+    use crate::testing::mocks::MockKafkaStore;
+    use crate::testing::TestEnv;
+
+    let mut mock = MockKafkaStore::new();
+    mock.expect_validate_transaction()
+        .returning(|_, _, _| Ok(()));
+    mock.expect_get_transaction_state()
+        .returning(|_| Ok(Some(TransactionState::Ongoing)));
+    mock.expect_commit_transaction()
+        .times(1)
+        .returning(|_, _, _| Ok(()));
+    mock.expect_transaction_partitions()
+        .returning(|_| Ok(vec![("t".to_string(), vec![0, 3])]));
+    let test_env = TestEnv::new();
+    let (notify_tx, notify_rx) = crossbeam_channel::unbounded();
+    let env = ApiEnv {
+        ctx: test_env.ctx(&mock),
+        notify_tx: &notify_tx,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let header = RequestHeader {
+        api_key: API_KEY_END_TXN,
+        api_version: 3,
+        correlation_id: 41,
+        client_id: None,
+    };
+    let request = EndTxnRequestData {
+        transactional_id: "txn-1".to_string(),
+        producer_id: 1000,
+        producer_epoch: 0,
+        committed: true,
+    };
+    let call = Call::<EndTxnApi>::new(header, tx, ResponseBody::EndTxn);
+    assert_eq!(
+        EndTxnApi::handle(request, call, &env),
+        RequestOutcome::Commit
+    );
+    match rx.try_recv().expect("answered").body {
+        ResponseBody::EndTxn(r) => assert_eq!(r.error_code, ERROR_NONE),
+        other => panic!("expected EndTxn, got {other:?}"),
+    }
+    match notify_rx
+        .try_recv()
+        .expect("a wake-up for the ended partitions")
+    {
+        InternalNotification::TransactionEnded { partitions } => {
+            assert_eq!(partitions, vec![("t".to_string(), vec![0, 3])]);
+        }
+        other => panic!("expected TransactionEnded, got {other:?}"),
+    }
+    assert!(notify_rx.try_recv().is_err(), "exactly one notification");
+}
+
+/// InitProducerId's handle answers an idempotent producer's id and epoch and wakes no
+/// long poll: it ended no transaction.
+#[test]
+fn init_producer_id_handle_of_an_idempotent_producer_wakes_nothing() {
+    use crate::testing::mocks::MockKafkaStore;
+    use crate::testing::TestEnv;
+
+    let mut mock = MockKafkaStore::new();
+    mock.expect_allocate_producer_id()
+        .times(1)
+        .returning(|_, _| Ok((77, 0)));
+    let test_env = TestEnv::new();
+    let (notify_tx, notify_rx) = crossbeam_channel::unbounded();
+    let env = ApiEnv {
+        ctx: test_env.ctx(&mock),
+        notify_tx: &notify_tx,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let header = RequestHeader {
+        api_key: API_KEY_INIT_PRODUCER_ID,
+        api_version: 4,
+        correlation_id: 42,
+        client_id: Some("c".to_string()),
+    };
+    let request = InitProducerIdRequestData {
+        transactional_id: None,
+        transaction_timeout_ms: 60_000,
+        presented: None,
+    };
+    let call = Call::<InitProducerIdApi>::new(header, tx, ResponseBody::InitProducerId);
+    assert_eq!(
+        InitProducerIdApi::handle(request, call, &env),
+        RequestOutcome::Commit
+    );
+    match rx.try_recv().expect("answered").body {
+        ResponseBody::InitProducerId(r) => {
+            assert_eq!(r.error_code, ERROR_NONE);
+            assert_eq!(r.producer_id.0, 77);
+            assert_eq!(r.producer_epoch, 0);
+        }
+        other => panic!("expected InitProducerId, got {other:?}"),
+    }
+    assert!(notify_rx.try_recv().is_err(), "no wake-up");
+}
