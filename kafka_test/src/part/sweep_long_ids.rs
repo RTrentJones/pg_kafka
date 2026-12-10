@@ -105,6 +105,17 @@ async fn long_id_prune_with(db: &Client, sweeper: &Client) -> SendResult<()> {
     db.execute("DELETE FROM kafka.topics WHERE id = $1", &[&topic])
         .await
         .map_err(boxed)?;
+    // Remove the dead index entries of the 32 KB ids now: too few rows for autovacuum,
+    // they stay in kafka.transactions_pkey and kafka.txn_partitions_pkey, and every
+    // later descent through them (each RI cascade of a pruned transaction) compares
+    // against those keys, decompressing them: the next test's prune ran 2.25 s a pass
+    // instead of 1.57 s, and later runs on the same cluster were slowed too.
+    db.batch_execute(
+        "VACUUM (INDEX_CLEANUP ON) kafka.transactions, kafka.txn_partitions, \
+         kafka.producer_ids",
+    )
+    .await
+    .map_err(boxed)?;
     result
 }
 
