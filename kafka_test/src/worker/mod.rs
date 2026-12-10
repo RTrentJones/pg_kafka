@@ -208,6 +208,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         lifecycle::test_old_schema_degrades_gracefully: sequential,
         lifecycle::test_old_schema_refuses_clients_until_update: sequential,
         same_version::test_same_version_schema_warning_names_recreation: sequential,
+        same_version::test_same_version_schema_without_txn_partitions_written_is_not_served: sequential,
         lifecycle::test_extension_ddl_loop_under_load: sequential,
         debug_log::test_pg_debug_logs_when_debug1_is_logged: sequential, // changes log_min_messages
         cancel::test_cancel_does_not_restart_the_worker: sequential, // signals the listener
