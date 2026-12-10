@@ -153,10 +153,10 @@ later pass.
 5. **Auxiliary tables**, one 10,000-row batch a turn, each step until a batch comes back short:
    terminal transactions (through a partial index on `last_updated_at` of the terminal rows;
    their first turn comes before the producer prune's, whose candidates they reference; a
-   transactional id is client-chosen and up to 32,767 bytes, so a batch also stops at 4 MiB
-   of ids, names its candidates and their children by `ctid` and compares an id only in one
-   primary-key probe per child table: its memory and time do not grow with the ids' length
-   beyond reading each row) and
+   transactional id is client-chosen and up to 32,767 bytes, so a batch also stops at 1 MiB
+   of ids, counted from their stored lengths before any is read: its memory and time are
+   linear in that, whatever the ids' length. A probe per candidate and child table was
+   slower for short ids, the planner scanning a small child table once per candidate) and
    stale producers (through an index on `(last_active_at, producer_id)`, resuming after the last
    candidate the previous batch examined, since the ones it keeps stay idle by that column; the
    batch names its rows by `= ANY (ARRAY(...))`, so each candidate costs index probes of
