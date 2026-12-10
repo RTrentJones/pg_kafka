@@ -16,6 +16,7 @@ use crate::kafka::storage::retention::{
     self, ExpiryItem, FoundWork, Lap, LeafAction, MaintenanceLockWait, PassClock, PassStep,
     SweepClock, TimePartition, MAINTENANCE_LOCK_KEY, MAX_CONTENTS_PROBES_PER_PASS,
     MAX_PARTITION_DROPS_PER_PASS, MAX_RETENTION_WINDOW_MS, RETENTION_DELETE_BATCH, SWEEP_STATE,
+    TERMINAL_TXN_ID_BYTES_PER_BATCH,
 };
 use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
@@ -1695,9 +1696,9 @@ impl PassStep<SweepPass<'_, '_>, KafkaError> for BatchStep {
         // because a child row was held).
         let (locked, caught_up) = match self.batch {
             Batch::TerminalTransactions => {
-                let (n, locked) = terminal_transactions_batch(ctx.client)?;
+                let (n, locked, more) = terminal_transactions_batch(ctx.client)?;
                 ctx.stats.terminal_transactions += n;
-                (locked, !full(n))
+                (locked, !more)
             }
             Batch::StaleProducers => {
                 let (n, locked, next) =
@@ -1727,14 +1728,16 @@ impl PassStep<SweepPass<'_, '_>, KafkaError> for BatchStep {
 }
 
 /// A table whose rows a prune's delete reaches without naming them (through ON DELETE
-/// CASCADE, or deleted in the same statement), keyed by the pruned parent's id: its
-/// primary key leads with that id, so the children of one parent are one index range.
+/// CASCADE, or deleted in the same statement), keyed by the pruned parent's id.
 struct ChildTable {
-    /// The name of the CTE that reads the parents' rows of it from the snapshot.
+    /// The name of the CTE that reads the parents' rows of it from the snapshot (the
+    /// terminal-transaction prune's, [`txn_held_children_ctes`]).
     seen: &'static str,
-    /// The name of the CTE that locks them.
+    /// The name of the CTE that locks its rows.
     cte: &'static str,
     table: &'static str,
+    /// Its primary key, which leads with the parent's id.
+    key: &'static str,
 }
 
 /// The children of a terminal transaction (all cascade from kafka.transactions).
@@ -1743,16 +1746,19 @@ const TXN_CHILDREN: [ChildTable; 3] = [
         seen: "parts_seen",
         cte: "parts_locked",
         table: "kafka.txn_partitions",
+        key: "transactional_id, topic_id, partition_id",
     },
     ChildTable {
         seen: "groups_seen",
         cte: "groups_locked",
         table: "kafka.txn_groups",
+        key: "transactional_id, group_id",
     },
     ChildTable {
         seen: "offsets_seen",
         cte: "offsets_locked",
         table: "kafka.txn_pending_offsets",
+        key: "transactional_id, group_id, topic_id, partition_id",
     },
 ];
 
@@ -1763,11 +1769,13 @@ const PRODUCER_CHILDREN: [ChildTable; 2] = [
         seen: "seqs_seen",
         cte: "seqs_locked",
         table: "kafka.producer_sequences",
+        key: "producer_id, topic_id, partition_id",
     },
     ChildTable {
         seen: "batches_seen",
         cte: "batches_locked",
         table: "kafka.producer_batches",
+        key: "producer_id, topic_id, partition_id, base_offset",
     },
 ];
 
@@ -1794,31 +1802,17 @@ fn present_children<'a>(
     Ok(present)
 }
 
-/// The CTEs that make a prune skip a parent with a child row it cannot lock. `parents`
-/// is the CTE of the locked parents, with their id in column `parent_key`; `parent_col`
-/// is its column that `held` returns for a parent to keep (of SQL type `col_type`). Per
-/// child table, two CTEs:
-///
-/// - `seen`: the address (ctid) of every child row of each parent that the snapshot
-///   sees, with the parent's `parent_col`: one probe of the child's primary key per
-///   parent, from a LATERAL subquery the planner cannot flatten (`OFFSET 0`), so it is
-///   a nested loop over the parents whatever the planner estimates. The parent's id is
-///   compared there and nowhere else: no array, hash or sort of the ids, which are
-///   client-chosen and, for a transactional id, up to 32 KB each;
-/// - the lock CTE: those rows locked `FOR UPDATE SKIP LOCKED` through a TID scan of
-///   their addresses.
-///
-/// `held` is the `parent_col` of every parent with a child row the snapshot sees but the
-/// lock did not take: held by another transaction, deleted since the snapshot, or
-/// updated since (the lock then finds the newer version, which the TID scan's re-check
-/// refuses or which has another address): an anti-join of row addresses, linear in the
-/// child rows. Ends with a comma.
+/// The CTEs that make a prune skip a parent with a child row it cannot lock: one per
+/// child table locking the children of the parents in `parents` (an SQL array of their
+/// ids) `FOR UPDATE SKIP LOCKED`, and `held`, the ids (column `parent_key`, of SQL type
+/// `key_type`) of the parents with a child that the snapshot sees but the lock did not
+/// take (held by another transaction, or deleted since the snapshot): a hashed EXCEPT
+/// ALL of the two reads, linear in the child rows. Ends with a comma.
 fn held_children_ctes(
     children: &[&ChildTable],
-    parents: &str,
     parent_key: &str,
-    parent_col: &str,
-    col_type: &str,
+    key_type: &str,
+    parents: &str,
 ) -> String {
     let mut sql = String::new();
     let mut held = Vec::new();
@@ -1826,11 +1820,70 @@ fn held_children_ctes(
         // Writing to a String cannot fail.
         let _ = write!(
             sql,
+            "{cte} AS MATERIALIZED (
+                 SELECT {key} FROM {table}
+                 WHERE {parent_key} = ANY ({parents})
+                 FOR UPDATE SKIP LOCKED
+             ),
+             ",
+            cte = c.cte,
+            key = c.key,
+            table = c.table,
+        );
+        held.push(format!(
+            "SELECT h.{parent_key} FROM (
+                 SELECT {key} FROM {table} WHERE {parent_key} = ANY ({parents})
+                 EXCEPT ALL SELECT * FROM {cte}) h",
+            cte = c.cte,
+            key = c.key,
+            table = c.table,
+        ));
+    }
+    if held.is_empty() {
+        held.push(format!(
+            "SELECT NULL::{key_type} AS {parent_key} WHERE false"
+        ));
+    }
+    let _ = write!(
+        sql,
+        "held AS (
+             {}
+         ),",
+        held.join("\n             UNION ALL\n             ")
+    );
+    sql
+}
+
+/// The terminal-transaction prune's form of [`held_children_ctes`]: a transactional id is
+/// client-chosen and up to 32,767 bytes, so it is compared once per candidate and child
+/// table, by a probe, and never copied into an array, hashed or sorted. Per child table:
+///
+/// - `seen`: the address (ctid) of every child row of each candidate that the snapshot
+///   sees, with the candidate's own address: one probe of the child's primary key (which
+///   leads with the transactional id) per candidate, from a LATERAL subquery the planner
+///   cannot flatten (`OFFSET 0`), so a nested loop over the candidates. (On a child
+///   table of a page or so the planner may scan the page instead of the index, once per
+///   candidate: the batch's byte cap bounds that too.)
+/// - the lock CTE: those rows locked `FOR UPDATE SKIP LOCKED` through a TID scan of
+///   their addresses.
+///
+/// `held` is the address of every candidate with a child row the snapshot sees but the
+/// lock did not take (held by another transaction, deleted since the snapshot, or
+/// updated since: the lock then finds a newer version, which the TID scan's re-check
+/// refuses or which has another address), by an anti-join of addresses. Ends with a
+/// comma.
+fn txn_held_children_ctes(children: &[&ChildTable]) -> String {
+    let mut sql = String::new();
+    let mut held = Vec::new();
+    for c in children {
+        // Writing to a String cannot fail.
+        let _ = write!(
+            sql,
             "{seen} AS MATERIALIZED (
-                 SELECT p.{parent_col} AS parent, x.tid FROM {parents} p
+                 SELECT c.tid AS parent, x.tid FROM candidates c
                  CROSS JOIN LATERAL (
                      SELECT o.ctid AS tid FROM {table} o
-                     WHERE o.{parent_key} = p.{parent_key}
+                     WHERE o.transactional_id = c.transactional_id
                      OFFSET 0) x
              ),
              {cte} AS MATERIALIZED (
@@ -1851,7 +1904,7 @@ fn held_children_ctes(
         ));
     }
     if held.is_empty() {
-        held.push(format!("SELECT NULL::{col_type} AS parent WHERE false"));
+        held.push("SELECT NULL::tid AS parent WHERE false".to_string());
     }
     let _ = write!(
         sql,
@@ -1864,18 +1917,40 @@ fn held_children_ctes(
 }
 
 /// The terminal-transaction prune's statement ([`terminal_transactions_batch`]) for the
-/// child tables of `children` this schema has. Each candidate carries its row's address
-/// (`tid`), by which `held` names it and the DELETE takes it: a transactional id is
-/// compared once per child table (the probe in `seen`) and once per child table again
-/// by the cascade, and copied nowhere.
+/// child tables of `children` this schema has. `$1`: the retention window in seconds,
+/// `$2`: the row cap, `$3`: the id byte cap.
+///
+/// `due` reads up to `$2` due rows through idx_transactions_terminal without locking
+/// them, with the running total of their ids' lengths (`octet_length` reads a stored
+/// id's length from its header: a long id is not decompressed or fetched); the
+/// candidates are the first of them whose ids before them total under `$3` (at least
+/// one), locked through their row addresses with the due conditions re-checked. Each
+/// candidate's id is then compared by one probe per child table ([`txn_held_children_ctes`])
+/// and by the cascade's, and copied nowhere: the candidates' rows are kept and deleted by
+/// address. So the statement's memory is its rows as stored and a row address per child,
+/// and its time is linear in `$3` bytes of ids, whatever their number or length.
 fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
-    let held = held_children_ctes(children, "candidates", "transactional_id", "tid", "tid");
+    let held = txn_held_children_ctes(children);
     format!(
-        "WITH candidates AS MATERIALIZED (
-             SELECT t.ctid AS tid, t.transactional_id FROM kafka.transactions t
+        "WITH due AS MATERIALIZED (
+             SELECT t.ctid AS tid,
+                    sum(octet_length(t.transactional_id)) OVER (ROWS UNBOUNDED PRECEDING)
+                    - octet_length(t.transactional_id) AS bytes_before
+             FROM kafka.transactions t
              WHERE t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')
                AND t.last_updated_at < NOW() - ($1 || ' seconds')::interval
              LIMIT $2
+         ),
+         picked AS MATERIALIZED (
+             SELECT d.tid FROM due d WHERE d.bytes_before < $3
+         ),
+         -- Locked without waiting, the due conditions re-checked on a row updated since
+         -- the snapshot (a revived transaction is not taken).
+         candidates AS MATERIALIZED (
+             SELECT t.ctid AS tid, t.transactional_id FROM kafka.transactions t
+             WHERE t.ctid = ANY (ARRAY(SELECT p.tid FROM picked p))
+               AND t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')
+               AND t.last_updated_at < NOW() - ($1 || ' seconds')::interval
              FOR UPDATE SKIP LOCKED
          ),
          -- The children of the candidates, locked without waiting: a row another
@@ -1890,35 +1965,36 @@ fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
              RETURNING 1
          )
          SELECT (SELECT count(*) FROM doomed)::bigint AS deleted,
-                (SELECT count(*) FROM candidates)::bigint AS locked"
+                (SELECT count(*) FROM candidates)::bigint AS locked,
+                (SELECT count(*) FROM due)::bigint AS examined,
+                (SELECT count(*) FROM picked)::bigint AS picked"
     )
 }
 
 /// Terminal transaction rows idle past [`TERMINAL_TXN_RETENTION`], one batch; returns
-/// the rows deleted and whether the batch locked any (a candidate it keeps stays
-/// locked). They go before the producer prune in a pass's first turns, since their
-/// foreign key on producer_ids keeps those producers (the prune skips a producer still
-/// referenced and examines it again on its next lap). A producer that resumes a terminal
-/// transactional id within the window keeps its row; one that resumes after the prune
-/// re-creates it with InitProducerId, matching Kafka's transactional.id expiration.
+/// the rows deleted, whether the batch locked any (a candidate it keeps stays locked)
+/// and whether more may be due ([`retention::terminal_batch_has_more`]). They go before
+/// the producer prune in a pass's first turns, since their foreign key on producer_ids
+/// keeps those producers (the prune skips a producer still referenced and examines it
+/// again on its next lap). A producer that resumes a terminal transactional id within
+/// the window keeps its row; one that resumes after the prune re-creates it with
+/// InitProducerId, matching Kafka's transactional.id expiration.
 ///
 /// Index-driven and bounded: the partial index idx_transactions_terminal
 /// (last_updated_at) WHERE the state is terminal holds exactly the rows this deletes,
 /// oldest first, so a pass with none due costs one descent; batches of
-/// [`RETENTION_DELETE_BATCH`] rows (the transactional ids are client-chosen, so their
-/// number is too). Each candidate's children are found by one probe of the primary key
-/// of kafka.txn_partitions, kafka.txn_groups and kafka.txn_pending_offsets each (all
-/// lead with the transactional id), locked through their row addresses and compared by
-/// address ([`held_children_ctes`]); the candidates are kept and deleted by their own
-/// row addresses. Time is linear in the candidates' rows (each id read once by the
-/// candidates' scan and compared once per child probe, as the cascade compares it
-/// again) plus their child rows, which the cascade deletes anyway (a transaction's
-/// partitions and pending offsets are bounded by the partition cap, its groups by the
-/// request sizes that added them); memory is the candidates' rows as stored (a long id
-/// stores compressed or out of line) and a row address per child: neither grows with
-/// the ids' length beyond reading each row. An id of up to 32,767 bytes is never copied
-/// into an array, hashed or sorted (it was, seven times a statement: with 10,000
-/// candidates of 32 KB ids one statement took 1.6 GB and 13 s on the DB thread).
+/// [`RETENTION_DELETE_BATCH`] rows and [`TERMINAL_TXN_ID_BYTES_PER_BATCH`] bytes of
+/// transactional ids (the ids are client-chosen, so their number and their length, up
+/// to 32,767 bytes, are too). Each candidate's children are found through the primary
+/// keys of kafka.txn_partitions, kafka.txn_groups and kafka.txn_pending_offsets (all
+/// lead with the transactional id), probed once per candidate and locked by address
+/// ([`txn_held_children_ctes`]): time linear in the batch's id bytes plus its child
+/// rows, which the cascade deletes anyway (a transaction's partitions and
+/// pending offsets are bounded by the partition cap, its groups by the request sizes
+/// that added them). Rows read before the byte cap is reached are read again by the next
+/// batch, at most the row cap's worth, without their ids. Without the byte cap one
+/// statement copied each of 10,000 ids of 32 KB into seven arrays and hashed set
+/// operations: 1.6 GB and 13 s on the DB thread.
 ///
 /// Concurrency: rows another transaction holds (InitProducerId, EndTxn and
 /// AddPartitionsToTxn update or reference them) are skipped, not waited for, and taken
@@ -1937,7 +2013,7 @@ fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
 /// keeps only this statement out of such a cycle: the rows it deletes or locks stay held
 /// to the end of the pass, which is why no later statement of the pass waits for a row
 /// either ("Lock waits" on [`PostgresStore::run_retention_sweep`]).
-fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<(u64, bool)> {
+fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<(u64, bool, bool)> {
     let children = present_children(client, &TXN_CHILDREN)?;
     let table = client.update(
         &terminal_txn_prune_sql(&children),
@@ -1945,12 +2021,22 @@ fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<(u64, bool)
         &[
             whole_seconds(TERMINAL_TXN_RETENTION).into(),
             RETENTION_DELETE_BATCH.into(),
+            TERMINAL_TXN_ID_BYTES_PER_BATCH.into(),
         ],
     )?;
     let row = table.first();
-    let deleted: i64 = row.get_by_name("deleted")?.unwrap_or(0);
-    let locked: i64 = row.get_by_name("locked")?.unwrap_or(0);
-    Ok((u64::try_from(deleted).unwrap_or(0), locked > 0))
+    let count = |name: &str| -> Result<u64> {
+        let n: i64 = row.get_by_name(name)?.unwrap_or(0);
+        Ok(u64::try_from(n).unwrap_or(0))
+    };
+    let deleted = count("deleted")?;
+    let more = retention::terminal_batch_has_more(
+        count("examined")?,
+        count("picked")?,
+        deleted,
+        RETENTION_DELETE_BATCH,
+    );
+    Ok((deleted, count("locked")? > 0, more))
 }
 
 /// The stale-producer prune's statement: examine the next [`RETENTION_DELETE_BATCH`]
@@ -2006,17 +2092,20 @@ fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<(u64, bool)
 /// Cost: one tuple lock per producer it locks and one per child row of those (no more
 /// than the deletes themselves: at most [`RETENTION_DELETE_BATCH`] producers a statement,
 /// each with a sequence row per partition it wrote and up to 5 cached batches each),
-/// found by one probe of each child's primary key (both lead with producer_id) per
-/// locked producer and compared by row address ([`held_children_ctes`]), linear in
-/// those rows; candidates not locked cost nothing more. Every key it compares or
-/// collects is a bigint, so nothing here grows with a client-chosen string.
+/// read twice through the primary keys (both lead with producer_id) and compared with
+/// hashed set operations, linear in those rows; candidates not locked cost nothing more.
 /// A producer kept for a held child stays locked to the end of the pass.
 ///
 /// `test_pause_ms` > 0 (`pg_kafka.test_producer_prune_pause_ms`, tests only) adds a
 /// one-time sleep to the candidates, between the statement's snapshot and the victims'
 /// locks.
 fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32, children: &[&ChildTable]) -> String {
-    let held = held_children_ctes(children, "victims", "producer_id", "producer_id", "bigint");
+    let held = held_children_ctes(
+        children,
+        "producer_id",
+        "bigint",
+        "ARRAY(SELECT v.producer_id FROM victims v)",
+    );
     let after = if with_cursor {
         "AND (p.last_active_at, p.producer_id)
              > (TIMESTAMP 'epoch' + $3::bigint * INTERVAL '1 microsecond', $4::bigint)"
@@ -2077,7 +2166,7 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32, children: &[&ChildT
              DELETE FROM kafka.producer_ids p
              WHERE p.producer_id = ANY (ARRAY(
                  SELECT v.producer_id FROM victims v
-                 EXCEPT SELECT h.parent FROM held h))
+                 EXCEPT SELECT h.producer_id FROM held h))
              RETURNING p.producer_id
          ),
          seqs AS (
@@ -2314,7 +2403,7 @@ mod tests {
         assert!(sql.contains("kafka.txn_pending_offsets"));
         let sql = producer_prune_sql(false, 0, &[]);
         assert!(!sql.contains("kafka.producer_batches") && !sql.contains("_locked"));
-        assert!(sql.contains("SELECT NULL::bigint AS parent WHERE false"));
+        assert!(sql.contains("SELECT NULL::bigint AS producer_id WHERE false"));
     }
 
     /// Every child row a prune's delete reaches (written out or through ON DELETE
@@ -2351,32 +2440,56 @@ mod tests {
             }
             let doomed = between(sql, delete, "RETURNING");
             assert!(
-                doomed.contains("EXCEPT SELECT h.") && doomed.contains("FROM held h"),
+                doomed.contains("FROM held h"),
                 "the delete must leave out parents with held children: {doomed}"
             );
         }
     }
 
     /// A transactional id (client-chosen, up to 32,767 bytes) is compared only by each
-    /// child's primary-key probe: no array, set operation or DELETE carries one, so the
-    /// statement's memory and time do not grow with the ids' length.
+    /// child's primary-key probe, for a batch capped at `$3` bytes of ids; no array or
+    /// set operation carries one, only row addresses.
     #[test]
-    fn terminal_prune_carries_no_transactional_id() {
+    fn terminal_prune_bounds_and_does_not_copy_its_ids() {
         let sql = terminal_txn_prune_sql(&all(&TXN_CHILDREN));
-        let lines: Vec<&str> = sql
+        assert!(sql.contains("WHERE d.bytes_before < $3"), "{sql}");
+        assert!(
+            sql.contains("sum(octet_length(t.transactional_id))"),
+            "the cap reads the stored lengths: {sql}"
+        );
+        let ids: Vec<&str> = sql
             .lines()
             .map(str::trim)
             .filter(|l| l.contains("transactional_id"))
             .collect();
         assert_eq!(
-            lines.len(),
-            1 + TXN_CHILDREN.len(),
-            "the candidates' read and one probe per child: {lines:?}"
+            ids.len(),
+            3 + TXN_CHILDREN.len(),
+            "the due rows' lengths, the candidates' read and one probe per child: {ids:?}"
         );
-        assert!(lines[0].starts_with("SELECT t.ctid AS tid, t.transactional_id FROM"));
-        for probe in &lines[1..] {
-            assert_eq!(*probe, "WHERE o.transactional_id = p.transactional_id");
+        for probe in &ids[3..] {
+            assert_eq!(*probe, "WHERE o.transactional_id = c.transactional_id");
         }
+        let doomed = between(&sql, "doomed AS (", "RETURNING");
+        assert!(
+            doomed.contains("EXCEPT SELECT h.parent FROM held h"),
+            "{doomed}"
+        );
+        for c in &TXN_CHILDREN {
+            let lock = between(&sql, &format!("{} AS", c.cte), "),");
+            assert!(lock.contains("WHERE o.ctid = ANY"), "{lock}");
+        }
+        let candidates = between(
+            &sql,
+            "candidates AS MATERIALIZED (",
+            "FOR UPDATE SKIP LOCKED",
+        );
+        assert!(candidates.contains("WHERE t.ctid = ANY"), "{candidates}");
+        assert!(
+            candidates.contains("AND t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')")
+                && candidates.contains("AND t.last_updated_at < NOW()"),
+            "the lock re-checks the due conditions: {candidates}"
+        );
         let delete = between(&sql, "DELETE FROM kafka.transactions t", "RETURNING");
         assert!(delete.contains("WHERE t.ctid = ANY"), "{delete}");
     }
