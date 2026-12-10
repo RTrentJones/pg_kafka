@@ -10,7 +10,11 @@
 //!   Fetch that reserves while the connection holds nothing else and waits for no other
 //!   response (the usual consumer, one Fetch at a time) may return a first record larger than
 //!   its limits, as Kafka returns the first record batch; any other Fetch returns at most its
-//!   `max_bytes` of records;
+//!   `max_bytes` of records. A response the writer has handed to the socket counts as written
+//!   for a request read after it started going out ([`ResponseBudget::sending`]): its client
+//!   may have read it and sent that request before the writer's send returned, so a client
+//!   that sends each Fetch once it has read the previous response always gets the first
+//!   record;
 //! * the size of any other response is known only once it arrives, so at most
 //!   [`MAX_UNANSWERED`] such requests may wait for their response at once (Heartbeats, whose
 //!   responses are a few bytes, do not count);
@@ -24,7 +28,9 @@
 //! Kafka's one response does, and nothing waits on a response that cannot be written. What a
 //! connection holds is therefore at most the budget, plus the head's reservation, plus the
 //! responses of the at most [`MAX_UNANSWERED`] requests other than Fetch read while it was
-//! within the budget, plus one first record larger than its Fetch's limits. Every Fetch
+//! within the budget, plus one first record larger than its Fetch's limits besides the one
+//! of the response going out (a request read after a response started going out cannot be
+//! told from one sent by a client that read it). Every Fetch
 //! response also carries its partitions' entries (some 40 bytes each) beside the records its
 //! `max_bytes` counts, as in Kafka.
 
@@ -39,12 +45,44 @@ use tokio::sync::Notify;
 /// every topic, say) and reads none holds a few of them, not one per in-flight request.
 pub(super) const MAX_UNANSWERED: usize = 8;
 
+/// What a connection's unwritten responses hold, and the response going out.
+#[derive(Default)]
+struct Held {
+    /// Bytes reserved or held by responses not yet written.
+    bytes: usize,
+    /// The response the writer is sending, if any.
+    sending: Option<Sending>,
+}
+
+/// A response the writer has handed to the socket and whose send has not returned yet.
+struct Sending {
+    /// Its encoded size, still counted in [`Held::bytes`].
+    bytes: usize,
+    /// How many requests the connection had read when its send began: a request with a
+    /// sequence number from this one on was read after the response started going out.
+    read_before: u64,
+}
+
+impl Held {
+    /// What a reservation for request `seq` sees held by other responses: a request read
+    /// after the response going out started going out does not count it (see
+    /// [`ResponseBudget::try_reserve`]).
+    fn others(&self, seq: u64) -> usize {
+        match &self.sending {
+            Some(sending) if seq >= sending.read_before => self.bytes.saturating_sub(sending.bytes),
+            _ => self.bytes,
+        }
+    }
+}
+
 /// One connection's response budget (see the module docs).
 pub(super) struct ResponseBudget {
     /// The budget, in bytes.
     limit: usize,
-    /// Bytes reserved or held by responses not yet written.
-    held: Mutex<usize>,
+    /// What the unwritten responses hold.
+    held: Mutex<Held>,
+    /// How many requests the reader has read (the sequence number of the next one).
+    read: AtomicU64,
     /// How many requests, in request order, have all their responses on the socket: the
     /// request with this sequence number is the head.
     written: AtomicU64,
@@ -63,7 +101,8 @@ impl ResponseBudget {
     pub(super) fn new(limit: usize) -> Arc<Self> {
         Arc::new(ResponseBudget {
             limit: limit.max(1),
-            held: Mutex::new(0),
+            held: Mutex::new(Held::default()),
+            read: AtomicU64::new(0),
             written: AtomicU64::new(0),
             ready: AtomicUsize::new(0),
             unanswered: AtomicUsize::new(0),
@@ -73,7 +112,7 @@ impl ResponseBudget {
 
     /// Bytes reserved or held by responses not yet written.
     pub(super) fn held(&self) -> usize {
-        *self.held.lock()
+        self.held.lock().bytes
     }
 
     /// Whether the connection holds more than its budget.
@@ -96,12 +135,18 @@ impl ResponseBudget {
     /// `seq` is the head.
     /// A reservation is at least one byte, so a connection that holds nothing has no
     /// reservation out either.
+    ///
+    /// The reservation is alone when nothing else is held and no request waits for a
+    /// response of unknown size. A response the writer has handed to the socket counts as
+    /// written for a request read after it started going out: a client that sends its next
+    /// request once it has read the previous response can do so before the writer's send
+    /// returns and the response's bytes are given back, and its Fetch must not see them.
     pub(super) fn try_reserve(self: &Arc<Self>, seq: u64, bytes: usize) -> Option<ResponseCharge> {
         let bytes = bytes.clamp(1, self.limit);
         let mut held = self.held.lock();
-        if *held + bytes <= self.limit || self.is_head(seq) {
-            let alone = *held == 0 && self.unanswered.load(Ordering::Acquire) == 0;
-            *held += bytes;
+        if held.bytes + bytes <= self.limit || self.is_head(seq) {
+            let alone = held.others(seq) == 0 && self.unanswered.load(Ordering::Acquire) == 0;
+            held.bytes += bytes;
             return Some(ResponseCharge {
                 budget: Arc::clone(self),
                 bytes,
@@ -148,9 +193,25 @@ impl ResponseBudget {
         self.changed.notify_waiters();
     }
 
+    /// Request `seq` was read.
+    pub(super) fn read(&self, seq: u64) {
+        self.read.fetch_max(seq + 1, Ordering::AcqRel);
+    }
+
+    /// A response of `bytes` encoded bytes is handed to the socket: until
+    /// [`SlotCharge::written`] says its send returned, a request read from now on does not
+    /// count it (see [`Self::try_reserve`]).
+    pub(super) fn sending(&self, bytes: usize) {
+        let mut held = self.held.lock();
+        held.sending = Some(Sending {
+            bytes,
+            read_before: self.read.load(Ordering::Acquire),
+        });
+    }
+
     /// Count `bytes` of a response that has arrived, whether or not they fit.
     fn hold(self: &Arc<Self>, bytes: usize) -> ResponseCharge {
-        *self.held.lock() += bytes;
+        self.held.lock().bytes += bytes;
         ResponseCharge {
             budget: Arc::clone(self),
             bytes,
@@ -164,7 +225,7 @@ impl ResponseBudget {
         }
         {
             let mut held = self.held.lock();
-            *held = held.saturating_sub(bytes);
+            held.bytes = held.bytes.saturating_sub(bytes);
         }
         self.changed.notify_waiters();
     }
@@ -204,13 +265,19 @@ impl ResponseCharge {
         self.bytes
     }
 
+    /// Whether the bytes were reserved while the connection held nothing else and no request
+    /// waited for a response of unknown size.
+    pub(super) fn is_alone(&self) -> bool {
+        self.alone
+    }
+
     /// Hold `bytes` instead: fewer gives the difference back, more is counted whether or not
     /// it fits (the response exists already).
     pub(super) fn resize(&mut self, bytes: usize) {
         if bytes < self.bytes {
             self.budget.release(self.bytes - bytes);
         } else {
-            *self.budget.held.lock() += bytes - self.bytes;
+            self.budget.held.lock().bytes += bytes - self.bytes;
         }
         self.bytes = bytes;
     }
@@ -280,11 +347,21 @@ impl SlotCharge {
         }
     }
 
-    /// A response of `bytes` encoded bytes is on the socket.
-    pub(super) fn written(&self, bytes: usize) {
-        if let Some(charge) = &mut self.0.lock().charge {
-            charge.resize(charge.bytes().saturating_sub(bytes));
+    /// The send of a response of `bytes` encoded bytes returned: it is on the socket. Its
+    /// bytes are given back and it stops going out in one step, so no reservation sees them
+    /// counted once the request that reserves was read after the send began.
+    pub(super) fn written(&self, budget: &ResponseBudget, bytes: usize) {
+        let mut state = self.0.lock();
+        {
+            let mut held = budget.held.lock();
+            held.sending = None;
+            if let Some(charge) = &mut state.charge {
+                let given = bytes.min(charge.bytes);
+                charge.bytes -= given;
+                held.bytes = held.bytes.saturating_sub(given);
+            }
         }
+        budget.changed.notify_waiters();
     }
 }
 
@@ -297,8 +374,9 @@ pub(super) struct ReplyCharge {
 }
 
 impl ReplyCharge {
-    /// The reply of request `seq` (its slot's charge starts empty).
+    /// The reply of request `seq`, just read (its slot's charge starts empty).
     pub(super) fn new(budget: Arc<ResponseBudget>, seq: u64) -> Self {
+        budget.read(seq);
         ReplyCharge {
             budget,
             seq,
@@ -321,7 +399,7 @@ impl ReplyCharge {
             .budget
             .reserve(self.seq, usize::try_from(max_bytes).unwrap_or(0))
             .await;
-        let alone = charge.alone;
+        let alone = charge.is_alone();
         (charge, alone)
     }
 
@@ -378,7 +456,7 @@ mod tests {
         // A second response of the same request adds to it.
         slot.arrived(&budget, 20);
         assert_eq!(budget.held(), 70);
-        slot.written(50);
+        slot.written(&budget, 50);
         assert_eq!(budget.held(), 20);
         // A response nobody reserved for (not a Fetch) is counted as it arrives, even past
         // the budget.
@@ -404,7 +482,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiting.is_finished(), "request 1 waits for room");
         // Request 0's response is written: request 1 is the head (and room came free).
-        first.written(100);
+        first.written(&budget, 100);
         budget.head_written();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), waiting)
@@ -438,7 +516,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!wait.is_finished());
-        slot.written(100);
+        slot.written(&budget, 100);
         tokio::time::timeout(Duration::from_secs(1), wait)
             .await
             .unwrap()
@@ -507,5 +585,32 @@ mod tests {
         waiting.awaits_response();
         let (_charge, alone) = ReplyCharge::new(Arc::clone(&budget), 3).reserve(10).await;
         assert!(!alone, "a request waits for its response");
+    }
+
+    /// A response going out counts as written for a request read after its send began (a
+    /// client that read it), not for one read before (a client that pipelined), and not once
+    /// anything else is held.
+    #[test]
+    fn test_a_response_going_out_counts_only_for_requests_read_before() {
+        let budget = ResponseBudget::new(1000);
+        let head = ReplyCharge::new(Arc::clone(&budget), 0);
+        head.slot().arrived(&budget, 100);
+        let pipelined = ReplyCharge::new(Arc::clone(&budget), 1);
+        budget.sending(100);
+        let charge = budget.try_reserve(1, 10).expect("fits");
+        assert!(!charge.is_alone(), "read before the response went out");
+        drop(charge);
+        let _later = ReplyCharge::new(Arc::clone(&budget), 2);
+        let charge = budget.try_reserve(2, 10).expect("fits");
+        assert!(charge.is_alone(), "read after the response went out");
+        assert!(
+            !budget.try_reserve(2, 10).unwrap().is_alone(),
+            "the first is held"
+        );
+        drop(charge);
+        head.slot().written(&budget, 100);
+        assert_eq!(budget.held(), 0);
+        assert!(budget.try_reserve(1, 10).unwrap().is_alone());
+        drop(pipelined);
     }
 }

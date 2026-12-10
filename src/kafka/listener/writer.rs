@@ -262,6 +262,9 @@ where
         // stops reading, nothing more is written and the idle timeout closes it. Responses
         // that arrive meanwhile are taken and counted.
         activity.start_sending();
+        // From here the client may read the response and send its next request before the
+        // send returns: that request does not count the response (`ResponseBudget::sending`).
+        budget.sending(len);
         let sent = {
             let send = sink.send(bytes);
             tokio::pin!(send);
@@ -279,7 +282,7 @@ where
         };
         activity.stop_sending();
         if let Some(head) = queue.queued.front() {
-            head.slot.charge.written(len);
+            head.slot.charge.written(&budget, len);
         }
         if let Err(e) = sent {
             if is_peer_disconnect(&e) {
@@ -318,5 +321,124 @@ fn rewrite_advertised(response: &mut KafkaResponse, host: &str, port: i32) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kafka::listener::response_budget::ReplyCharge;
+    use kafka_protocol::messages::HeartbeatResponse;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use tokio::sync::Semaphore;
+
+    /// A socket whose client, as soon as a response's bytes are written, reads it and sends
+    /// its next request, which the reader reads and reserves for at once: what that
+    /// reservation saw (`Some(alone)`), before the writer runs again.
+    struct ReadingClient {
+        budget: Arc<ResponseBudget>,
+        /// The request-order number of the client's next request.
+        next: u64,
+        written: Vec<usize>,
+        pending: Option<usize>,
+        seen: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Sink<Bytes> for ReadingClient {
+        type Error = std::io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Bytes) -> std::io::Result<()> {
+            self.pending = Some(item.len());
+            Ok(())
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if let Some(len) = self.pending.take() {
+                // The bytes are on the wire: the client has its response and its next
+                // request is read (a reply charge made, as the reader makes one) and
+                // reserves before the send returns to the writer.
+                self.written.push(len);
+                let seq = self.next;
+                self.next += 1;
+                let reply = ReplyCharge::new(Arc::clone(&self.budget), seq);
+                let charge = self.budget.try_reserve(seq, 10);
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(charge.as_ref().is_some_and(|c| c.is_alone()));
+                drop((charge, reply));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A strictly sequential client (each request sent once the previous response is read)
+    /// is alone when its next Fetch reserves, however soon after the bytes of the previous
+    /// response reached it: the writer gave back that response's charge only once the send
+    /// returned, so a Fetch read and reserved in between saw it held and returned no first
+    /// record larger than its limits (round 15).
+    #[tokio::test]
+    async fn test_a_response_on_the_wire_leaves_the_next_request_alone() {
+        let budget = ResponseBudget::new(1 << 20);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (slots_tx, slots) = tokio::sync::mpsc::unbounded_channel();
+        let (gone, _gone_rx) = oneshot::channel();
+        let sink = ReadingClient {
+            budget: Arc::clone(&budget),
+            next: 1,
+            written: Vec::new(),
+            pending: None,
+            seen: Arc::clone(&seen),
+        };
+        let writer = spawn(
+            sink,
+            WriterContext {
+                slots,
+                advertised: None,
+                activity: Arc::new(ActivityClock::new()),
+                budget: Arc::clone(&budget),
+                peer: "test".to_string(),
+                gone,
+            },
+        );
+        let permits = Arc::new(Semaphore::new(1));
+        // Request 0, a Fetch that reserved its bytes alone, and its response.
+        let reply = ReplyCharge::new(Arc::clone(&budget), 0);
+        let charge = budget.try_reserve(0, 1000).expect("fits");
+        assert!(charge.is_alone());
+        reply.hold(charge);
+        let (tx, rx) = ResponseSlot::channel();
+        slots_tx
+            .send(ResponseSlot::new(
+                rx,
+                reply.slot(),
+                Arc::clone(&permits).acquire_owned().await.unwrap(),
+            ))
+            .ok()
+            .unwrap();
+        tx.send(KafkaResponse::new(
+            7,
+            0,
+            ResponseBody::Heartbeat(HeartbeatResponse::default()),
+        ))
+        .ok()
+        .unwrap();
+        drop(tx);
+        drop(slots_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .expect("the writer finishes")
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![true]);
+        assert_eq!(budget.held(), 0);
     }
 }

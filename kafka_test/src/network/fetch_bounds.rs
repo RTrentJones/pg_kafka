@@ -179,6 +179,80 @@ pub async fn test_fetch_limits_count_uncompressed_and_header_bytes() -> TestResu
     Ok(())
 }
 
+/// Sequential Fetches on one connection the regression test sends.
+const SEQUENTIAL_FETCHES: i32 = 20_000;
+
+/// A consumer that sends each Fetch once it has read the previous response gets the first
+/// record whole (KIP-74) every time: only a Fetch that reserves while its connection holds
+/// nothing else may return a first record past its limits, and the writer gave back the
+/// previous response's bytes only once its send returned, after the client could already
+/// have read them and sent its next Fetch. Such a Fetch saw them held and returned no record
+/// (some 4 in 20,000 on an idle broker, 13 under load). [`SEQUENTIAL_FETCHES`] Fetches of a
+/// record of 1,000 bytes with limits of 100, on one connection while another keeps the broker
+/// busy, each return it.
+pub async fn test_sequential_fetches_always_return_the_first_record() -> TestResult {
+    println!("=== Test: Sequential Fetches always return the first record ===\n");
+    let ctx = TestContext::new().await?;
+    let topic = ctx.unique_topic("net-fetch-seq").await;
+    let created = create_topics_raw(vec![creatable(&topic, 1, 1)]).await?;
+    assert_eq!(created[0].error_code, 0, "{created:?}");
+    let mut s = TcpStream::connect(("127.0.0.1", super::port())).await?;
+    let value = Bytes::from(vec![b'v'; 1000]);
+    produce_batch(
+        &mut s,
+        0,
+        &topic,
+        plain_batch(std::slice::from_ref(&value), Compression::None),
+    )
+    .await?;
+    println!("Step 1: one record of 1,000 bytes");
+
+    // Load: another connection's Metadata requests, one after another.
+    let load = AbortOnDrop(tokio::spawn({
+        let topic = topic.clone();
+        async move {
+            let Ok(mut s) = TcpStream::connect(("127.0.0.1", super::port())).await else {
+                return;
+            };
+            for corr in 0.. {
+                let req = metadata_of([topic.clone()]);
+                if s.write_all(&request_frame(3, corr, &req)).await.is_err()
+                    || !matches!(
+                        read_frame_within(&mut s, Duration::from_secs(30)).await,
+                        Ok(Some(_))
+                    )
+                {
+                    return;
+                }
+            }
+        }
+    }));
+    let started = Instant::now();
+    let req = fetch_with_limits(&topic, 0, 100, 100);
+    let mut missed = Vec::new();
+    for corr in 1..=SEQUENTIAL_FETCHES {
+        let records = fetch(&mut s, corr, &req).await?;
+        if records.len() != 1 || records[0].1 != value.len() {
+            missed.push((corr, records));
+        }
+    }
+    drop(load);
+    println!(
+        "Step 2: {SEQUENTIAL_FETCHES} sequential Fetches in {:?}, {} without the first record",
+        started.elapsed(),
+        missed.len()
+    );
+    assert!(
+        missed.is_empty(),
+        "{} of {SEQUENTIAL_FETCHES} sequential Fetches returned no first record: {:?}",
+        missed.len(),
+        &missed[..missed.len().min(10)]
+    );
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
 /// Kafka's `DelayedFetch` counts, per partition, the bytes available up to its
 /// `partition_max_bytes` against `min_bytes`. A long poll whose partition stops short because
 /// of a small `partition_max_bytes` therefore waits for its `min_bytes` (the broker answered
