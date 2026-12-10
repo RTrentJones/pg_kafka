@@ -1305,6 +1305,8 @@ fn fetched_batches(p: &kafka_protocol::messages::fetch_response::PartitionData) 
 /// (Kafka reads it with the negative limit, which LogSegment.read refuses); after the first
 /// partition the limit is 0, so the next partition with records returns its first batch
 /// (KIP-74) and the rest none. A first partition with nothing to read is answered as usual.
+/// A partition the topic does not have takes no turn (it counted as the first partition read,
+/// so the next one returned a batch instead of UNKNOWN_SERVER_ERROR).
 pub async fn test_negative_max_bytes_is_unknown_server_error_for_the_first_partition() -> TestResult
 {
     use crate::error_codes::UNKNOWN_SERVER_ERROR;
@@ -1403,6 +1405,35 @@ pub async fn test_negative_max_bytes_is_unknown_server_error_for_the_first_parti
             (NONE, 1),
             "{tag}: [0@3, 1]"
         );
+        // Partitions the topic does not have are answered before anything is read (Kafka's
+        // `erroneous`), so they take no turn: the first partition read is still the first
+        // that exists, whatever comes before it.
+        for unknown in [7, -1] {
+            let tag = format!("{tag} [{unknown}, 0, 1]");
+            let got =
+                fetch_with_max_bytes(version, &topic, &[(unknown, 0), (0, 0), (1, 0)], -1).await?;
+            let entry = |partition: i32| {
+                got.iter()
+                    .find(|p| p.partition_index == partition)
+                    .map(|p| (p.error_code, fetched_batches(p)))
+            };
+            println!("   {tag}: {:?}", [unknown, 0, 1].map(|p| (p, entry(p))));
+            assert_eq!(
+                entry(unknown),
+                Some((UNKNOWN_TOPIC_OR_PARTITION, 0)),
+                "{tag}: partition {unknown}"
+            );
+            assert_eq!(
+                entry(0),
+                Some((UNKNOWN_SERVER_ERROR, 0)),
+                "{tag}: partition 0 is the first read"
+            );
+            assert_eq!(
+                entry(1),
+                Some((NONE, 1)),
+                "{tag}: partition 1's first batch"
+            );
+        }
     }
 
     ctx.cleanup().await?;

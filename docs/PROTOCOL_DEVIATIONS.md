@@ -684,7 +684,10 @@ algorithm; see "Server-side sticky assignment" below)
   limit is the smaller of `partition_max_bytes` and what is left of `max_bytes`, and a
   negative `max_bytes` is left negative only for the first partition read (of a known topic,
   in request order): after it the limit is 0, so the next partition with records returns its
-  first record (KIP-74; Kafka its first record batch) and the rest none
+  first record (KIP-74; Kafka its first record batch) and the rest none. A partition of an
+  unknown topic, or one its topic does not have, is answered UNKNOWN_TOPIC_OR_PARTITION before
+  anything is read and takes no turn, as Kafka answers it (its erroneous partitions); Kafka
+  lists those entries after the partitions it read, pg_kafka in request order
 - ✅ Broker-side response cap (`pg_kafka.fetch_max_bytes`, default 55 MiB, Kafka's broker
   `fetch.max.bytes`): a request's `max_bytes` is lowered to it and its `min_bytes` to the
   result, as Kafka 3.7's `KafkaApis.handleFetchRequest` does, so a `max_bytes` of `i32::MAX`
