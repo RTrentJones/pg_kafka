@@ -103,7 +103,11 @@ async fn alter_topic_config(
 
 /// Send a DeleteRecords v1 request for one partition and return
 /// (error_code, low_watermark).
-async fn delete_records(topic: &str, partition: i32, offset: i64) -> Result<(i16, i64), String> {
+pub(crate) async fn delete_records(
+    topic: &str,
+    partition: i32,
+    offset: i64,
+) -> Result<(i16, i64), String> {
     let request = DeleteRecordsRequest::default()
         .with_timeout_ms(10_000)
         .with_topics(vec![DeleteRecordsTopic::default()
@@ -435,6 +439,302 @@ pub async fn test_per_topic_retention_override_enforced_by_sweep() -> TestResult
         "partition the sweep did not touch must keep log_start = 0"
     );
     println!("✅ Log start advanced on the swept partition; sibling unchanged\n");
+
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+/// Kafka 3.7 answers an IncrementalAlterConfigs SET without a value INVALID_REQUEST (a
+/// malformed request), whatever the key, where pg_kafka answered INVALID_CONFIG; and its
+/// DescribeConfigs reports cleanup.policy as a LIST config (type 7), not STRING (2).
+pub async fn test_config_api_answers_match_kafka() -> TestResult {
+    use kafka_protocol::messages::describe_configs_request::{
+        DescribeConfigsRequest, DescribeConfigsResource,
+    };
+    println!("=== Test: IncrementalAlterConfigs null SET, DescribeConfigs config types ===\n");
+    let ctx = TestContext::new().await?;
+    let topic = crate::fixtures::topic_with_partitions(&ctx, "configs-parity", 1).await?;
+    for (key, op) in [("retention.ms", OP_SET), ("max.message.bytes", OP_SET)] {
+        let (code, _) = alter_topic_config(&topic, key, op, None).await?;
+        assert_eq!(code, error_codes::INVALID_REQUEST, "SET {key} = null");
+    }
+    assert_eq!(db_topic_retention(ctx.db(), &topic).await?, None);
+    let request =
+        DescribeConfigsRequest::default().with_resources(vec![DescribeConfigsResource::default()
+            .with_resource_type(RESOURCE_TYPE_TOPIC)
+            .with_resource_name(StrBytes::from_string(topic.clone()))
+            .with_configuration_keys(None)]);
+    let response = call(4, 7003, &request).await?;
+    let types: Vec<(String, i8)> = response.results[0]
+        .configs
+        .iter()
+        .map(|c| (c.name.to_string(), c.config_type))
+        .collect();
+    assert!(
+        types.contains(&("cleanup.policy".to_string(), 7)),
+        "{types:?}"
+    );
+    assert!(
+        types.contains(&("retention.ms".to_string(), 5)),
+        "{types:?}"
+    );
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+/// Kafka 3.7 (`ConfigAdminManager.preprocess`) answers a resource that names one config key
+/// twice INVALID_REQUEST "Error due to duplicate config keys" and applies none of it, and
+/// it checks that, and a SET without a value, before it looks the topic up: a malformed
+/// resource for an unknown topic is INVALID_REQUEST, not UNKNOWN_TOPIC_OR_PARTITION.
+pub async fn test_incremental_alter_configs_duplicate_keys() -> TestResult {
+    const OP_DELETE: i8 = 1;
+    println!("=== Test: IncrementalAlterConfigs duplicate config keys ===\n");
+    let ctx = TestContext::new().await?;
+    let topic = crate::fixtures::topic_with_partitions(&ctx, "configs-dup", 1).await?;
+    let missing = ctx.unique_topic("configs-dup-missing").await;
+    let config = |op: i8, value: Option<&str>| {
+        AlterableConfig::default()
+            .with_name(StrBytes::from_static_str("retention.ms"))
+            .with_config_operation(op)
+            .with_value(value.map(|v| StrBytes::from_string(v.to_string())))
+    };
+    let resource = |name: &str, configs: Vec<AlterableConfig>| {
+        AlterConfigsResource::default()
+            .with_resource_type(RESOURCE_TYPE_TOPIC)
+            .with_resource_name(StrBytes::from_string(name.to_string()))
+            .with_configs(configs)
+    };
+
+    println!("Step 1: SET then DELETE retention.ms in one resource of an existing topic...");
+    let (code, message) = alter_topic_config(&topic, "retention.ms", OP_SET, Some("5000")).await?;
+    assert_eq!(code, error_codes::NONE, "{message:?}");
+    let request = IncrementalAlterConfigsRequest::default().with_resources(vec![resource(
+        &topic,
+        vec![config(OP_SET, Some("1000")), config(OP_DELETE, None)],
+    )]);
+    let response = call(0, 7004, &request).await?;
+    let r = &response.responses[0];
+    assert_eq!(r.error_code, error_codes::INVALID_REQUEST, "{r:?}");
+    assert_eq!(
+        r.error_message.as_deref(),
+        Some("Error due to duplicate config keys")
+    );
+    assert_eq!(
+        db_topic_retention(ctx.db(), &topic).await?,
+        Some(5000),
+        "nothing of the refused resource is applied"
+    );
+    println!("✅ Duplicate keys refused, retention.ms unchanged\n");
+
+    println!("Step 2: duplicate keys and a null SET for an unknown topic...");
+    for (configs, expected) in [
+        (
+            vec![config(OP_SET, Some("1")), config(OP_SET, Some("2"))],
+            "Error due to duplicate config keys",
+        ),
+        (
+            vec![config(OP_SET, None)],
+            "Null value not supported for : retention.ms",
+        ),
+    ] {
+        let request = IncrementalAlterConfigsRequest::default()
+            .with_resources(vec![resource(&missing, configs)]);
+        let response = call(0, 7005, &request).await?;
+        let r = &response.responses[0];
+        assert_eq!(r.error_code, error_codes::INVALID_REQUEST, "{r:?}");
+        assert_eq!(r.error_message.as_deref(), Some(expected));
+    }
+    let (code, _) = alter_topic_config(&missing, "retention.ms", OP_SET, Some("1")).await?;
+    assert_eq!(code, error_codes::UNKNOWN_TOPIC_OR_PARTITION);
+    println!("✅ Malformed resources refused before the topic lookup\n");
+
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+/// Kafka 3.7 checks a TOPIC resource's name (`Topic.validate`) before it looks the topic up:
+/// DescribeConfigs and IncrementalAlterConfigs answer a name it does not accept (longer than
+/// 249 characters, a character outside `[a-zA-Z0-9._-]`, `.` or `..`) INVALID_TOPIC_EXCEPTION
+/// "Topic name is invalid: ...", and a valid name of no topic UNKNOWN_TOPIC_OR_PARTITION, with
+/// the message "" (DescribeConfigs) or "The topic '<name>' does not exist." (IAC). pg_kafka
+/// answered every one of them UNKNOWN_TOPIC_OR_PARTITION "Unknown topic '<name>'", which with
+/// a 32,767-byte name was longer than a string may be: the non-flexible versions could not
+/// encode the response and closed the connection. Messages quoting a client's config names
+/// stay within 32,767 bytes too.
+pub async fn test_config_apis_refuse_invalid_topic_names_as_kafka() -> TestResult {
+    // (error code, message)
+    type Answer = (i16, Option<String>);
+    use kafka_protocol::messages::describe_configs_request::{
+        DescribeConfigsRequest, DescribeConfigsResource,
+    };
+    const MAX_STRING: usize = 0x7fff;
+    println!("=== Test: Config APIs answer invalid and unknown topic names as Kafka 3.7 ===\n");
+    let ctx = TestContext::new().await?;
+    let topic = crate::fixtures::topic_with_partitions(&ctx, "configs-names", 1).await?;
+    let missing = ctx.unique_topic("configs-names-missing").await;
+    let invalid = |detail: &str| format!("Topic name is invalid: {detail}");
+    let too_long = "a".repeat(250);
+    let longest = "a".repeat(MAX_STRING);
+    // (name, DescribeConfigs answer, IncrementalAlterConfigs answer); a `None` message is
+    // checked by its length and prefix only.
+    let cases: Vec<(String, Answer, Answer)> = vec![
+        (
+            missing.clone(),
+            (error_codes::UNKNOWN_TOPIC_OR_PARTITION, Some(String::new())),
+            (
+                error_codes::UNKNOWN_TOPIC_OR_PARTITION,
+                Some(format!("The topic '{missing}' does not exist.")),
+            ),
+        ),
+        (
+            "bad name!".to_string(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid(
+                    "'bad name!' contains one or more characters other than ASCII \
+                     alphanumerics, '.', '_' and '-'",
+                )),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            ".".to_string(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid("'.' is not allowed")),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            "..".to_string(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid("'..' is not allowed")),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            too_long.clone(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid(&format!(
+                    "the length of '{too_long}' is longer than the max allowed length 249"
+                ))),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            longest.clone(),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+    ];
+    let check = |what: &str, got: Answer, want: &Answer| {
+        assert_eq!(got.0, want.0, "{what}: error code");
+        let message = got.1.unwrap_or_default();
+        assert!(
+            message.len() <= MAX_STRING,
+            "{what}: a {}-byte message",
+            message.len()
+        );
+        match &want.1 {
+            Some(expected) => assert_eq!(&message, expected, "{what}: message"),
+            None if want.0 == error_codes::INVALID_TOPIC_EXCEPTION => assert!(
+                message.starts_with("Topic name is invalid: "),
+                "{what}: {message:.80}"
+            ),
+            None => {}
+        }
+    };
+
+    println!("Step 1: DescribeConfigs v1-v4...");
+    for (name, describe, alter) in &cases {
+        let what = |api: &str, version: i16| format!("{api} v{version} of '{name:.40}'");
+        for version in 1..=4 {
+            let request = DescribeConfigsRequest::default().with_resources(vec![
+                DescribeConfigsResource::default()
+                    .with_resource_type(RESOURCE_TYPE_TOPIC)
+                    .with_resource_name(StrBytes::from_string(name.clone()))
+                    .with_configuration_keys(None),
+            ]);
+            let response = call(version, 7006, &request).await?;
+            let r = &response.results[0];
+            let got = (
+                r.error_code,
+                r.error_message.as_ref().map(ToString::to_string),
+            );
+            check(&what("DescribeConfigs", version), got, describe);
+        }
+        // An IAC answer differs only in the unknown topic's message; an invalid name's
+        // message is DescribeConfigs's.
+        let alter = match (&alter.1, &describe.1) {
+            (None, Some(m)) => (alter.0, Some(m.clone())),
+            _ => alter.clone(),
+        };
+        for version in 0..=1 {
+            let request = IncrementalAlterConfigsRequest::default().with_resources(vec![
+                AlterConfigsResource::default()
+                    .with_resource_type(RESOURCE_TYPE_TOPIC)
+                    .with_resource_name(StrBytes::from_string(name.clone()))
+                    .with_configs(vec![AlterableConfig::default()
+                        .with_name(StrBytes::from_static_str("retention.ms"))
+                        .with_config_operation(OP_SET)
+                        .with_value(Some(StrBytes::from_static_str("1000")))]),
+            ]);
+            let response = call(version, 7007, &request).await?;
+            let r = &response.responses[0];
+            let got = (
+                r.error_code,
+                r.error_message.as_ref().map(ToString::to_string),
+            );
+            check(&what("IncrementalAlterConfigs", version), got, &alter);
+        }
+        println!("   '{name:.40}' ({} bytes): {}", name.len(), describe.0);
+    }
+
+    println!("Step 2: messages quoting {MAX_STRING}-byte config names...");
+    let long_key = |c: char| c.to_string().repeat(MAX_STRING);
+    for (configs, code) in [
+        (
+            vec![(long_key('k'), Some("1"))],
+            error_codes::INVALID_CONFIG,
+        ),
+        (
+            vec![(long_key('k'), None), (long_key('l'), None)],
+            error_codes::INVALID_REQUEST,
+        ),
+    ] {
+        let request = IncrementalAlterConfigsRequest::default().with_resources(vec![
+            AlterConfigsResource::default()
+                .with_resource_type(RESOURCE_TYPE_TOPIC)
+                .with_resource_name(StrBytes::from_string(topic.clone()))
+                .with_configs(
+                    configs
+                        .iter()
+                        .map(|(key, value)| {
+                            AlterableConfig::default()
+                                .with_name(StrBytes::from_string(key.clone()))
+                                .with_config_operation(OP_SET)
+                                .with_value(value.map(StrBytes::from_static_str))
+                        })
+                        .collect(),
+                ),
+        ]);
+        let response = call(0, 7008, &request).await?;
+        let r = &response.responses[0];
+        let message = r.error_message.as_deref().unwrap_or_default();
+        assert_eq!(r.error_code, code, "{message:.80}");
+        assert!(
+            message.len() <= MAX_STRING,
+            "a {}-byte message",
+            message.len()
+        );
+        println!("   answered {code} with a {}-byte message", message.len());
+    }
+    assert_eq!(db_topic_retention(ctx.db(), &topic).await?, None);
 
     ctx.cleanup().await?;
     println!("✅ Test PASSED\n");

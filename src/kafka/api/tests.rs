@@ -24,10 +24,12 @@ pub(crate) fn sample_request(api_key: i16) -> RequestBody {
     // Encode the crate's default request at the lowest supported version and decode it
     // through the registry, so the sample covers the real decode path.
     encode_default_request(api_key, header.api_version, &mut buf);
+    let mut buf = MeteredBuf::new(buf.freeze());
     match decode_body(&mut buf, header, tx) {
         Ok(Decoded::Request(request)) => request.body,
         Ok(Decoded::Answered) => panic!("api_key {api_key} default request was rejected"),
         Ok(Decoded::Close(reason)) => panic!("api_key {api_key}: {reason}"),
+        Ok(Decoded::OverLimit) => panic!("api_key {api_key}: over the decode limit"),
         Err((_header, _tx)) => panic!("api_key {api_key} is not registered"),
     }
 }
@@ -326,6 +328,39 @@ fn unsupported_version_echoes_the_decoded_request() {
     }
 }
 
+/// KIP-511: ApiVersions above the versions served is answered UNSUPPORTED_VERSION in v0 with
+/// the key list without reading its body, as Kafka answers it: a v4 body holding a
+/// `client_software_name` longer than Kafka reads (which closes the connection at v3) or one
+/// that does not decode is answered all the same.
+#[test]
+fn unsupported_api_versions_is_answered_without_reading_its_body() {
+    use kafka_protocol::messages::ApiVersionsRequest;
+    let mut request = ApiVersionsRequest::default();
+    request.client_software_name = "x".repeat(40_000).into();
+    request.client_software_version = "1.0".into();
+    let mut garbage = frame(&ApiVersionsRequest::default(), 4, 5);
+    garbage.extend_from_slice(&[0xff; 3]);
+    for (what, buf) in [("long name", frame(&request, 4, 5)), ("garbage", garbage)] {
+        let (parsed, response) = parse(buf);
+        assert!(parsed.unwrap().is_none(), "{what}: answered, not closed");
+        let response = response.expect("UNSUPPORTED_VERSION response");
+        assert_eq!(
+            (response.correlation_id, response.api_version),
+            (5, 0),
+            "{what}"
+        );
+        match response.body {
+            ResponseBody::ApiVersions(r) => {
+                assert_eq!(r.error_code, ERROR_UNSUPPORTED_VERSION, "{what}");
+                assert!(!r.api_keys.is_empty(), "{what}: the key list");
+            }
+            other => panic!("expected ApiVersions, got {other:?}"),
+        }
+    }
+    // At a version served, the string is refused as Kafka's reader refuses it.
+    assert!(parse(frame(&request, 3, 5)).0.is_err());
+}
+
 #[test]
 fn unsupported_produce_version_with_acks_0_closes_the_connection() {
     // A client that expects no response cannot be told UNSUPPORTED_VERSION, and dropping
@@ -552,4 +587,108 @@ fn network_thread_apis_are_advertised_but_never_reach_the_worker() {
         assert!(body.has_error());
     }
     assert!(worker_apis().all(|info| info.key != API_KEY_SASL_HANDSHAKE));
+}
+
+/// EndTxn's handle answers the handler's response and wakes the `read_committed` long
+/// polls of the transaction's partitions, which commit and abort move.
+#[test]
+fn end_txn_handle_wakes_the_partitions_it_ended() {
+    use crate::kafka::notifications::InternalNotification;
+    use crate::kafka::storage::TransactionState;
+    use crate::testing::mocks::MockKafkaStore;
+    use crate::testing::TestEnv;
+
+    let mut mock = MockKafkaStore::new();
+    mock.expect_validate_transaction()
+        .returning(|_, _, _| Ok(()));
+    mock.expect_get_transaction_state()
+        .returning(|_| Ok(Some(TransactionState::Ongoing)));
+    mock.expect_commit_transaction()
+        .times(1)
+        .returning(|_, _, _| Ok(()));
+    mock.expect_transaction_partitions()
+        .returning(|_| Ok(vec![("t".to_string(), vec![0, 3])]));
+    let test_env = TestEnv::new();
+    let (notify_tx, notify_rx) = crossbeam_channel::unbounded();
+    let env = ApiEnv {
+        ctx: test_env.ctx(&mock),
+        notify_tx: &notify_tx,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let header = RequestHeader {
+        api_key: API_KEY_END_TXN,
+        api_version: 3,
+        correlation_id: 41,
+        client_id: None,
+    };
+    let request = EndTxnRequestData {
+        transactional_id: "txn-1".to_string(),
+        producer_id: 1000,
+        producer_epoch: 0,
+        committed: true,
+    };
+    let call = Call::<EndTxnApi>::new(header, tx, ResponseBody::EndTxn);
+    assert_eq!(
+        EndTxnApi::handle(request, call, &env),
+        RequestOutcome::Commit
+    );
+    match rx.try_recv().expect("answered").body {
+        ResponseBody::EndTxn(r) => assert_eq!(r.error_code, ERROR_NONE),
+        other => panic!("expected EndTxn, got {other:?}"),
+    }
+    match notify_rx
+        .try_recv()
+        .expect("a wake-up for the ended partitions")
+    {
+        InternalNotification::TransactionEnded { partitions } => {
+            assert_eq!(partitions, vec![("t".to_string(), vec![0, 3])]);
+        }
+        other => panic!("expected TransactionEnded, got {other:?}"),
+    }
+    assert!(notify_rx.try_recv().is_err(), "exactly one notification");
+}
+
+/// InitProducerId's handle answers an idempotent producer's id and epoch and wakes no
+/// long poll: it ended no transaction.
+#[test]
+fn init_producer_id_handle_of_an_idempotent_producer_wakes_nothing() {
+    use crate::testing::mocks::MockKafkaStore;
+    use crate::testing::TestEnv;
+
+    let mut mock = MockKafkaStore::new();
+    mock.expect_allocate_producer_id()
+        .times(1)
+        .returning(|_, _| Ok((77, 0)));
+    let test_env = TestEnv::new();
+    let (notify_tx, notify_rx) = crossbeam_channel::unbounded();
+    let env = ApiEnv {
+        ctx: test_env.ctx(&mock),
+        notify_tx: &notify_tx,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let header = RequestHeader {
+        api_key: API_KEY_INIT_PRODUCER_ID,
+        api_version: 4,
+        correlation_id: 42,
+        client_id: Some("c".to_string()),
+    };
+    let request = InitProducerIdRequestData {
+        transactional_id: None,
+        transaction_timeout_ms: 60_000,
+        presented: None,
+    };
+    let call = Call::<InitProducerIdApi>::new(header, tx, ResponseBody::InitProducerId);
+    assert_eq!(
+        InitProducerIdApi::handle(request, call, &env),
+        RequestOutcome::Commit
+    );
+    match rx.try_recv().expect("answered").body {
+        ResponseBody::InitProducerId(r) => {
+            assert_eq!(r.error_code, ERROR_NONE);
+            assert_eq!(r.producer_id.0, 77);
+            assert_eq!(r.producer_epoch, 0);
+        }
+        other => panic!("expected InitProducerId, got {other:?}"),
+    }
+    assert!(notify_rx.try_recv().is_err(), "no wake-up");
 }

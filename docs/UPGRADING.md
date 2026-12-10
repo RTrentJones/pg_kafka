@@ -17,17 +17,23 @@ as an upgrade script `sql/pg_kafka--<from>--<to>.sql`; `cargo pgrx install` and
    worker of a new binary does **not** serve Kafka clients against the previous schema:
    the 0.1.0 library's request paths use objects the 0.0.0 schema lacks (every
    idempotent Produce reads `kafka.producer_batches`, transactions use
-   `kafka.txn_partitions` and `kafka.txn_groups`, SASL logins read `kafka.sasl_credentials` and
+   `kafka.txn_partitions` (with its `written` column) and `kafka.txn_groups`, SASL logins read `kafka.sasl_credentials` and
    `kafka.sasl_server_secret`, the shadow outbox needs
-   `kafka.shadow_tracking.attempt_open`, maintenance and the metrics flush need the time
-   partitions and `kafka.broker_api_stats` / `kafka.broker_gauges`). At start it checks
+   `kafka.shadow_tracking.attempt_open`, every Produce writes `kafka.messages.record_bytes`,
+   maintenance and the metrics flush need the time partitions and `kafka.broker_api_stats` /
+   `kafka.broker_gauges`). At start it checks
    for each of them and, on an older schema, logs **one** WARNING (`running against an
    older pg_kafka schema (version 0.0.0, library 0.1.0): answering Kafka requests with
    KAFKA_STORAGE_ERROR and running no maintenance until ALTER EXTENSION pg_kafka UPDATE
-   (missing: ...)`). Until step 3, clients see what they see while the extension is
+   (missing: ...)`). A schema at the library's own version that lacks one of them (created
+   by an earlier build of that version) gets a WARNING saying so instead: ALTER EXTENSION
+   UPDATE changes nothing at the same version, so re-create the extension (`DROP EXTENSION
+   pg_kafka CASCADE; CREATE EXTENSION pg_kafka`, which deletes its data) or create the
+   missing objects as `sql/bootstrap.sql` defines them. Until step 3, clients see what they see while the extension is
    dropped: the Kafka port accepts connections and every request the worker serves
    (ApiVersions and Metadata included) is answered with the retriable
-   `KAFKA_STORAGE_ERROR` (56). On a SASL listener the network thread still answers
+   `KAFKA_STORAGE_ERROR` (56; a Fetch below v6 gets `NOT_LEADER_OR_FOLLOWER`, 6, in its place,
+   as from Kafka 3.7). On a SASL listener the network thread still answers
    ApiVersions and SaslHandshake, but the credential lookup of the SaslAuthenticate is
    refused, and the broker then closes the connection without answering it: the
    credentials were not checked, so it is not reported as `SASL_AUTHENTICATION_FAILED`
@@ -67,9 +73,13 @@ the worker's current transaction and the worker's next transactions wait (up to
 `pg_kafka.worker_lock_timeout_ms`, default 5 s, then their requests get a retriable
 error) until the upgrade commits. The script's wait is usually short, a request batch
 (up to 50 ms of handlers plus its commit), but the worker's maintenance runs in
-transactions too and can hold the lock for seconds: a retention sweep spends up to
-1.5 s on row deletes and then up to 2 s waiting for the locks of each leaf it drops,
-and partition maintenance moves rows out of the DEFAULT leaf in one transaction. The
+transactions too and can hold the lock for seconds: a retention sweep starts no
+statement past the first one per step (10,000 rows, one leaf, one probe or one drop) once
+the pass has used its 1.5 s budget, and of its leaf drops, each of which can wait up to 2 s
+for its lock, it stops after the first that times out, so a pass holds the lock for about
+1.5 s plus one statement per step plus one 2 s drop wait at worst (a pass that has deleted
+rows or dropped a leaf ends after its current statement once the script waits for it); partition
+maintenance moves rows out of the DEFAULT leaf in one transaction. The
 upgrade itself holds the lock for as long as it runs (see step 1 of 0.0.0 -> 0.1.0), so
 on a large `kafka.messages` requests fail retriably for most of it.
 
@@ -82,23 +92,296 @@ the Kafka port open, answers every request with the retriable `KAFKA_STORAGE_ERR
 and resumes (partition maintenance, shadow configuration, role) as soon as `CREATE
 EXTENSION pg_kafka` has run, without a restart.
 
+## A 0.1.0 schema made by an earlier build of 0.1.0
+
+0.1.0 has not been released; its schema changed while it was developed, and `ALTER
+EXTENSION pg_kafka UPDATE` changes nothing between two builds of the same version. A
+database whose 0.1.0 schema an earlier build created differs from this build's in these
+ways:
+
+- privileges the worker role needs: `SELECT, UPDATE, DELETE` on `kafka.messages_default`
+  and `UPDATE` on `kafka.txn_partitions` and `kafka.txn_groups` (the retention sweep locks
+  rows of them `FOR UPDATE SKIP LOCKED`, which needs UPDATE, and a transactional Produce
+  marks the `kafka.txn_partitions` rows it writes). Without them the worker finds
+  `pgkafka_worker` lacking a privilege and keeps the bootstrap superuser, with a WARNING
+  such as `pg_kafka.run_as_role 'pgkafka_worker' lacks kafka.messages_default:UPDATE; the
+  worker keeps the bootstrap superuser`;
+- the partition functions. An earlier schema has `kafka.lock_message_tables()`, which
+  locks every leaf (a vacuum of any leaf then makes leaf creation and drops time out),
+  and `kafka.create_message_partition`, `kafka.ensure_message_partitions` and
+  `kafka.drop_message_partition` with a `SET lock_timeout = '2s'` clause, which replaces
+  the 200 ms the worker's partition maintenance sets (each leaf it creates behind a
+  session holding `kafka.messages` can stop the DB thread, and every client, for 2 s);
+  some earlier schemas also return a different OUT list from `drop_message_partition`.
+  `CREATE OR REPLACE` cannot change a function's OUT list, and creating
+  `lock_message_tables(regclass)` beside the old `lock_message_tables()` makes the call
+  without arguments ambiguous, so every leaf creation fails: the old functions must be
+  dropped first, and since they are extension members, removed from the extension before;
+- `group_id` of `kafka.consumer_offsets` and `kafka.txn_pending_offsets` in byte order
+  (`COLLATE "C"`): ListGroups walks the distinct group ids of both tables in byte order,
+  which their primary-key indexes serve only with that collation. In a database whose
+  default collation is not `C`, each step of the walk otherwise reads and sorts every
+  offset row instead of one index entry (seconds per ListGroups, on the DB thread). The
+  views `kafka.metrics` and `kafka.consumer_lag` read `consumer_offsets.group_id`, so the
+  column cannot change type while they exist.
+- `kafka.txn_partitions.written`: a transactional Produce flags the partitions it writes,
+  and a transaction end wakes only those partitions' read_committed long polls. A schema
+  without the column is not served: the worker logs the earlier-build WARNING above
+  (`missing: kafka.txn_partitions.written`) and answers every request with
+  `KAFKA_STORAGE_ERROR` (builds before that check served it, and every transactional
+  Produce failed). The recipe below adds it with every existing row marked written, so
+  the end of a transaction open during the change wakes all its partitions' long polls,
+  as before.
+
+Re-creating the extension (`DROP EXTENSION pg_kafka CASCADE; CREATE EXTENSION pg_kafka`,
+which deletes its data) applies every change at once and is the way for any schema older
+than the ones this recipe was checked against. To keep the data, run the following as the
+extension owner, in the database the worker serves, from the root of this build's source
+tree (it reads the definitions from `sql/bootstrap.sql`). It takes two locks before any
+table and holds them to its commit: the maintenance lock, so no sweep or partition
+maintenance runs meanwhile (the worker's skip their pass and retry), then the pg_kafka
+schema lock, as the upgrade scripts do, so it waits for the worker's current transaction
+and the worker's next ones wait for it (up to `pg_kafka.worker_lock_timeout_ms`, then
+their requests get a retriable error). Without the schema lock the recipe deadlocked
+with a worker batch: holding `kafka.txn_partitions` from its `ALTER TABLE`, it waited for
+`kafka.consumer_offsets`, which an OffsetCommit of the batch held, while a later request
+of that batch waited for `kafka.txn_partitions`. (Maintenance lock first: that is the
+order of partition maintenance, which takes the schema lock after it to move rows out of
+the DEFAULT leaf.) None of its three `ALTER TABLE`s rewrites a table: adding `written`
+with a constant default changes only the catalog (the `UPDATE` after it then writes a new
+version of every `kafka.txn_partitions` row), and changing `group_id` to `COLLATE "C"`
+keeps the table's data but rebuilds the indexes on the column (the primary keys of
+`kafka.consumer_offsets` and `kafka.txn_pending_offsets`, and
+`idx_txn_pending_offsets_group`), each a full read of its table, under ACCESS EXCLUSIVE:
+offset commits and fetches wait for them, and with the schema lock every request waits.
+
+```sh
+awk '/^CREATE FUNCTION kafka\.(lock_message_tables|create_message_partition|ensure_message_partitions|drop_message_partition)\(/,/^\$\$;/' \
+    sql/bootstrap.sql > partition_functions.sql
+awk '/^CREATE VIEW kafka\.(metrics|consumer_lag) AS/,/;$/' sql/bootstrap.sql > views.sql
+psql -X -v ON_ERROR_STOP=1 -d <database> -f recipe.sql
+```
+
+with `recipe.sql`:
+
+```sql
+BEGIN;
+-- The maintenance lock: no retention sweep or partition maintenance runs meanwhile
+-- (the worker's skip the pass and retry).
+SELECT pg_advisory_xact_lock(8099547369649367905);
+-- The pg_kafka schema lock, before any table: waits for the worker's current
+-- transaction, and the worker's next ones wait for this commit.
+SELECT pg_advisory_xact_lock(8099547369649367906);
+-- The partition functions, whatever their signatures or OUT lists in this schema.
+DO $$
+DECLARE
+    f regprocedure;
+BEGIN
+    FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
+             WHERE p.pronamespace = 'kafka'::regnamespace
+               AND p.proname IN ('lock_message_tables', 'create_message_partition',
+                                 'ensure_message_partitions', 'drop_message_partition')
+    LOOP
+        EXECUTE format('ALTER EXTENSION pg_kafka DROP FUNCTION %s', f);
+        EXECUTE format('DROP FUNCTION %s', f);
+    END LOOP;
+END
+$$;
+\i partition_functions.sql
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.lock_message_tables(regclass);
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.create_message_partition(timestamptz, timestamptz);
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.ensure_message_partitions(int, int);
+ALTER EXTENSION pg_kafka ADD FUNCTION kafka.drop_message_partition(regclass, int[]);
+REVOKE EXECUTE ON FUNCTION kafka.lock_message_tables(regclass),
+                           kafka.create_message_partition(timestamptz, timestamptz),
+                           kafka.ensure_message_partitions(int, int),
+                           kafka.drop_message_partition(regclass, int[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION kafka.ensure_message_partitions(int, int),
+                          kafka.drop_message_partition(regclass, int[]) TO pgkafka_worker;
+-- The rows the retention sweep locks FOR UPDATE SKIP LOCKED.
+GRANT SELECT, UPDATE, DELETE ON kafka.messages_default TO pgkafka_worker;
+GRANT UPDATE ON kafka.txn_partitions, kafka.txn_groups TO pgkafka_worker;
+-- The partitions a transaction has written (an open transaction's all count as written).
+ALTER TABLE kafka.txn_partitions ADD COLUMN IF NOT EXISTS written BOOLEAN NOT NULL DEFAULT false;
+UPDATE kafka.txn_partitions SET written = true;
+COMMENT ON COLUMN kafka.txn_partitions.written IS 'Whether the transaction has written a record to the partition; a transaction end wakes only those partitions'' long polls.';
+-- group_id in byte order. The views kafka.metrics and kafka.consumer_lag read
+-- consumer_offsets.group_id, so they are dropped first and created again after.
+CREATE TEMP TABLE view_comments ON COMMIT DROP AS
+SELECT v, obj_description(v::regclass, 'pg_class') AS comment
+FROM unnest(ARRAY['kafka.metrics', 'kafka.consumer_lag']) AS v;
+ALTER EXTENSION pg_kafka DROP VIEW kafka.metrics;
+ALTER EXTENSION pg_kafka DROP VIEW kafka.consumer_lag;
+DROP VIEW kafka.metrics, kafka.consumer_lag;
+ALTER TABLE kafka.consumer_offsets ALTER COLUMN group_id TYPE TEXT COLLATE "C";
+ALTER TABLE kafka.txn_pending_offsets ALTER COLUMN group_id TYPE TEXT COLLATE "C";
+\i views.sql
+ALTER EXTENSION pg_kafka ADD VIEW kafka.metrics;
+ALTER EXTENSION pg_kafka ADD VIEW kafka.consumer_lag;
+GRANT SELECT ON kafka.metrics, kafka.consumer_lag TO pgkafka_reader;
+DO $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT * FROM view_comments LOOP
+        EXECUTE format('COMMENT ON VIEW %s IS %L', r.v, r.comment);
+    END LOOP;
+END
+$$;
+COMMIT;
+```
+
+Then restart the worker (`pg_terminate_backend()` on `pg_kafka_listener`) so it checks
+its privileges again and switches to `pgkafka_worker`. Checked against the schemas of the
+builds of 25 November 2026 (the last of that day) and 26 November 2026 (the last before
+`kafka.txn_partitions.written`), each in a database created with `LC_COLLATE` `C.UTF-8` and
+holding committed offsets: afterwards the schema comparison of `scripts/check-upgrade.sh`
+finds no difference from a fresh install but the version label, the offsets are kept, no
+table has a new relfilenode (only the three `group_id` indexes do), partition maintenance
+creates its leaves, a sweep drops an expired leaf, and the partition functions leave the
+caller's `lock_timeout` as it was; and with a session playing a worker batch (the schema
+lock in SHARE mode, an offset commit, then a read of `kafka.txn_partitions`) the recipe
+waits for that batch, where without the schema lock the two deadlocked. A schema of a build
+before 25 November 2026 14:39 UTC also lacks `idx_messages_timestamp` (and before 13:10 UTC
+`kafka.messages.record_bytes`, which the worker names in its WARNING), which this recipe does
+not add: re-create the extension. A 0.0.0 schema upgraded with this build's `ALTER
+EXTENSION pg_kafka UPDATE` needs none of this.
+
+## Ids and settings an earlier build accepted
+
+### Group ids, transactional ids and topic names over 32,767 bytes
+
+Kafka strings are at most 32,767 bytes (`i16::MAX`), and this build refuses a request
+carrying a longer one. Earlier builds (0.0.0, and 0.1.0 before the cap) stored group ids
+and transactional ids of any length, and topic names too through auto-creation. Such a row
+cannot be reached or removed through Kafka any more (DeleteGroups refuses the id), and a
+listing that includes it breaks: ListGroups v0-v2 cannot encode the response (the
+connection is closed) and the Java admin client cannot read a longer string
+(`kafka-consumer-groups --list` fails). Find them, as a superuser in the database the
+worker serves:
+
+```sql
+SELECT 'consumer_offsets' AS tbl, left(group_id, 40) AS id_prefix,
+       octet_length(group_id) AS bytes
+FROM kafka.consumer_offsets WHERE octet_length(group_id) > 32767
+UNION ALL
+SELECT 'txn_groups', left(transactional_id, 20) || ' / ' || left(group_id, 20),
+       greatest(octet_length(transactional_id), octet_length(group_id))
+FROM kafka.txn_groups
+WHERE octet_length(transactional_id) > 32767 OR octet_length(group_id) > 32767
+UNION ALL
+SELECT 'txn_pending_offsets', left(transactional_id, 20) || ' / ' || left(group_id, 20),
+       greatest(octet_length(transactional_id), octet_length(group_id))
+FROM kafka.txn_pending_offsets
+WHERE octet_length(transactional_id) > 32767 OR octet_length(group_id) > 32767
+UNION ALL
+SELECT 'transactions', left(transactional_id, 40), octet_length(transactional_id)
+FROM kafka.transactions WHERE octet_length(transactional_id) > 32767
+UNION ALL
+SELECT 'producer_ids', left(transactional_id, 40), octet_length(transactional_id)
+FROM kafka.producer_ids WHERE octet_length(transactional_id) > 32767
+UNION ALL
+SELECT 'topics', left(name, 40), octet_length(name)
+FROM kafka.topics WHERE octet_length(name) > 32767;
+```
+
+and remove them (their clients cannot use them either: every request naming them is
+refused) in one transaction, which aborts the open transactions among them as a
+transaction timeout does:
+
+```sql
+BEGIN;
+-- The pg_kafka schema lock: the worker's transactions wait for this commit.
+SELECT pg_advisory_xact_lock(8099547369649367906);
+CREATE TEMP TABLE long_txns ON COMMIT DROP AS
+SELECT t.transactional_id, t.producer_id, t.producer_epoch, t.state
+FROM kafka.transactions t
+WHERE octet_length(t.transactional_id) > 32767
+   OR EXISTS (SELECT 1 FROM kafka.txn_groups g
+              WHERE g.transactional_id = t.transactional_id
+                AND octet_length(g.group_id) > 32767)
+   OR EXISTS (SELECT 1 FROM kafka.txn_pending_offsets o
+              WHERE o.transactional_id = t.transactional_id
+                AND octet_length(o.group_id) > 32767);
+-- The records of their open transactions, aborted (else they stay pending and hold
+-- back every read_committed consumer of their partitions).
+UPDATE kafka.messages m SET txn_state = 'aborted'
+FROM long_txns l
+WHERE l.state NOT IN ('Empty', 'CompleteCommit', 'CompleteAbort')
+  AND m.producer_id = l.producer_id AND m.producer_epoch = l.producer_epoch
+  AND m.txn_state = 'pending';
+-- The transactions, with their partitions, groups and pending offsets (ON DELETE CASCADE).
+DELETE FROM kafka.transactions
+WHERE transactional_id IN (SELECT transactional_id FROM long_txns);
+-- Producers registered under such a transactional id, with their sequences (and the
+-- cached batches that cascade from those).
+DELETE FROM kafka.producer_sequences s
+USING kafka.producer_ids p
+WHERE s.producer_id = p.producer_id AND octet_length(p.transactional_id) > 32767;
+DELETE FROM kafka.producer_ids WHERE octet_length(transactional_id) > 32767;
+-- Committed offsets of such groups.
+DELETE FROM kafka.consumer_offsets WHERE octet_length(group_id) > 32767;
+COMMIT;
+```
+
+A topic with such a name goes with `DELETE FROM kafka.topics WHERE octet_length(name) >
+32767`, which, as DeleteTopics, deletes its messages, offsets and the rest of its rows
+through their foreign keys (one statement over all its messages: run it in a quiet period).
+
+A group with such an id that still has members lives only in the worker's memory and is
+gone after the restart of step 2.
+
+### `pg_kafka.max_group_memory` below 4MB
+
+The minimum of `pg_kafka.max_group_memory` is now 4MB (4096 kB; it was 2MB). A smaller
+setting, such as `3MB`, is out of range: at server start Postgres logs a WARNING (`3072 kB is
+outside the valid range for parameter "pg_kafka.max_group_memory" (4096 kB .. 2147483647
+kB)`) and the worker uses the default, **128MB**, not the smaller value; a reload with it
+logs the same at LOG level (`configuration file ... contains errors; unaffected changes were
+applied`) and keeps the value in effect. Before upgrading, check `SHOW
+pg_kafka.max_group_memory` (and the setting in `postgresql.conf` or `ALTER SYSTEM`), raise
+a value under 4MB to at least 4MB and reload. The minimum holds one member of the largest
+JoinGroup a client can send, as the coordinator counts it.
+
 ## 0.0.0 -> 0.1.0
 
 `sql/pg_kafka--0.0.0--0.1.0.sql`:
 
 - converts `kafka.messages` to a table partitioned by `created_at` (ADR-001): the
   populated 0.0.0 table becomes the leaf `kafka.messages_legacy` covering
-  `[MINVALUE, upgrade time)` without copying rows (it keeps its primary key and unique
+  `[MINVALUE, upgrade time)` (see below for a row dated later) without copying rows (it keeps its primary key and unique
   index as the per-leaf unique indexes and its `global_offset` sequence, now owned by
   the new parent), a DEFAULT leaf `kafka.messages_default` is added, the views
   `kafka.shadow_status` and `kafka.metrics` are recreated on the new parent, and the
   SECURITY DEFINER partition functions are created. The legacy leaf is dropped by the
-  retention sweep once all its rows are expired. This reads the old table three times
-  under ACCESS EXCLUSIVE (bound, attach check, BRIN build);
+  retention sweep once all its rows are expired. Under ACCESS EXCLUSIVE this rewrites
+  the old table once (adding `kafka.messages.record_bytes`, the size of each record a
+  Fetch sums, computed for every row: a full read with each row's headers detoasted, a
+  full write and the rebuild of its three indexes, the two unique ones and the 0.0.0
+  pending-row index, each a full read of the new copy, so it needs free disk for a second
+  copy of the table) and reads it six more times (bound, attach check, BRIN, aborted-row,
+  pending-producer and timestamp index builds): ten full reads in all;
+  A 0.0.0 row whose `created_at` is later than the upgrade time (a clock set ahead, an
+  out-of-band INSERT) extends the legacy leaf to just past that time: partition maintenance
+  creates no leaf for the span before it, so every Produce until then is written to
+  `kafka.messages_legacy`, and that leaf, with everything written to it, is dropped (or a
+  topic's rows in it trimmed) only once its upper bound is past and the topics' windows have
+  run from it; until then only windows shorter than one partition width expire its rows
+  (row by row). Check `SELECT max(created_at) FROM kafka.messages` before the upgrade and
+  correct such rows (on 0.0.0 the table is not partitioned, so an UPDATE of `created_at` is
+  safe there);
 - drops `idx_messages_topic_partition_offset`, which duplicated the `kafka.messages`
   primary key;
 - adds `idx_messages_created_at_brin` (BRIN on `created_at`, `autosummarize = on`) for
   the retention sweep;
+- adds `idx_messages_txn_aborted` (partial, `created_at` of aborted rows) and
+  `idx_shadow_tracking_delivered` (partial, delivered outbox rows), so the retention
+  sweep's aborted-row cleanup and outbox reaping stop reading whole tables;
+- adds `idx_messages_txn_pending_producer` (partial, `producer_id, producer_epoch` of
+  pending rows), so ending a transaction reads only its producer's pending rows;
+- adds `idx_messages_timestamp` (partial, `topic_id, partition_id, timestamp_ms,
+  partition_offset` of non-aborted rows with a timestamp), so ListOffsets by timestamp and
+  MAX_TIMESTAMP stop reading whole partitions;
 - adds `pg_kafka_run_partition_maintenance()`, and revokes EXECUTE on it and on
   `pg_kafka_run_retention_sweep()` from PUBLIC (superusers only, as in a fresh install;
   ADR-001, "Concurrency with the worker and with manual maintenance");
@@ -114,9 +397,27 @@ EXTENSION pg_kafka` has run, without a restart.
   (`kafka.messages.created_at`, `kafka.transactions.started_at`,
   `kafka.shadow_tracking.forwarded_at`) to `TIMESTAMPTZ`, reading the stored values in
   the upgrading session's `TimeZone` (set it to the server's zone if the session's
-  differs). Converting `kafka.messages.created_at` rewrites the table, one more full
-  read and write under the same lock. Layouts older than these are not supported;
-- adds `kafka.producer_ids.last_epoch` (the epoch an InitProducerId retry may present).
+  differs). In a session `TimeZone` of a fixed zero UTC offset (`UTC`, `GMT`,
+  `Etc/UTC`), PostgreSQL changes these types without rewriting the tables (only an index
+  on a converted column is rebuilt: `idx_transactions_timeout` on
+  `kafka.transactions`); in any other zone each conversion rewrites its table, for
+  `kafka.messages.created_at` one more full read and write and three index rebuilds
+  under the same lock. Layouts older than these are not supported;
+- adds `kafka.producer_ids.last_epoch` (the epoch an InitProducerId retry may present);
+- adds indexes on the referencing columns of foreign keys whose parent rows are deleted
+  or updated: `idx_consumer_offsets_topic`, `idx_producer_sequences_topic`,
+  `idx_txn_pending_offsets_topic` and `idx_txn_partitions_topic` (`topic_id`, for the
+  cascade of DeleteTopics) and `idx_transactions_producer` (`kafka.transactions.producer_id`,
+  for the retention sweep's producer prune and the RV-13 producer-id reallocation);
+- adds `idx_producer_ids_last_active` (`last_active_at`, `producer_id`) and
+  `idx_transactions_terminal` (partial, `last_updated_at` of terminal transactions) for
+  the retention sweep's producer and transaction prunes (`last_updated_at` now changes
+  only with a transaction's state: the AddPartitionsToTxn and AddOffsetsToTxn of an
+  Ongoing transaction leave it, so their updates stay HOT);
+- drops `idx_consumer_offsets_group` (its column leads the primary key) and
+  `idx_consumer_offsets_timestamp` (read by no query): an offset commit changes no
+  indexed column any more, so it can be a HOT update instead of writing four index
+  entries.
 
 After the upgrade:
 

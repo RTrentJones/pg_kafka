@@ -50,7 +50,7 @@ use schema::{
     reapply_worker_role, refresh_schema_state, wait_for_schema, wait_for_schema_update,
     wait_for_schema_while_serving, SchemaState,
 };
-use txn::{apply_worker_lock_timeout, schema_lost};
+use txn::{apply_worker_lock_timeout, reload_config_files, schema_lost};
 
 /// How long the DB thread blocks waiting for a request before it checks signals and
 /// periodic work again.
@@ -75,13 +75,15 @@ pub extern "C-unwind" fn pg_kafka_listener_main(_arg: pg_sys::Datum) {
     // SPI needs the database where CREATE EXTENSION was run.
     BackgroundWorker::connect_worker_to_spi(Some(&config.database), None);
     if !wait_for_schema(&config.database) {
-        log!("Shutdown signal received while waiting for schema");
+        pg_log!("Shutdown signal received while waiting for schema");
         exit_for_restart();
     }
     // Drop from the bootstrap superuser to pg_kafka.run_as_role.
     crate::kafka::storage::postgres::apply_worker_role();
     // Bounded lock waits for every worker transaction.
     apply_worker_lock_timeout();
+    // A fresh snapshot per statement in every worker transaction.
+    txn::apply_worker_isolation();
 
     // Whether the schema is current (an older extension version is not served until
     // ALTER EXTENSION pg_kafka UPDATE; the main loop waits for it).
@@ -94,7 +96,7 @@ pub extern "C-unwind" fn pg_kafka_listener_main(_arg: pg_sys::Datum) {
         run_partition_maintenance();
     }
 
-    log!(
+    pg_log!(
         "pg_kafka background worker started (port: {}, host: {}, database: {})",
         config.port,
         config.host,
@@ -107,7 +109,7 @@ pub extern "C-unwind" fn pg_kafka_listener_main(_arg: pg_sys::Datum) {
     // pg_kafka.additional_listeners, TLS files, SASL mechanisms) is read once here; a
     // bad setting or unreadable file stops the worker with a clear error.
     let security = resolve_security(&config)
-        .unwrap_or_else(|e| pgrx::error!("pg_kafka listener security: {}", e));
+        .unwrap_or_else(|e| crate::pg_error!("pg_kafka listener security: {}", e));
     let network = network::start(&security, Arc::clone(&runtime_context), &shadow_store);
     stop_network_thread_on_exit(network.shutdown_tx.clone());
 
@@ -138,6 +140,7 @@ pub extern "C-unwind" fn pg_kafka_listener_main(_arg: pg_sys::Datum) {
         env: &env,
         schema,
         sighup_pending: false,
+        config_files_unread: false,
         config_reload: Periodic::new(config_reload_interval()),
         last_outbox_tick: Instant::now(),
         member_timeouts: Periodic::new(MEMBER_TIMEOUT_CHECK_INTERVAL),
@@ -155,7 +158,7 @@ fn new_shadow_store(config: &Config) -> ShadowStore<PostgresStore> {
     let shadow_store = ShadowStore::new(PostgresStore::new());
     shadow_store.set_license_key(&config.shadow_license_key);
     if config.shadow_mode_enabled {
-        log!(
+        pg_log!(
             "Shadow mode enabled, configured to forward to: {}",
             config.shadow_bootstrap_servers
         );
@@ -194,6 +197,9 @@ struct MainLoop<'a> {
     schema: SchemaState,
     /// A SIGHUP arrived: reload the configuration on this iteration.
     sighup_pending: bool,
+    /// The last re-read of the configuration files failed: the next reload (the next
+    /// SIGHUP, or the periodic one) re-reads them again.
+    config_files_unread: bool,
     config_reload: Periodic,
     /// SH-9: when the shadow outbox last ticked. Its poll interval and the back-off
     /// after failed ticks live in the ShadowStore (`outbox_tick_due`).
@@ -251,7 +257,7 @@ impl MainLoop<'_> {
     /// from starting.
     fn exit_if_stopping(&self) {
         if sigterm_received() {
-            log!("pg_kafka background worker shutting down");
+            pg_log!("pg_kafka background worker shutting down");
             shutdown_and_exit(
                 &self.network.shutdown_tx,
                 &self.network.handle,
@@ -271,6 +277,10 @@ impl MainLoop<'_> {
             return;
         }
         reapply_worker_role();
+        // The old outbox is gone and a re-created one reuses its row keys.
+        self.env.shadow_store.forget_dropped_schema();
+        // The re-created broker tables are empty: the next flush writes every API.
+        self.metrics_flusher.forget_published();
         self.schema = SchemaState::default();
         refresh_schema_state(&mut self.schema);
         self.resume_on_current_schema();
@@ -302,23 +312,36 @@ impl MainLoop<'_> {
         self.retention_sweep.ran();
     }
 
-    /// Reload the configuration: the GUCs (after a SIGHUP, from the configuration
-    /// files), the worker's lock timeout, the schema state (an ALTER EXTENSION
-    /// UPDATE), the RuntimeContext snapshot, and the shadow configuration. Postmaster
-    /// GUCs (port, host) still need a restart.
+    /// Reload the configuration: the GUCs (after a SIGHUP, or when the last re-read
+    /// failed, from the configuration files), the worker's lock timeout, the schema state
+    /// (an ALTER EXTENSION UPDATE), the RuntimeContext snapshot, and the shadow
+    /// configuration. Postmaster GUCs (port, host) still need a restart.
     fn reload_config(&mut self) {
         if self.sighup_pending {
             pg_log!(
                 "Immediate config reload triggered by SIGHUP (interval={}ms)",
                 crate::config::CONFIG_RELOAD_INTERVAL_MS.get()
             );
+        }
+        if self.sighup_pending || self.config_files_unread {
             self.sighup_pending = false;
             // A background worker sees ALTER SYSTEM changes only after it re-reads the
-            // configuration files itself.
-            // SAFETY: on the main thread, outside any transaction, as Postgres's own
-            // SIGHUP handling does.
-            unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
-            pg_log!("ProcessConfigFile called, GUCs reloaded from postgresql.auto.conf");
+            // configuration files itself. A failed re-read is retried by the next reload,
+            // the periodic one at the latest (`pg_kafka.config_reload_interval_ms`): the
+            // SIGHUP that asked for it has been consumed.
+            match reload_config_files() {
+                Ok(()) => {
+                    self.config_files_unread = false;
+                    pg_log!("ProcessConfigFile called, GUCs reloaded from postgresql.auto.conf");
+                }
+                Err(e) => {
+                    self.config_files_unread = true;
+                    pg_warning!(
+                        "pg_kafka: re-reading the configuration files failed ({e}); the next \
+                         reload (within pg_kafka.config_reload_interval_ms) retries"
+                    );
+                }
+            }
         }
         apply_worker_lock_timeout();
 
@@ -354,8 +377,8 @@ impl MainLoop<'_> {
     /// DR-12: the liveness lane is drained before the next main-lane request.
     /// Heartbeats are served from the in-memory coordinator in microseconds, and those
     /// that arrive while a main-lane batch runs are answered between its requests, so
-    /// a heartbeat waits behind at most one in-flight request (plus RECV_TIMEOUT when
-    /// idle), never behind the main queue. One liveness batch per iteration, not "until
+    /// a heartbeat waits behind at most one in-flight request, never behind the main
+    /// queue; one arriving while the worker waits wakes it. One liveness batch per iteration, not "until
     /// empty", so a flood of heartbeats cannot starve the main lane.
     fn serve_requests(&self) {
         let inbox = &self.network.inbox;
@@ -372,6 +395,15 @@ impl MainLoop<'_> {
         let wait = requested.map_or(RECV_TIMEOUT, |w| w.min(RECV_TIMEOUT));
         let received = crossbeam_channel::select! {
             recv(inbox.requests) -> r => r.map_err(|_| RecvTimeoutError::Disconnected),
+            // A Heartbeat arriving during the wait is served at once, not after the
+            // wait and the next iteration's liveness check (up to RECV_TIMEOUT late on
+            // an idle broker).
+            recv(inbox.liveness) -> h => {
+                if let Ok(first) = h {
+                    execute_batch(first, &inbox.liveness, None, self.env);
+                }
+                Err(RecvTimeoutError::Timeout)
+            },
             recv(inbox.credentials) -> c => {
                 if let Ok(first) = c {
                     serve_credential_requests(first, &inbox.credentials);
@@ -407,7 +439,7 @@ impl MainLoop<'_> {
             self.txn_timeouts.ran();
         }
         if self.retention_sweep.is_due() {
-            run_retention_sweep();
+            run_retention_sweep(self.env.notify_tx);
             self.retention_sweep.ran();
         }
         flush_broker_metrics(&mut self.metrics_flusher, &self.network.inbox);

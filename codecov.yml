@@ -48,6 +48,7 @@ ignore:
   - "src/bin/**"                      # pgrx embedding binary
   - "**/*_embed.rs"                   # pgrx generated files
   - "src/lib.rs"                      # _PG_init hook, #[pg_extern] SQL functions (pgrx macros, SPI)
+  - "vendor/**"                       # vendored kafka-protocol (third-party, generated messages)
 
   # SPI-dependent code (requires PostgreSQL, E2E tested)
   - "src/worker/mod.rs"               # BGWorker entry point and main loop (SPI)

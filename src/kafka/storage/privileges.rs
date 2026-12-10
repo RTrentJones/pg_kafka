@@ -38,8 +38,9 @@ pub const WORKER_TABLE_GRANTS: &[(&str, &[&str])] = &[
     ("kafka.topics", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
     ("kafka.messages", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
     // ADR-001: the retention sweep's row delete in the DEFAULT time partition (every
-    // other leaf is reached through kafka.messages).
-    ("kafka.messages_default", &["SELECT", "DELETE"]),
+    // other leaf is reached through kafka.messages), which locks its rows FOR UPDATE
+    // SKIP LOCKED first (that needs UPDATE).
+    ("kafka.messages_default", &["SELECT", "UPDATE", "DELETE"]),
     ("kafka.partition_offsets", &["SELECT", "INSERT", "UPDATE"]),
     (
         "kafka.consumer_offsets",
@@ -75,8 +76,17 @@ pub const WORKER_TABLE_GRANTS: &[(&str, &[&str])] = &[
         "kafka.producer_batches",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
     ),
-    ("kafka.txn_partitions", &["SELECT", "INSERT", "DELETE"]),
-    ("kafka.txn_groups", &["SELECT", "INSERT", "DELETE"]),
+    // UPDATE: the worker marks a txn_partitions row written on the transaction's first
+    // record to it, and the retention sweep locks a terminal transaction's rows of both
+    // FOR UPDATE SKIP LOCKED before its delete cascades to them.
+    (
+        "kafka.txn_partitions",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
+    (
+        "kafka.txn_groups",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
     // The unknown-user fake-credential secret (kafka/auth/credentials.rs).
     ("kafka.sasl_server_secret", &["SELECT"]),
 ];
@@ -392,9 +402,49 @@ mod tests {
         }
     }
 
+    /// Whether the SELECT that reads a table, whose text follows the table's name in
+    /// `rest`, ends with a locking clause that locks that table's rows: one at the same
+    /// parenthesis depth (subqueries skipped) before the SELECT ends (a closing
+    /// parenthesis or the end of the statement's string), naming no `OF` list or the
+    /// table's alias in it.
+    fn locks_rows_of(rest: &str) -> bool {
+        let alias: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+            .collect();
+        let mut depth = 0usize;
+        let mut level = String::new();
+        for c in rest.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => break,
+                ')' => depth -= 1,
+                '"' => break,
+                _ if depth == 0 => level.push(c),
+                _ => {}
+            }
+        }
+        let level = level.split_whitespace().collect::<Vec<_>>().join(" ");
+        [
+            "for update",
+            "for no key update",
+            "for share",
+            "for key share",
+        ]
+        .iter()
+        .filter_map(|clause| level.find(clause).map(|p| &level[p + clause.len()..]))
+        .any(|after| match after.strip_prefix(" of ") {
+            Some(list) => list.split([' ', ',']).next() == Some(alias.as_str()),
+            None => true,
+        })
+    }
+
     /// Every `kafka.<table>` the worker's SQL touches is granted the matching verb:
     /// INSERT INTO -> INSERT, UPDATE -> UPDATE, DELETE FROM -> DELETE, ON CONFLICT ...
-    /// DO UPDATE -> UPDATE on the insert target, and any reference -> SELECT.
+    /// DO UPDATE -> UPDATE on the insert target, a row lock (`SELECT ... FROM table ...
+    /// FOR UPDATE`, `FOR SHARE`, ...) -> UPDATE on the table it reads, and any reference
+    /// -> SELECT.
     #[test]
     fn worker_grants_cover_every_statement_it_issues() {
         let mut checked = 0;
@@ -462,6 +512,13 @@ mod tests {
                     granted(&table, "SELECT"),
                     "{file}: {table} is used but SELECT is not granted to {WORKER_ROLE}"
                 );
+                // A row lock (FOR UPDATE, FOR SHARE, ...) of the rows read needs UPDATE.
+                if before.ends_with("from") && locks_rows_of(&lower[i + name.len()..]) {
+                    assert!(
+                        granted(&table, "UPDATE"),
+                        "{file}: a row lock on {table} needs UPDATE"
+                    );
+                }
                 if verb == Some("INSERT") {
                     let stmt_end = lower[i..].find("\",").map_or(lower.len(), |p| i + p);
                     if lower[i..stmt_end].contains("do update") {
@@ -527,7 +584,7 @@ mod tests {
             "kafka.ensure_message_partitions(int, int)",
             "kafka.drop_message_partition(regclass, int[])",
             "kafka.try_maintenance_lock()",
-            "kafka.lock_message_tables()",
+            "kafka.lock_message_tables(regclass)",
         ] {
             assert!(
                 bootstrap.contains(&format!("revoke execute on function {f} from public;")),

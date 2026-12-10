@@ -19,6 +19,7 @@ use super::{ApiEnv, ApiSchema, Call, KafkaApi, Rejection, RequestHeader, TopicPa
 use crate::kafka::dispatch::RequestOutcome;
 use crate::kafka::handlers;
 use crate::kafka::messages::AlterConfigsResources;
+use crate::kafka::notifications::{send_best_effort, InternalNotification};
 
 /// Requested `(resource_type, resource_name)` pairs, the echo of the config APIs.
 pub type ConfigResources = Vec<(i8, String)>;
@@ -115,8 +116,31 @@ impl KafkaApi for DeleteRecordsApi {
 
     fn handle(request: Self::Request, call: Call<Self>, env: &ApiEnv<'_>) -> RequestOutcome {
         call.run(request, |r, _| {
-            handlers::handle_delete_records(&env.ctx, r.topics)
+            handlers::handle_delete_records(&env.ctx, r.topics).map(|(response, moved)| {
+                emit_log_start_notifications(moved, env.notify_tx);
+                response
+            })
         })
+    }
+}
+
+/// Wake the long polls of every partition DeleteRecords moved the log start of: one fetching
+/// from below the new start is answered OFFSET_OUT_OF_RANGE now rather than at its deadline.
+/// A partition whose start stayed is not named: nothing a Fetch of it reads changed, and a
+/// wake-up would only make each of its long polls re-read every partition it watches. One
+/// notification per moved partition, at most one per distinct partition of the request.
+fn emit_log_start_notifications(
+    moved: handlers::LogStartsMoved,
+    notify_tx: &crossbeam_channel::Sender<InternalNotification>,
+) {
+    for (topic_name, partition_id) in moved {
+        send_best_effort(
+            notify_tx,
+            InternalNotification::LogStartMoved {
+                topic_name,
+                partition_id,
+            },
+        );
     }
 }
 
@@ -291,5 +315,33 @@ impl KafkaApi for IncrementalAlterConfigsApi {
         call.run(request, |r, _| {
             handlers::handle_incremental_alter_configs(&env.ctx, r.resources, r.validate_only)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One LogStartMoved per partition the handler found moved, and nothing else.
+    #[test]
+    fn only_moved_partitions_notify() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        emit_log_start_notifications(vec![("t".to_string(), 0), ("t".to_string(), 2)], &tx);
+        let named: Vec<(String, i32)> = rx
+            .try_iter()
+            .map(|n| match n {
+                InternalNotification::LogStartMoved {
+                    topic_name,
+                    partition_id,
+                } => (topic_name, partition_id),
+                other => panic!("unexpected notification {other:?}"),
+            })
+            .collect();
+        assert_eq!(named, [("t".to_string(), 0), ("t".to_string(), 2)]);
+        emit_log_start_notifications(Vec::new(), &tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "no moved partition, no notification"
+        );
     }
 }

@@ -3,6 +3,7 @@
 use crate::kafka::constants::{ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION};
 use crate::kafka::error::KafkaError;
 use crate::kafka::storage::{TopicStore, TransactionState, TransactionStore};
+use kafka_protocol::protocol::StrBytes;
 use std::collections::{HashMap, HashSet};
 
 /// Result of resolving a topic name to its ID
@@ -117,23 +118,98 @@ pub fn merge_by_partition<P>(
     merged
 }
 
+/// Longest topic name Kafka accepts, in UTF-16 code units (Java's `String.length()`).
+const MAX_TOPIC_NAME_LENGTH: usize = 249;
+
+/// Why Kafka refuses a topic name ([`invalid_topic_name`]), in the order `Topic.validate`
+/// checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidTopicName {
+    Empty,
+    Dot,
+    DotDot,
+    TooLong,
+    IllegalCharacters,
+}
+
+/// Why `name` is not a topic name Kafka 3.7 accepts (`Topic.validate`), if it is not: empty,
+/// "." or "..", longer than 249 characters (counted as Java counts them, in UTF-16 code
+/// units), or a character outside `[a-zA-Z0-9._-]`, checked in that order.
+pub fn invalid_topic_name(name: &str) -> Option<InvalidTopicName> {
+    if name.is_empty() {
+        return Some(InvalidTopicName::Empty);
+    }
+    if name == "." {
+        return Some(InvalidTopicName::Dot);
+    }
+    if name == ".." {
+        return Some(InvalidTopicName::DotDot);
+    }
+    // At most 249 bytes is at most 249 UTF-16 units; only a longer name needs counting.
+    if name.len() > MAX_TOPIC_NAME_LENGTH
+        && name.encode_utf16().nth(MAX_TOPIC_NAME_LENGTH).is_some()
+    {
+        return Some(InvalidTopicName::TooLong);
+    }
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-';
+    (!name.chars().all(allowed)).then_some(InvalidTopicName::IllegalCharacters)
+}
+
 /// Validate a topic name against Kafka's rules (mirrors `Topic.validate` in Apache Kafka):
 /// non-empty, not "." or "..", at most 249 characters, and only `[a-zA-Z0-9._-]`.
 pub fn validate_topic_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() {
-        return Err("Topic name cannot be empty");
+    match invalid_topic_name(name) {
+        None => Ok(()),
+        Some(InvalidTopicName::Empty) => Err("Topic name cannot be empty"),
+        Some(InvalidTopicName::Dot | InvalidTopicName::DotDot) => {
+            Err("Topic name cannot be \".\" or \"..\"")
+        }
+        Some(InvalidTopicName::TooLong) => Err("Topic name cannot be longer than 249 characters"),
+        Some(InvalidTopicName::IllegalCharacters) => {
+            Err("Topic name may only contain ASCII alphanumerics, '.', '_', and '-'")
+        }
     }
-    if name == "." || name == ".." {
-        return Err("Topic name cannot be \".\" or \"..\"");
+}
+
+/// The message Kafka 3.7's `Topic.validate` refuses `name` with
+/// (`InvalidTopicException`, which DescribeConfigs and IncrementalAlterConfigs answer as
+/// INVALID_TOPIC_EXCEPTION), or `None` for a valid name. Kafka quotes the name whole; a
+/// message that would then be longer than a protocol string may be is cut by
+/// [`bounded_message`].
+pub fn invalid_topic_message(name: &str) -> Option<String> {
+    let detail = match invalid_topic_name(name)? {
+        InvalidTopicName::Empty => "the empty string is not allowed".to_string(),
+        InvalidTopicName::Dot => "'.' is not allowed".to_string(),
+        InvalidTopicName::DotDot => "'..' is not allowed".to_string(),
+        InvalidTopicName::TooLong => format!(
+            "the length of '{name}' is longer than the max allowed length {MAX_TOPIC_NAME_LENGTH}"
+        ),
+        InvalidTopicName::IllegalCharacters => format!(
+            "'{name}' contains one or more characters other than ASCII alphanumerics, '.', '_' and '-'"
+        ),
+    };
+    Some(format!("Topic name is invalid: {detail}"))
+}
+
+/// What a message ends with when [`bounded_message`] cuts it.
+const CUT_MARKER: &str = "...";
+
+/// `message` as a response's error message: unchanged when it fits a protocol string
+/// (32,767 bytes), else cut at a character boundary to end in "..." within that length. A
+/// message quoting a client's strings (topic or config names of up to 32,767 bytes each)
+/// can be longer, and a non-flexible response could not encode it (the connection would
+/// close) nor the Java client read it.
+pub fn bounded_message(mut message: String) -> StrBytes {
+    let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+    if message.len() > max {
+        let mut end = max - CUT_MARKER.len();
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str(CUT_MARKER);
     }
-    if name.len() > 249 {
-        return Err("Topic name cannot be longer than 249 characters");
-    }
-    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-';
-    if !name.chars().all(allowed) {
-        return Err("Topic name may only contain ASCII alphanumerics, '.', '_', and '-'");
-    }
-    Ok(())
+    StrBytes::from_string(message)
 }
 
 /// `get_or_create_topic` for the auto-create paths (Metadata, Produce,
@@ -156,7 +232,8 @@ pub fn get_or_create_valid_topic<S: TopicStore + ?Sized>(
             }),
         };
     }
-    // Never auto-create above pg_kafka.max_partitions_per_topic.
+    // Never auto-create above pg_kafka.max_partitions_per_topic; the store refuses with
+    // PolicyViolation a topic that would take all topics above pg_kafka.max_total_partitions.
     store.get_or_create_topic(
         topic_name,
         crate::kafka::limits::auto_create_partitions(default_partitions),
@@ -197,6 +274,87 @@ pub(super) fn validate_ongoing_transaction(
 mod tests {
     use super::*;
     use crate::testing::mocks::MockKafkaStore;
+
+    // ========== Topic name validation and bounded messages ==========
+
+    /// Kafka 3.7's `Topic.validate` messages, quoting the name whole.
+    #[test]
+    fn test_invalid_topic_message_matches_kafka() {
+        let invalid = |detail: &str| Some(format!("Topic name is invalid: {detail}"));
+        assert_eq!(invalid_topic_message("ok.name_1-x"), None);
+        assert_eq!(invalid_topic_message(&"x".repeat(249)), None);
+        assert_eq!(
+            invalid_topic_message(""),
+            invalid("the empty string is not allowed")
+        );
+        assert_eq!(invalid_topic_message("."), invalid("'.' is not allowed"));
+        assert_eq!(invalid_topic_message(".."), invalid("'..' is not allowed"));
+        let long = "x".repeat(250);
+        assert_eq!(
+            invalid_topic_message(&long),
+            invalid(&format!(
+                "the length of '{long}' is longer than the max allowed length 249"
+            ))
+        );
+        assert_eq!(
+            invalid_topic_message("a b"),
+            invalid(
+                "'a b' contains one or more characters other than ASCII alphanumerics, \
+                 '.', '_' and '-'"
+            )
+        );
+    }
+
+    /// Java counts a name's length in UTF-16 units: 200 two-byte characters are 400 bytes
+    /// but 200 units, so Kafka refuses them for their characters, not their length; a
+    /// character outside the BMP counts two units.
+    #[test]
+    fn test_topic_name_length_counts_utf16_units() {
+        assert_eq!(
+            invalid_topic_name(&"é".repeat(200)),
+            Some(InvalidTopicName::IllegalCharacters)
+        );
+        assert_eq!(
+            invalid_topic_name(&"é".repeat(250)),
+            Some(InvalidTopicName::TooLong)
+        );
+        assert_eq!(
+            invalid_topic_name(&"\u{1F600}".repeat(125)),
+            Some(InvalidTopicName::TooLong)
+        );
+        assert_eq!(
+            invalid_topic_name(&"\u{1F600}".repeat(124)),
+            Some(InvalidTopicName::IllegalCharacters)
+        );
+        assert_eq!(
+            invalid_topic_name(&"a".repeat(250)),
+            Some(InvalidTopicName::TooLong)
+        );
+        assert!(validate_topic_name(&"é".repeat(200)).is_err());
+    }
+
+    /// A message that fits a protocol string is kept; a longer one is cut at a character
+    /// boundary and ends in "..." within 32,767 bytes.
+    #[test]
+    fn test_bounded_message() {
+        let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+        let fits = "m".repeat(max);
+        assert_eq!(bounded_message(fits.clone()).as_str(), fits);
+        let cut = bounded_message("m".repeat(max + 1));
+        assert_eq!(cut.len(), max);
+        assert!(cut.ends_with("..."));
+        assert!(cut.starts_with("mmm"));
+        // Three-byte characters: the cut falls inside one and backs off to its start.
+        let cut = bounded_message("€".repeat(max));
+        assert!(cut.len() <= max && cut.len() > max - 6, "{}", cut.len());
+        assert!(cut.ends_with("€..."));
+        // The longest name quoted in a Topic.validate message is cut, not refused.
+        let message = invalid_topic_message(&"a".repeat(max)).unwrap();
+        assert!(message.len() > max);
+        let cut = bounded_message(message);
+        assert_eq!(cut.len(), max);
+        assert!(cut.starts_with("Topic name is invalid: the length of 'aaa"));
+    }
 
     // ========== TopicResolution Enum Tests ==========
 

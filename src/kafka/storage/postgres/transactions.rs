@@ -6,7 +6,7 @@ use super::producers::{bump_producer_epoch, insert_producer_id, reset_producer_s
 use super::{internal, internal_unless, is_txn_error, PostgresStore};
 use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::messages::Record;
-use crate::kafka::storage::TransactionState;
+use crate::kafka::storage::{TransactionState, TxnPartitions};
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiError};
 
@@ -373,6 +373,13 @@ impl PostgresStore {
     /// same producer, in one compare-and-swap UPDATE (no check-then-act race). The
     /// timeout clock (`started_at`) starts when the transaction does, as Kafka's
     /// txnStartTimestamp does on Empty/Complete* -> Ongoing; continuing keeps it.
+    ///
+    /// Continuing (every AddPartitionsToTxn and AddOffsetsToTxn of the transaction)
+    /// changes no column at all, `last_updated_at` included: it is a key of
+    /// idx_transactions_terminal, and an UPDATE that changes any indexed column (or
+    /// partial-index predicate column) is never HOT, so it would write a new entry in
+    /// every index of kafka.transactions each time. `last_updated_at` is read only for
+    /// terminal rows (the retention sweep's prune), whose own transitions set it.
     pub(super) fn begin_or_continue_transaction(
         transactional_id: &str,
         producer_id: i64,
@@ -390,7 +397,9 @@ impl PostgresStore {
                      started_at = CASE WHEN state = 'Ongoing'
                                        THEN COALESCE(started_at, NOW())
                                        ELSE NOW() END,
-                     last_updated_at = NOW()
+                     last_updated_at = CASE WHEN state = 'Ongoing'
+                                            THEN last_updated_at
+                                            ELSE NOW() END
                  WHERE transactional_id = $1
                    AND producer_id = $2
                    AND producer_epoch = $3
@@ -448,7 +457,7 @@ impl PostgresStore {
             "PostgresStore::insert_transactional_records: {} records for topic_id={topic_id}, partition_id={partition_id}, producer_id={producer_id}",
             records.len()
         );
-        Self::insert_records_inner(
+        let base_offset = Self::insert_records_inner(
             topic_id,
             partition_id,
             records,
@@ -456,7 +465,48 @@ impl PostgresStore {
                 producer_id,
                 producer_epoch,
             }),
-        )
+        )?;
+        Self::mark_txn_partition_written(topic_id, partition_id, producer_id, producer_epoch)?;
+        Ok(base_offset)
+    }
+
+    /// Flag the partition of the producer's Ongoing transaction as written
+    /// (`kafka.txn_partitions.written`), so its end wakes that partition's read_committed
+    /// long polls ([`Self::transaction_partitions`]). Per transactional batch: a probe of
+    /// `idx_transactions_ongoing_producer` and one of the registry's primary key; the row is
+    /// updated only by the first batch to the partition (`NOT r.written`), so later batches
+    /// write nothing.
+    ///
+    /// Lock waits: the UPDATE locks the registry row only when it changes it, the first
+    /// time. Only the worker writes the registry rows of an Ongoing transaction (one DB
+    /// thread, and this batch's own transaction added the row or found it added); the
+    /// on-demand retention sweep deletes only registry rows of terminal transactions, and an
+    /// operator's open transaction is the only other holder, bounded by
+    /// `pg_kafka.worker_lock_timeout_ms` like every worker statement.
+    fn mark_txn_partition_written(
+        topic_id: i32,
+        partition_id: i32,
+        producer_id: i64,
+        producer_epoch: i16,
+    ) -> Result<()> {
+        Spi::connect_mut(|client| {
+            client.update(
+                "UPDATE kafka.txn_partitions r SET written = true
+                 FROM kafka.transactions t
+                 WHERE t.producer_id = $1 AND t.producer_epoch = $2 AND t.state = 'Ongoing'
+                   AND r.transactional_id = t.transactional_id
+                   AND r.topic_id = $3 AND r.partition_id = $4 AND NOT r.written",
+                None,
+                &[
+                    producer_id.into(),
+                    producer_epoch.into(),
+                    topic_id.into(),
+                    partition_id.into(),
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(internal("mark_txn_partition_written"))
     }
 
     pub(super) fn store_txn_pending_offset(
@@ -539,6 +589,42 @@ impl PostgresStore {
             Ok(TransactionState::parse(&state))
         })
         .map_err(internal("get_transaction_state"))
+    }
+
+    /// See [`crate::kafka::storage::TransactionStore::transaction_partitions`]: the
+    /// partitions the transaction wrote a record to (`written`); one it only added changes
+    /// nothing a read_committed Fetch reads there. The rows come in primary-key order (topic
+    /// id, then partition), so each topic's partitions are consecutive and its name is kept
+    /// once; no row lock is taken.
+    pub(super) fn transaction_partitions(transactional_id: &str) -> Result<TxnPartitions> {
+        Spi::connect(|client| {
+            let table = client.select(
+                "SELECT r.topic_id, t.name, r.partition_id
+                 FROM kafka.txn_partitions r
+                 JOIN kafka.topics t ON t.id = r.topic_id
+                 WHERE r.transactional_id = $1 AND r.written
+                 ORDER BY r.topic_id, r.partition_id",
+                None,
+                &[transactional_id.into()],
+            )?;
+            let mut partitions: TxnPartitions = Vec::new();
+            let mut last_topic = None;
+            for row in table {
+                // NOT NULL columns of rows that exist: the fallbacks are unreachable.
+                let topic_id: i32 = row.get_by_name("topic_id")?.unwrap_or(0);
+                let partition_id: i32 = row.get_by_name("partition_id")?.unwrap_or(0);
+                if last_topic != Some(topic_id) {
+                    let name: String = row.get_by_name("name")?.unwrap_or_default();
+                    partitions.push((name, Vec::new()));
+                    last_topic = Some(topic_id);
+                }
+                if let Some((_, ids)) = partitions.last_mut() {
+                    ids.push(partition_id);
+                }
+            }
+            Ok(partitions)
+        })
+        .map_err(internal("transaction_partitions"))
     }
 }
 
