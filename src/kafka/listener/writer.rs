@@ -327,7 +327,7 @@ fn rewrite_advertised(response: &mut KafkaResponse, host: &str, port: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kafka::listener::response_budget::ReplyCharge;
+    use crate::kafka::listener::response_budget::{ReplyCharge, ResponseCharge};
     use kafka_protocol::messages::HeartbeatResponse;
     use std::pin::Pin;
     use std::sync::Mutex;
@@ -370,7 +370,7 @@ mod tests {
                 self.seen
                     .lock()
                     .unwrap()
-                    .push(charge.as_ref().is_some_and(|c| c.is_alone()));
+                    .push(charge.as_ref().is_some_and(ResponseCharge::is_alone));
                 drop((charge, reply));
             }
             Poll::Ready(Ok(()))
