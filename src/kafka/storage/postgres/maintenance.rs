@@ -1850,15 +1850,17 @@ fn held_children_ctes(
 /// child tables of `children` this schema has. `$1`: the retention window in seconds,
 /// `$2`: the row cap, `$3`: the id byte cap.
 ///
-/// `due` reads up to `$2` due rows through idx_transactions_terminal without locking
-/// them, with the running total of their ids' lengths (`octet_length` reads a stored
-/// id's length from its header: a long id is not decompressed or fetched); the
-/// candidates are the first of them whose ids before them total under `$3` (at least
-/// one), locked through their row addresses with the due conditions re-checked. From
-/// there it is set-based ([`held_children_ctes`]): the candidates' ids are copied into
-/// arrays, probed through the children's primary keys and compared by hashed set
-/// operations, so the statement's time and memory are linear in its ids' bytes (at most
-/// `$3` plus one id, in a few copies) and child rows, whatever the ids' number or length.
+/// `locked` takes up to `$2` due rows through idx_transactions_terminal, locked without
+/// waiting, as dcf034f's prune did, keeping their ids as stored (a long id is not
+/// decompressed or fetched); the candidates are the first of them whose ids before them
+/// total under `$3` bytes (at least one), by a window over their lengths (`octet_length`
+/// reads a stored id's length from its header). A locked row past the cap stays locked
+/// to the end of the pass and the pass's next batch takes it again (its own locks are
+/// not skipped). From there it is set-based ([`held_children_ctes`]): the candidates'
+/// ids are copied into arrays, probed through the children's primary keys and compared
+/// by hashed set operations, so the statement's time and memory are linear in its ids'
+/// bytes (at most `$3` plus one id, in a few copies, and the locked rows as stored) and
+/// child rows, whatever the ids' number or length.
 fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
     let held = held_children_ctes(
         children,
@@ -1867,26 +1869,21 @@ fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
         "ARRAY(SELECT c.transactional_id FROM candidates c)",
     );
     format!(
-        "WITH due AS MATERIALIZED (
-             SELECT t.ctid AS tid,
-                    sum(octet_length(t.transactional_id)) OVER (ROWS UNBOUNDED PRECEDING)
-                    - octet_length(t.transactional_id) AS bytes_before
-             FROM kafka.transactions t
+        "WITH locked AS MATERIALIZED (
+             SELECT t.transactional_id FROM kafka.transactions t
              WHERE t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')
                AND t.last_updated_at < NOW() - ($1 || ' seconds')::interval
              LIMIT $2
-         ),
-         picked AS MATERIALIZED (
-             SELECT d.tid FROM due d WHERE d.bytes_before < $3
-         ),
-         -- Locked without waiting, the due conditions re-checked on a row updated since
-         -- the snapshot (a revived transaction is not taken).
-         candidates AS MATERIALIZED (
-             SELECT t.transactional_id FROM kafka.transactions t
-             WHERE t.ctid = ANY (ARRAY(SELECT p.tid FROM picked p))
-               AND t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')
-               AND t.last_updated_at < NOW() - ($1 || ' seconds')::interval
              FOR UPDATE SKIP LOCKED
+         ),
+         -- The first of them whose ids before them total under $3 bytes (at least one).
+         candidates AS MATERIALIZED (
+             SELECT s.transactional_id FROM (
+                 SELECT l.transactional_id,
+                        sum(octet_length(l.transactional_id)) OVER (ROWS UNBOUNDED PRECEDING)
+                        - octet_length(l.transactional_id) AS bytes_before
+                 FROM locked l) s
+             WHERE s.bytes_before < $3
          ),
          -- The children of the candidates, locked without waiting: a row another
          -- transaction holds is left out of the lock but not of the plain read, which
@@ -1900,9 +1897,9 @@ fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
              RETURNING 1
          )
          SELECT (SELECT count(*) FROM doomed)::bigint AS deleted,
-                (SELECT count(*) FROM candidates)::bigint AS locked,
-                (SELECT count(*) FROM due)::bigint AS examined,
-                (SELECT count(*) FROM picked)::bigint AS picked"
+                (SELECT count(*) FROM locked)::bigint AS locked,
+                (SELECT count(*) FROM locked)::bigint AS examined,
+                (SELECT count(*) FROM candidates)::bigint AS picked"
     )
 }
 
@@ -1926,9 +1923,9 @@ fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
 /// compared with hashed set operations ([`held_children_ctes`]): time and memory linear
 /// in the batch's id bytes plus its child rows, which the cascade deletes anyway (a
 /// transaction's partitions and pending offsets are bounded by the partition cap, its
-/// groups by the request sizes that added them). Rows read before the byte cap is
-/// reached are read again by the next batch, at most the row cap's worth, without their
-/// ids. Without the byte cap one statement copied each of 10,000 ids of 32 KB into seven
+/// groups by the request sizes that added them). Rows locked past the byte cap
+/// are taken again by the next batch, at most the row cap's worth, without decompressing
+/// their ids. Without the byte cap one statement copied each of 10,000 ids of 32 KB into seven
 /// arrays and hashed set operations: 1.6 GB and 13 s on the DB thread. (A probe per
 /// candidate instead of the arrays was tried and is slower for short ids: on a child
 /// table of a page or so the planner scans the page once per candidate, 10,000 times a
@@ -2384,38 +2381,31 @@ mod tests {
         }
     }
 
-    /// A transactional id is client-chosen and up to 32,767 bytes: the batch is capped
-    /// at `$3` bytes of ids, counted from their stored lengths before any id is read,
-    /// and the candidates are locked by address with the due conditions re-checked.
-    /// From there the prune is set-based, like the producer prune.
+    /// A transactional id is client-chosen and up to 32,767 bytes: the batch locks its
+    /// due rows as before, then keeps those within `$3` bytes of ids, counted from their
+    /// stored lengths. From there the prune is set-based, like the producer prune.
     #[test]
     fn terminal_prune_caps_its_batch_by_id_bytes() {
         let sql = terminal_txn_prune_sql(&all(&TXN_CHILDREN));
-        assert!(sql.contains("WHERE d.bytes_before < $3"), "{sql}");
-        let due = between(&sql, "due AS MATERIALIZED (", "picked AS");
+        let locked = between(&sql, "locked AS MATERIALIZED (", "),");
         assert!(
-            due.contains("sum(octet_length(t.transactional_id))")
-                && !due
-                    .replace("octet_length(t.transactional_id)", "")
-                    .contains("transactional_id"),
-            "the cap reads only the stored lengths: {due}"
+            locked.contains("LIMIT $2") && locked.contains("FOR UPDATE SKIP LOCKED"),
+            "{locked}"
         );
-        let candidates = between(
-            &sql,
-            "candidates AS MATERIALIZED (",
-            "FOR UPDATE SKIP LOCKED",
-        );
-        assert!(candidates.contains("WHERE t.ctid = ANY"), "{candidates}");
+        let candidates = between(&sql, "candidates AS MATERIALIZED (", "),");
         assert!(
-            candidates.contains("AND t.state IN ('CompleteCommit', 'CompleteAbort', 'Empty')")
-                && candidates.contains("AND t.last_updated_at < NOW()"),
-            "the lock re-checks the due conditions: {candidates}"
+            candidates.contains("sum(octet_length(l.transactional_id))")
+                && candidates.contains("FROM locked l")
+                && candidates.contains("WHERE s.bytes_before < $3"),
+            "the cap reads the stored lengths of the locked rows: {candidates}"
         );
         assert!(!sql.contains("LATERAL"), "no probe per candidate: {sql}");
         for c in &TXN_CHILDREN {
             let lock = between(&sql, &format!("{} AS", c.cte), "),");
             assert!(
-                lock.contains("WHERE transactional_id = ANY (ARRAY(SELECT c.transactional_id FROM candidates c))"),
+                lock.contains(
+                    "WHERE transactional_id = ANY (ARRAY(SELECT c.transactional_id FROM candidates c))"
+                ),
                 "{lock}"
             );
         }

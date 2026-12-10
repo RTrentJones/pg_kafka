@@ -154,7 +154,7 @@ later pass.
    terminal transactions (through a partial index on `last_updated_at` of the terminal rows;
    their first turn comes before the producer prune's, whose candidates they reference; a
    transactional id is client-chosen and up to 32,767 bytes, so a batch also stops at 1 MiB
-   of ids, counted from their stored lengths before any is read: its memory and time are
+   of ids, counted from their stored lengths: its memory and time are
    linear in that, whatever the ids' length. A probe per candidate and child table was
    slower for short ids, the planner scanning a small child table once per candidate) and
    stale producers (through an index on `(last_active_at, producer_id)`, resuming after the last
