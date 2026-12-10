@@ -493,15 +493,19 @@ impl GroupCoordinator {
             }
         }
 
+        // A new member's id, refused before anything is admitted when the client id would
+        // make it longer than a protocol string (no group is created and no Empty group is
+        // forgotten for it).
+        let known_id = params.member_id.clone();
+        let member_id = match &known_id {
+            Some(id) => id.clone(),
+            None => new_member_id(&params.client_id, params.group_instance_id.as_deref())?,
+        };
+
         match groups.get(group_id.as_str()) {
             Some(group) => Self::admit_member(group, params, limits.group_size)?,
             None => Self::admit_new_group(groups, params, limits.groups)?,
         }
-
-        let known_id = params.member_id.clone();
-        let member_id = known_id
-            .clone()
-            .unwrap_or_else(|| generate_member_id(&params.client_id));
         // Checked before the group is created, so a refused join leaves no group behind.
         Self::admit_memory(groups, params, &member_id, limits.memory)?;
 
@@ -1795,11 +1799,32 @@ fn inconsistent_protocol(group_id: &str) -> KafkaError {
     }
 }
 
-/// Generate a unique member ID for a consumer
-///
-/// Format: {client_id}-{uuid}
-fn generate_member_id(client_id: &str) -> String {
-    use uuid::Uuid;
-    let uuid = Uuid::new_v4();
-    format!("{client_id}-{uuid}")
+/// Length of what [`new_member_id`] adds to the client id: '-' and a hyphenated UUID.
+const MEMBER_ID_SUFFIX_BYTES: usize = 37;
+
+/// A new member's id as Kafka 3.7 names it (`GroupMetadata.generateMemberId`):
+/// `{group_instance_id}-{uuid}` for a member that sends a group instance id, else
+/// `{client_id}-{uuid}`; or UNKNOWN_SERVER_ERROR when that would be longer than a protocol
+/// string may be (32,767 bytes: a prefix over 32,730 bytes). Such an id could not be answered:
+/// JoinGroup v0-v5 and DescribeGroups v0-v4 cannot encode it (the connection would close) and
+/// the Java client cannot read it at any version. Kafka 3.7 answers that JoinGroup
+/// UNKNOWN_SERVER_ERROR with no member id and admits no one.
+fn new_member_id(client_id: &str, group_instance_id: Option<&str>) -> Result<String> {
+    let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+    let prefix = group_instance_id.unwrap_or(client_id);
+    if prefix.len() > max - MEMBER_ID_SUFFIX_BYTES {
+        return Err(KafkaError::Protocol {
+            code: crate::kafka::constants::ERROR_UNKNOWN_SERVER_ERROR,
+            message: format!(
+                "a member id made from a {}-byte {} would be longer than {max} bytes",
+                prefix.len(),
+                if group_instance_id.is_some() {
+                    "group instance id"
+                } else {
+                    "client id"
+                }
+            ),
+        });
+    }
+    Ok(format!("{prefix}-{}", uuid::Uuid::new_v4()))
 }

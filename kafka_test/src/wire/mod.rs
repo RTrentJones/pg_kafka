@@ -31,11 +31,21 @@ fn size_prefix(payload: &[u8]) -> i32 {
 
 /// `request` encoded at `version` with its header, size prefix included.
 pub fn request_frame<R: Request>(version: i16, correlation_id: i32, request: &R) -> Vec<u8> {
+    request_frame_as(CLIENT_ID, version, correlation_id, request)
+}
+
+/// [`request_frame`] with the header's client id `client_id`.
+pub fn request_frame_as<R: Request>(
+    client_id: &str,
+    version: i16,
+    correlation_id: i32,
+    request: &R,
+) -> Vec<u8> {
     let header = RequestHeader::default()
         .with_request_api_key(R::KEY)
         .with_request_api_version(version)
         .with_correlation_id(correlation_id)
-        .with_client_id(Some(StrBytes::from_static_str(CLIENT_ID)));
+        .with_client_id(Some(StrBytes::from_string(client_id.to_string())));
     let mut payload = BytesMut::new();
     header
         .encode(&mut payload, R::header_version(version))
