@@ -168,6 +168,10 @@ pub trait KafkaApi: ApiSchema {
     /// by the coordinator). Such an API writes nothing to the database, so its response goes
     /// straight to the client instead of through the worker's commit barrier (RB-1).
     const DEFERRED_REPLY: bool = false;
+    /// Whether the body of a request at a version outside `MIN_VERSION..=MAX_VERSION` is read
+    /// (to echo what it names in the UNSUPPORTED_VERSION response, or to refuse what Kafka
+    /// would refuse). ApiVersions is answered without reading it, as Kafka answers it.
+    const READS_UNSUPPORTED_BODY: bool = true;
 
     /// Turn the decoded wire request into the handler's input.
     fn decode(
@@ -303,8 +307,9 @@ pub enum Decoded {
 /// carrying an error code, with the request's correlation id:
 ///
 /// - a version outside `MIN_VERSION..=MAX_VERSION` gets UNSUPPORTED_VERSION in the
-///   requested version (ApiVersions: in v0 with the key list), echoing whatever the body
-///   told us when kafka-protocol can decode it at that version; a version kafka-protocol
+///   requested version, echoing whatever the body told us when kafka-protocol can decode it
+///   at that version (ApiVersions: in v0 with the key list, its body not read, as Kafka's
+///   `RequestContext.parseRequest` answers it); a version kafka-protocol
 ///   cannot encode a response in closes the connection (there is no format to answer in);
 /// - a body that does not decode (an error, or a decoder panic on a truncated body) gets
 ///   INVALID_REQUEST;
@@ -326,6 +331,10 @@ fn decode_api<A: KafkaApi>(
         ));
     };
 
+    let supported = (A::MIN_VERSION..=A::MAX_VERSION).contains(&version);
+    if !supported && !A::READS_UNSUPPORTED_BODY {
+        return reject_unsupported_version::<A>(None, version, reply);
+    }
     let parsed = decode_wire::<A>(buf, &header);
     // A decode the meter stopped (its body then looks truncated) or that holds more than
     // its limit is answered nothing: the caller decodes it again under a larger limit, or
@@ -334,7 +343,7 @@ fn decode_api<A: KafkaApi>(
         return Decoded::OverLimit;
     }
 
-    if !(A::MIN_VERSION..=A::MAX_VERSION).contains(&version) {
+    if !supported {
         return reject_unsupported_version::<A>(parsed.as_ref(), version, reply);
     }
 

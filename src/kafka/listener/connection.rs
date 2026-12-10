@@ -370,6 +370,8 @@ where
         // client had started.
         self.clock.restart_if_pending();
         let frame = self.next_frame().await?;
+        // Read now, however long it takes to decode (see `ResponseBudget::sending`).
+        self.budget.read(self.next_seq);
         self.activity.touch();
         debug!("Received frame of {} bytes", frame.len());
 

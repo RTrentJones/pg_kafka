@@ -328,6 +328,39 @@ fn unsupported_version_echoes_the_decoded_request() {
     }
 }
 
+/// KIP-511: ApiVersions above the versions served is answered UNSUPPORTED_VERSION in v0 with
+/// the key list without reading its body, as Kafka answers it: a v4 body holding a
+/// `client_software_name` longer than Kafka reads (which closes the connection at v3) or one
+/// that does not decode is answered all the same.
+#[test]
+fn unsupported_api_versions_is_answered_without_reading_its_body() {
+    use kafka_protocol::messages::ApiVersionsRequest;
+    let mut request = ApiVersionsRequest::default();
+    request.client_software_name = "x".repeat(40_000).into();
+    request.client_software_version = "1.0".into();
+    let mut garbage = frame(&ApiVersionsRequest::default(), 4, 5);
+    garbage.extend_from_slice(&[0xff; 3]);
+    for (what, buf) in [("long name", frame(&request, 4, 5)), ("garbage", garbage)] {
+        let (parsed, response) = parse(buf);
+        assert!(parsed.unwrap().is_none(), "{what}: answered, not closed");
+        let response = response.expect("UNSUPPORTED_VERSION response");
+        assert_eq!(
+            (response.correlation_id, response.api_version),
+            (5, 0),
+            "{what}"
+        );
+        match response.body {
+            ResponseBody::ApiVersions(r) => {
+                assert_eq!(r.error_code, ERROR_UNSUPPORTED_VERSION, "{what}");
+                assert!(!r.api_keys.is_empty(), "{what}: the key list");
+            }
+            other => panic!("expected ApiVersions, got {other:?}"),
+        }
+    }
+    // At a version served, the string is refused as Kafka's reader refuses it.
+    assert!(parse(frame(&request, 3, 5)).0.is_err());
+}
+
 #[test]
 fn unsupported_produce_version_with_acks_0_closes_the_connection() {
     // A client that expects no response cannot be told UNSUPPORTED_VERSION, and dropping

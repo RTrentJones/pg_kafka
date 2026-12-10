@@ -446,8 +446,8 @@ fn crc32c(data: &[u8]) -> u32 {
 /// reads each partition with the limit left, `max(0, limit - bytes read)` after it): the first
 /// partition of a known topic, in request order, is read with the negative limit, which
 /// `LogSegment.read` refuses when there is anything to read (UNKNOWN_SERVER_ERROR, no bounds,
-/// no records), and every later one with a limit of 0. A partition of an unknown topic is
-/// answered before the read and takes no turn.
+/// no records), and every later one with a limit of 0. A partition of an unknown topic, or one
+/// its topic does not have, is answered before the read and takes no turn.
 pub fn handle_fetch_with_max_bytes(
     ctx: &HandlerContext,
     topic_data: Vec<TopicFetchData>,
@@ -492,9 +492,14 @@ pub fn handle_fetch_with_max_bytes(
                 requested
                     .iter()
                     .map(|partition| {
+                        let read = topic.has(partition.partition_index);
                         let data = fetch_partition(store, topic, partition, settings, &mut budget);
-                        // Only the first partition read sees a negative limit.
-                        budget.remaining = budget.remaining.max(0);
+                        // Only the first partition read sees a negative limit. A partition the
+                        // topic does not have is answered before any read, as Kafka 3.7
+                        // answers it (its `erroneous` partitions), and takes no turn.
+                        if read {
+                            budget.remaining = budget.remaining.max(0);
+                        }
                         data
                     })
                     .collect()
@@ -524,6 +529,13 @@ pub fn handle_fetch_with_max_bytes(
 struct TopicPartitions {
     id: i32,
     partition_count: i32,
+}
+
+impl TopicPartitions {
+    /// Whether the topic has partition `partition`.
+    fn has(self, partition: i32) -> bool {
+        (0..self.partition_count).contains(&partition)
+    }
 }
 
 /// How a fetch request reads: its isolation level and the compression of the batches
@@ -557,7 +569,7 @@ fn fetch_partition(
     // A partition outside [0, partition_count) does not exist: report
     // UNKNOWN_TOPIC_OR_PARTITION instead of an empty success, which would leave the
     // consumer polling it forever.
-    if partition_id < 0 || partition_id >= topic.partition_count {
+    if !topic.has(partition_id) {
         return partition_error(partition_id, ERROR_UNKNOWN_TOPIC_OR_PARTITION);
     }
 
@@ -1690,6 +1702,52 @@ mod tests {
             (ERROR_NONE, 3)
         );
         assert_eq!(parts[1].error_code, ERROR_NONE);
+    }
+
+    /// A partition the topic does not have is answered before anything is read, as Kafka 3.7
+    /// moves it to its erroneous partitions: it takes no turn, so with a negative max_bytes
+    /// the first partition that exists is still read with the negative limit.
+    #[test]
+    fn an_unknown_partition_takes_no_turn_of_a_negative_max_bytes() {
+        for unknown in [2, -1] {
+            let mut mock = mock_with_two_partitions();
+            mock.expect_fetch_records_with_isolation()
+                .times(1)
+                .withf(|_, partition, _, limit, first, _| *partition == 1 && *limit == 0 && *first)
+                .returning(|_, _, _, _, _, _| Ok(vec![msg(0, 100)].into()));
+            let env = TestEnv::new();
+            let ctx = env.ctx(&mock);
+            let mut request = two_partition_request();
+            request[0].partitions.insert(
+                0,
+                PartitionFetchData {
+                    partition_index: unknown,
+                    fetch_offset: 0,
+                    partition_max_bytes: 1 << 20,
+                },
+            );
+            let response = handle_fetch_with_max_bytes(
+                &ctx,
+                request,
+                IsolationLevel::ReadUncommitted,
+                -1,
+                true,
+            )
+            .unwrap();
+            let codes: Vec<(i32, i16)> = response.responses[0]
+                .partitions
+                .iter()
+                .map(|p| (p.partition_index, p.error_code))
+                .collect();
+            assert_eq!(
+                codes,
+                vec![
+                    (unknown, ERROR_UNKNOWN_TOPIC_OR_PARTITION),
+                    (0, ERROR_UNKNOWN_SERVER_ERROR),
+                    (1, ERROR_NONE)
+                ]
+            );
+        }
     }
 
     #[test]

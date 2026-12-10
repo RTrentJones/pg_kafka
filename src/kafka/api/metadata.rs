@@ -41,6 +41,10 @@ impl ApiSchema for ApiVersionsApi {
 impl KafkaApi for ApiVersionsApi {
     type Request = ApiVersionsRequestData;
 
+    /// KIP-511: Kafka answers a version it does not serve without reading the body, which a
+    /// newer client may lay out differently (a string longer than an older reader takes, say).
+    const READS_UNSUPPORTED_BODY: bool = false;
+
     fn decode(
         _wire: ApiVersionsRequest,
         _header: &RequestHeader,
