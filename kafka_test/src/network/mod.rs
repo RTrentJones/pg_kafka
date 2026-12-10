@@ -201,6 +201,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         stalled_writers::test_clients_that_stop_reading_do_not_lock_out_others: sequential,
         decode_memory::test_requests_that_decode_to_many_times_their_frame_are_refused: sequential,
         long_strings::test_strings_longer_than_kafka_reads_close_the_connection: sequential,
+        long_strings::test_unsupported_api_versions_is_answered_without_reading_its_body: sequential,
         decode_work::test_refused_partitions_do_not_hold_the_io_threads: sequential,
         decode_work::test_refused_partitions_do_not_monopolize_the_decode_slots: sequential,
         decode_work::test_repeated_partition_entries_are_answered_once: sequential,

@@ -207,3 +207,56 @@ pub async fn test_strings_longer_than_kafka_reads_close_the_connection() -> Test
     println!("✅ Test PASSED\n");
     Ok(())
 }
+
+/// Kafka answers an ApiVersions request above the versions it serves without reading its
+/// body (`RequestContext.parseRequest`, KIP-511): UNSUPPORTED_VERSION in the v0 format with
+/// its key list, whatever the body holds. pg_kafka read the body first, so a v4 request with a
+/// 40,000-byte `client_software_name` closed the connection. Now it is answered as Kafka
+/// answers it and the connection stays open, while a v3 request with that name still closes
+/// the connection, as Kafka's reader refuses the string.
+pub async fn test_unsupported_api_versions_is_answered_without_reading_its_body() -> TestResult {
+    use crate::error_codes::UNSUPPORTED_VERSION;
+    use kafka_protocol::messages::ApiVersionsRequest;
+    println!("=== Test: Unsupported ApiVersions is answered without reading its body ===\n");
+    let request = ApiVersionsRequest::default()
+        .with_client_software_name(s(&"x".repeat(LONG)))
+        .with_client_software_version(s("1.0"));
+
+    let mut stream = TcpStream::connect(get_bootstrap_servers()).await?;
+    stream.set_nodelay(true)?;
+    stream.write_all(&request_frame(4, 7, &request)).await?;
+    let frame = read_frame_within(&mut stream, Duration::from_secs(10))
+        .await?
+        .ok_or("ApiVersions v4 with a long client_software_name closed the connection")?;
+    let (correlation_id, response) = crate::wire::decode_response::<ApiVersionsRequest>(0, &frame)?;
+    println!(
+        "   v4: answered {} in the v0 format, {} keys",
+        response.error_code,
+        response.api_keys.len()
+    );
+    assert_eq!(correlation_id, 7);
+    assert_eq!(response.error_code, UNSUPPORTED_VERSION);
+    assert!(
+        response
+            .api_keys
+            .iter()
+            .any(|k| k.api_key == 18 && k.max_version == 3),
+        "the key list: {:?}",
+        response.api_keys
+    );
+    // The connection stays open: the client retries with a version it lists.
+    let mut wire_request = ApiVersionsRequest::default();
+    wire_request.client_software_name = s("retry");
+    wire_request.client_software_version = s("1.0");
+    send(&mut stream, 3, 8, &wire_request).await?;
+    let retried = tokio::time::timeout(
+        Duration::from_secs(10),
+        recv::<ApiVersionsRequest>(&mut stream, 3, 8),
+    )
+    .await??;
+    assert_eq!(retried.error_code, 0, "v3 after the v4 answer");
+
+    refused("ApiVersions v3", 3, &request).await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}

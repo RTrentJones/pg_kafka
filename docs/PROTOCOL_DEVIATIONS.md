@@ -960,6 +960,7 @@ one and on every requested topic/partition/group/resource it echoes:
 | Failure | Error code | Echoed entries |
 |---------|------------|----------------|
 | Version above the advertised range (kafka-protocol can encode it) | UNSUPPORTED_VERSION (35), in the requested version | whatever the body decodes to at that version |
+| ApiVersions above the advertised range (KIP-511) | UNSUPPORTED_VERSION (35), in v0 with the key list; the body is not read, as Kafka 3.7's `RequestContext.parseRequest` answers it (so a newer client's body, even one with a string longer than 32,767 bytes, is answered) | none |
 | Body that does not decode (garbage, or truncated after the header) | INVALID_REQUEST (42) | none (nothing was decoded) |
 | A string field longer than 32,767 bytes | none: the connection closes, as in Kafka 3.7 | none |
 | Handler returns `Err`, or panics (a Postgres ERROR) | the error's code / UNKNOWN_SERVER_ERROR (-1) | every requested entry |
