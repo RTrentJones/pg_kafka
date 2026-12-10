@@ -14,23 +14,24 @@ const LONG_ID_TXNS: i64 = 10_000;
 /// compressible, so each row stores small but every copy of the id is 32 KB.
 const LONG_ID_BYTES: i32 = 32_700;
 /// What one sweep may take: the 1.5 s pass budget, one more statement per step (a batch
-/// of the prune is capped at 4 MiB of ids, 128 of these ids) and room for a loaded host. On
+/// of the prune is capped at 1 MiB of ids, 32 of these ids) and room for a loaded host. On
 /// dcf034f one sweep took 5 to 14 s, in one statement.
 const LONG_ID_SWEEP_LIMIT: Duration = Duration::from_secs(4);
-/// What pruning all of them may take, over as many sweeps as that needs (about 7 s in
-/// five sweeps here, the open transactions' partitions making each candidate's probe of
-/// kafka.txn_partitions compare up to a page of rows; 2.5 s in two sweeps without them).
-const LONG_ID_PRUNE_LIMIT: Duration = Duration::from_secs(20);
+/// What pruning all of them may take, over as many sweeps as that needs: a progress
+/// bound, linear in the ids' bytes (about 330 MB of them as compared; about 16 s in 11
+/// sweeps here). The per-sweep limit above is what keeps the DB thread free.
+const LONG_ID_PRUNE_LIMIT: Duration = Duration::from_secs(45);
 /// Open transactions with a kafka.txn_partitions row each, ids of the same length as the
-/// terminal ones': a child table of a page, which the planner may scan once per
-/// candidate instead of probing its index, every row compared in full (ids of one length
-/// differ only at their end).
+/// terminal ones': a child table of a page, which the planner may scan instead of
+/// probing its index, every row compared in full (ids of one length differ only at
+/// their end).
 const OPEN_LONG_ID_TXNS: i64 = 15;
 /// Sweeps the test runs at most.
-const MAX_SWEEPS: usize = 20;
+const MAX_SWEEPS: usize = 40;
 /// Growth of the sweeping backend's peak resident memory the sweeps may cause. The
-/// prune's own state is a few MB (a batch's candidates as stored and row addresses); on
-/// dcf034f it copied every id into seven arrays and hashed set operations: 1.6 to 2 GB.
+/// prune's own state is a batch's ids, at most 1 MiB, in a few copies (about +35 MB here);
+/// on dcf034f it copied 10,000 of these ids into seven arrays and hashed set operations:
+/// 1.6 to 2 GB.
 const LONG_ID_SWEEP_MAX_GROWTH_KB: i64 = 256 * 1024;
 
 /// The peak resident set (VmHWM, kB) of backend `pid`, read by the server from /proc

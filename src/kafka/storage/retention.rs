@@ -154,9 +154,10 @@ pub fn batch_was_full(deleted: u64, batch_size: i64) -> bool {
 /// Bytes of transactional ids one terminal-transaction prune batch takes at most (beyond
 /// its first candidate): the ids are client-chosen and up to 32,767 bytes, and the batch
 /// reads and compares each, so its rows alone ([`RETENTION_DELETE_BATCH`]) do not bound
-/// the statement. 4 MiB holds a full batch of ids up to 419 bytes (Kafka clients use
-/// short ones), and 128 ids of the maximum length.
-pub const TERMINAL_TXN_ID_BYTES_PER_BATCH: i64 = 4 * 1024 * 1024;
+/// the statement, which copies them into arrays and hashes them. 1 MiB holds a full
+/// batch of ids up to 104 bytes (Kafka clients use short ones), and 32 ids of the
+/// maximum length.
+pub const TERMINAL_TXN_ID_BYTES_PER_BATCH: i64 = 1024 * 1024;
 
 /// Whether a terminal-transaction prune batch leaves more due rows for the next batch of
 /// the pass: it read `examined` candidates (at most `batch_size`), took the first
