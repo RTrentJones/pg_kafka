@@ -220,11 +220,82 @@ fn stable_pair(c: &GroupCoordinator, group: &str) -> (String, String, i32) {
 // ----- basics -----
 
 #[test]
-fn test_generate_member_id() {
-    let member_id1 = generate_member_id("test-client");
-    let member_id2 = generate_member_id("test-client");
+fn test_new_member_id() {
+    let member_id1 = new_member_id("test-client", None).unwrap();
+    let member_id2 = new_member_id("test-client", None).unwrap();
     assert_ne!(member_id1, member_id2);
     assert!(member_id1.starts_with("test-client-"));
+    assert_eq!(
+        member_id1.len(),
+        "test-client".len() + MEMBER_ID_SUFFIX_BYTES
+    );
+    // A static member is named after its instance id, as in Kafka.
+    let static_id = new_member_id("test-client", Some("instance-1")).unwrap();
+    assert!(static_id.starts_with("instance-1-"), "{static_id}");
+}
+
+/// A member id is at most a protocol string's 32,767 bytes: the longest client id that fits
+/// makes one of exactly that length, and a byte more is refused UNKNOWN_SERVER_ERROR.
+#[test]
+fn test_new_member_id_fits_a_protocol_string() {
+    let max = usize::from(i16::MAX.unsigned_abs());
+    let fits = "c".repeat(max - MEMBER_ID_SUFFIX_BYTES);
+    let over = format!("{fits}c");
+    assert_eq!(new_member_id(&fits, None).unwrap().len(), max);
+    let e = new_member_id(&over, None).unwrap_err();
+    assert_eq!(
+        e.to_kafka_error_code(),
+        crate::kafka::constants::ERROR_UNKNOWN_SERVER_ERROR
+    );
+    assert!(
+        !e.is_server_error(),
+        "a client's own error, logged at DEBUG1"
+    );
+    // A static member's id is its instance id's length, whatever its client id's.
+    assert_eq!(new_member_id(&over, Some("i")).unwrap().len(), 1 + 37);
+    assert_eq!(new_member_id("c", Some(&fits)).unwrap().len(), max);
+    assert!(new_member_id("c", Some(&over)).is_err());
+}
+
+/// A JoinGroup whose client id would make the new member's id too long is refused before
+/// anything is admitted: no group is created (nor an Empty group forgotten to make room for
+/// it), and a known member of an existing group may still rejoin with that client id, its
+/// id being the one it presents.
+#[test]
+fn test_join_with_too_long_client_id_admits_no_one() {
+    let max = usize::from(i16::MAX.unsigned_abs());
+    let c = GroupCoordinator::new();
+    let mut p = params("long", None, &[("range", b"sub")]);
+    p.client_id = "c".repeat(max);
+    assert_eq!(
+        join_error_code(&join_with(&c, &p)),
+        crate::kafka::constants::ERROR_UNKNOWN_SERVER_ERROR
+    );
+    assert!(!c.has_group("long"));
+    assert_eq!(c.held_bytes(), 0);
+
+    // An existing group: refused the same way, and its member stays alone.
+    let member = joined(&join(&c, "g", None)).member_id;
+    p.group_id = "g".to_string();
+    assert_eq!(
+        join_error_code(&join_with(&c, &p)),
+        crate::kafka::constants::ERROR_UNKNOWN_SERVER_ERROR
+    );
+    assert_eq!(c.get_group_state("g").unwrap().members.len(), 1);
+
+    // A full coordinator forgets no Empty group for it.
+    c.set_limits(1, 1000);
+    p.group_id = "other".to_string();
+    assert_eq!(
+        join_error_code(&join_with(&c, &p)),
+        crate::kafka::constants::ERROR_UNKNOWN_SERVER_ERROR
+    );
+    assert!(c.has_group("g"));
+
+    // A known member rejoins under its own id whatever its client id.
+    let mut rejoin = params("g", Some(&member), &[("range", b"sub")]);
+    rejoin.client_id = "c".repeat(max);
+    assert_eq!(joined(&join_with(&c, &rejoin)).member_id, member);
 }
 
 #[test]
@@ -2633,20 +2704,26 @@ fn test_remove_group_looks_only_at_its_own_pending_answers() {
 }
 
 /// The smallest `pg_kafka.max_group_memory` admits a lone member of the largest protocol list
-/// a JoinGroup may carry with the longest strings a request field may hold (`i16::MAX` bytes:
-/// group id, client id and so the generated member id, host, protocol type, instance id).
-/// The worst list is one protocol whose name takes all of `MAX_MEMBER_PROTOCOL_BYTES`: a name
-/// counts twice in the member (its copy in the group's per-name counts) and once more as the
-/// group's protocol name. At the earlier 2 MB minimum such a member could never join, though
-/// the bound claimed it fits.
+/// a JoinGroup may carry with the longest strings a request may hold: `i16::MAX` bytes for the
+/// group id, client id, host, protocol type and member id (so an instance id 37 bytes shorter,
+/// as the member id is named after it, see `new_member_id`). A protocol name counts twice in the member (its copy in the group's
+/// per-name counts) and once more as the group's protocol name, so the costliest list on the
+/// wire is names of `i16::MAX` bytes filling `MAX_MEMBER_PROTOCOL_BYTES` (32 of them): about
+/// 2.4 MB counted. A single name of all of `MAX_MEMBER_PROTOCOL_BYTES`, which no request can
+/// carry (a string is at most `i16::MAX` bytes), would count about 3.4 MB and fits too. At the
+/// earlier 2 MB minimum the costliest member could never join, though the bound claimed it fits.
 #[test]
 fn test_the_smallest_memory_budget_admits_the_largest_member() {
     use crate::kafka::limits::{
         MAX_MEMBER_PROTOCOLS, MAX_MEMBER_PROTOCOL_BYTES, MIN_MAX_GROUP_MEMORY_KB,
     };
+    let max = usize::from(i16::MAX.unsigned_abs());
     let budget = usize::try_from(MIN_MAX_GROUP_MEMORY_KB).unwrap() * 1024;
-    let longest = |c: char| c.to_string().repeat(usize::from(i16::MAX.unsigned_abs()));
-    let one_name = vec![("n".repeat(MAX_MEMBER_PROTOCOL_BYTES), Vec::new())];
+    let longest = |c: char| c.to_string().repeat(max);
+    // Names of the longest a string may be, as many as fit the byte cap.
+    let wire_names: Vec<(String, Vec<u8>)> = (0..MAX_MEMBER_PROTOCOL_BYTES / max)
+        .map(|i| (format!("{i:02}{}", "w".repeat(max - 2)), Vec::new()))
+        .collect();
     let many_names: Vec<(String, Vec<u8>)> = (0..MAX_MEMBER_PROTOCOLS)
         .map(|i| {
             let name = format!(
@@ -2656,24 +2733,31 @@ fn test_the_smallest_memory_budget_admits_the_largest_member() {
             (name, Vec::new())
         })
         .collect();
-    let half_metadata = vec![(
-        "h".repeat(MAX_MEMBER_PROTOCOL_BYTES / 2),
-        vec![7; MAX_MEMBER_PROTOCOL_BYTES / 2],
-    )];
-    for protocols in [one_name, many_names, half_metadata] {
+    let long_metadata = vec![("h".repeat(max), vec![7; MAX_MEMBER_PROTOCOL_BYTES - max])];
+    // Beyond what a request can carry: the coordinator does not cap a name itself.
+    let one_name = vec![("n".repeat(MAX_MEMBER_PROTOCOL_BYTES), Vec::new())];
+    let mut counted = Vec::new();
+    for protocols in [wire_names, many_names, long_metadata, one_name] {
         let c = GroupCoordinator::new();
         c.set_memory_limit(budget);
         let mut p = params(&longest('g'), None, &[]);
         p.client_id = longest('c');
         p.client_host = longest('h');
         p.protocol_type = longest('t');
-        p.group_instance_id = Some(longest('i'));
+        // The member id is named after the instance id (`new_member_id`).
+        p.group_instance_id = Some("i".repeat(max - MEMBER_ID_SUFFIX_BYTES));
         p.protocols = protocols;
         let bytes: usize = p.protocols.iter().map(|(n, m)| n.len() + m.len()).sum();
         assert!(bytes <= MAX_MEMBER_PROTOCOL_BYTES && p.protocols.len() <= MAX_MEMBER_PROTOCOLS);
         let r = joined(&join_with(&c, &p));
         assert_eq!(r.generation_id, 1);
+        assert_eq!(r.member_id.len(), max);
         assert!(c.held_bytes() <= budget, "{} > {budget}", c.held_bytes());
         assert_eq!(c.held_bytes(), counted_afresh(&c));
+        counted.push(c.held_bytes());
     }
+    println!("held bytes: {counted:?} of {budget}");
+    // The costliest list a request can carry is the wire names one, about 2.4 MB.
+    assert!(counted[0] >= counted[1] && counted[0] >= counted[2]);
+    assert!(counted[0] < 5 * budget / 8, "{} bytes", counted[0]);
 }

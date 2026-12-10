@@ -554,3 +554,189 @@ pub async fn test_incremental_alter_configs_duplicate_keys() -> TestResult {
     println!("✅ Test PASSED\n");
     Ok(())
 }
+
+/// Kafka 3.7 checks a TOPIC resource's name (`Topic.validate`) before it looks the topic up:
+/// DescribeConfigs and IncrementalAlterConfigs answer a name it does not accept (longer than
+/// 249 characters, a character outside `[a-zA-Z0-9._-]`, `.` or `..`) INVALID_TOPIC_EXCEPTION
+/// "Topic name is invalid: ...", and a valid name of no topic UNKNOWN_TOPIC_OR_PARTITION, with
+/// the message "" (DescribeConfigs) or "The topic '<name>' does not exist." (IAC). pg_kafka
+/// answered every one of them UNKNOWN_TOPIC_OR_PARTITION "Unknown topic '<name>'", which with
+/// a 32,767-byte name was longer than a string may be: the non-flexible versions could not
+/// encode the response and closed the connection. Messages quoting a client's config names
+/// stay within 32,767 bytes too.
+pub async fn test_config_apis_refuse_invalid_topic_names_as_kafka() -> TestResult {
+    // (error code, message)
+    type Answer = (i16, Option<String>);
+    use kafka_protocol::messages::describe_configs_request::{
+        DescribeConfigsRequest, DescribeConfigsResource,
+    };
+    const MAX_STRING: usize = 0x7fff;
+    println!("=== Test: Config APIs answer invalid and unknown topic names as Kafka 3.7 ===\n");
+    let ctx = TestContext::new().await?;
+    let topic = crate::fixtures::topic_with_partitions(&ctx, "configs-names", 1).await?;
+    let missing = ctx.unique_topic("configs-names-missing").await;
+    let invalid = |detail: &str| format!("Topic name is invalid: {detail}");
+    let too_long = "a".repeat(250);
+    let longest = "a".repeat(MAX_STRING);
+    // (name, DescribeConfigs answer, IncrementalAlterConfigs answer); a `None` message is
+    // checked by its length and prefix only.
+    let cases: Vec<(String, Answer, Answer)> = vec![
+        (
+            missing.clone(),
+            (error_codes::UNKNOWN_TOPIC_OR_PARTITION, Some(String::new())),
+            (
+                error_codes::UNKNOWN_TOPIC_OR_PARTITION,
+                Some(format!("The topic '{missing}' does not exist.")),
+            ),
+        ),
+        (
+            "bad name!".to_string(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid(
+                    "'bad name!' contains one or more characters other than ASCII \
+                     alphanumerics, '.', '_' and '-'",
+                )),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            ".".to_string(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid("'.' is not allowed")),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            "..".to_string(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid("'..' is not allowed")),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            too_long.clone(),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid(&format!(
+                    "the length of '{too_long}' is longer than the max allowed length 249"
+                ))),
+            ),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+        (
+            longest.clone(),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+        ),
+    ];
+    let check = |what: &str, got: Answer, want: &Answer| {
+        assert_eq!(got.0, want.0, "{what}: error code");
+        let message = got.1.unwrap_or_default();
+        assert!(
+            message.len() <= MAX_STRING,
+            "{what}: a {}-byte message",
+            message.len()
+        );
+        match &want.1 {
+            Some(expected) => assert_eq!(&message, expected, "{what}: message"),
+            None if want.0 == error_codes::INVALID_TOPIC_EXCEPTION => assert!(
+                message.starts_with("Topic name is invalid: "),
+                "{what}: {message:.80}"
+            ),
+            None => {}
+        }
+    };
+
+    println!("Step 1: DescribeConfigs v1-v4...");
+    for (name, describe, alter) in &cases {
+        let what = |api: &str, version: i16| format!("{api} v{version} of '{name:.40}'");
+        for version in 1..=4 {
+            let request = DescribeConfigsRequest::default().with_resources(vec![
+                DescribeConfigsResource::default()
+                    .with_resource_type(RESOURCE_TYPE_TOPIC)
+                    .with_resource_name(StrBytes::from_string(name.clone()))
+                    .with_configuration_keys(None),
+            ]);
+            let response = call(version, 7006, &request).await?;
+            let r = &response.results[0];
+            let got = (
+                r.error_code,
+                r.error_message.as_ref().map(ToString::to_string),
+            );
+            check(&what("DescribeConfigs", version), got, describe);
+        }
+        // An IAC answer differs only in the unknown topic's message; an invalid name's
+        // message is DescribeConfigs's.
+        let alter = match (&alter.1, &describe.1) {
+            (None, Some(m)) => (alter.0, Some(m.clone())),
+            _ => alter.clone(),
+        };
+        for version in 0..=1 {
+            let request = IncrementalAlterConfigsRequest::default().with_resources(vec![
+                AlterConfigsResource::default()
+                    .with_resource_type(RESOURCE_TYPE_TOPIC)
+                    .with_resource_name(StrBytes::from_string(name.clone()))
+                    .with_configs(vec![AlterableConfig::default()
+                        .with_name(StrBytes::from_static_str("retention.ms"))
+                        .with_config_operation(OP_SET)
+                        .with_value(Some(StrBytes::from_static_str("1000")))]),
+            ]);
+            let response = call(version, 7007, &request).await?;
+            let r = &response.responses[0];
+            let got = (
+                r.error_code,
+                r.error_message.as_ref().map(ToString::to_string),
+            );
+            check(&what("IncrementalAlterConfigs", version), got, &alter);
+        }
+        println!("   '{name:.40}' ({} bytes): {}", name.len(), describe.0);
+    }
+
+    println!("Step 2: messages quoting {MAX_STRING}-byte config names...");
+    let long_key = |c: char| c.to_string().repeat(MAX_STRING);
+    for (configs, code) in [
+        (
+            vec![(long_key('k'), Some("1"))],
+            error_codes::INVALID_CONFIG,
+        ),
+        (
+            vec![(long_key('k'), None), (long_key('l'), None)],
+            error_codes::INVALID_REQUEST,
+        ),
+    ] {
+        let request = IncrementalAlterConfigsRequest::default().with_resources(vec![
+            AlterConfigsResource::default()
+                .with_resource_type(RESOURCE_TYPE_TOPIC)
+                .with_resource_name(StrBytes::from_string(topic.clone()))
+                .with_configs(
+                    configs
+                        .iter()
+                        .map(|(key, value)| {
+                            AlterableConfig::default()
+                                .with_name(StrBytes::from_string(key.clone()))
+                                .with_config_operation(OP_SET)
+                                .with_value(value.map(StrBytes::from_static_str))
+                        })
+                        .collect(),
+                ),
+        ]);
+        let response = call(0, 7008, &request).await?;
+        let r = &response.responses[0];
+        let message = r.error_message.as_deref().unwrap_or_default();
+        assert_eq!(r.error_code, code, "{message:.80}");
+        assert!(
+            message.len() <= MAX_STRING,
+            "a {}-byte message",
+            message.len()
+        );
+        println!("   answered {code} with a {}-byte message", message.len());
+    }
+    assert_eq!(db_topic_retention(ctx.db(), &topic).await?, None);
+
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}

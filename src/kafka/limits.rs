@@ -100,11 +100,15 @@ pub const MAX_ASSIGNMENT_STEPS: usize = 10_000_000;
 /// under 10 kB per member), so 128 MB holds over ten thousand members.
 pub const DEFAULT_MAX_GROUP_MEMORY_KB: i32 = 128 * 1024;
 /// Lower bound of `pg_kafka.max_group_memory`, in kB: a lone member of the largest protocol
-/// list must fit in a new group, as the coordinator counts it. The worst list is one protocol
-/// whose name takes all of [`MAX_MEMBER_PROTOCOL_BYTES`]: the name counts twice in the member
-/// (its copy in the group's per-name counts) and once more as the group's protocol name,
-/// 3 MiB, and the request's other strings (group id, client id and member id, host,
-/// protocol type, instance id) add up to about 320 kB at `i16::MAX` bytes each.
+/// list must fit in a new group, as the coordinator counts it. A protocol name counts twice in
+/// the member (its copy in the group's per-name counts) and once more as the group's protocol
+/// name, so the costliest list a request can carry is names of `i16::MAX` bytes (the longest
+/// a string may be) filling [`MAX_MEMBER_PROTOCOL_BYTES`], about 2.1 MB counted; with the
+/// request's other strings at their longest (group id, client id and member id, host,
+/// protocol type, instance id, `i16::MAX` bytes each) the member counts about 2.5 MB
+/// (`test_the_smallest_memory_budget_admits_the_largest_member`). 4 MB holds that with room,
+/// and holds even a single name of all of [`MAX_MEMBER_PROTOCOL_BYTES`] (about 3.5 MB),
+/// which no request can carry but the coordinator does not refuse itself.
 pub const MIN_MAX_GROUP_MEMORY_KB: i32 = 4 * 1024;
 /// `DEFAULT_MAX_GROUP_MEMORY_KB` in bytes.
 pub const DEFAULT_MAX_GROUP_MEMORY_BYTES: usize = DEFAULT_MAX_GROUP_MEMORY_KB as usize * 1024;

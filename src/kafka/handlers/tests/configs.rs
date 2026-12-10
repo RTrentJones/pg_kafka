@@ -658,7 +658,7 @@ fn test_handle_incremental_alter_configs_malformed_before_topic_lookup() {
             ),
             (
                 ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-                Some("Unknown topic 'plain'")
+                Some("The topic 'plain' does not exist.")
             ),
         ]
     );
@@ -691,4 +691,135 @@ fn test_handle_describe_configs_reports_kafka_config_types() {
             ("cleanup.policy".to_string(), 7)
         ]
     );
+}
+
+/// As Kafka 3.7 answers them: a name Kafka does not accept is INVALID_TOPIC_EXCEPTION with
+/// `Topic.validate`'s message (cut to 32,767 bytes for the longest names), a valid name of no
+/// topic UNKNOWN_TOPIC_OR_PARTITION with "" (DescribeConfigs) or "The topic '<name>' does not
+/// exist." (IncrementalAlterConfigs), and a stored topic whose name Kafka would refuse is
+/// still served.
+#[test]
+fn test_config_apis_answer_invalid_and_unknown_names_as_kafka() {
+    let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+    let longest = "a".repeat(max);
+    let mut mock = MockKafkaStore::new();
+    expect_topics(&mut mock, |name| {
+        Ok((name == "legacy topic").then_some((7, 1)))
+    });
+    mock.expect_get_topics_retention_ms()
+        .returning(|ids| Ok(ids.iter().map(|&id| (id, None)).collect()));
+    mock.expect_set_topic_retention_ms()
+        .withf(|&id, &ms| id == 7 && ms == Some(1))
+        .times(1)
+        .returning(|_, _| Ok(()));
+    let env = TestEnv::new();
+    let ctx = env.ctx(&mock);
+    let names = ["ghost", "a b", ".", longest.as_str(), "legacy topic"];
+    let invalid = "Topic name is invalid: ";
+
+    let described = configs::handle_describe_configs(
+        &ctx,
+        names
+            .iter()
+            .map(|n| (RESOURCE_TYPE_TOPIC, (*n).to_string(), None))
+            .collect(),
+        0,
+    )
+    .unwrap();
+    let altered = configs::handle_incremental_alter_configs(
+        &ctx,
+        names
+            .iter()
+            .map(|n| {
+                (
+                    RESOURCE_TYPE_TOPIC,
+                    (*n).to_string(),
+                    vec![("retention.ms".to_string(), OP_SET, Some("1".to_string()))],
+                )
+            })
+            .collect(),
+        false,
+    )
+    .unwrap();
+    let answer = |code: i16, message: Option<&str>| (code, message.unwrap_or("").to_string());
+    let d: Vec<(i16, String)> = described
+        .results
+        .iter()
+        .map(|r| answer(r.error_code, r.error_message.as_deref()))
+        .collect();
+    let a: Vec<(i16, String)> = altered
+        .responses
+        .iter()
+        .map(|r| answer(r.error_code, r.error_message.as_deref()))
+        .collect();
+    assert_eq!(d[0], (ERROR_UNKNOWN_TOPIC_OR_PARTITION, String::new()));
+    assert_eq!(
+        a[0],
+        (
+            ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+            "The topic 'ghost' does not exist.".to_string()
+        )
+    );
+    for answer in [&d, &a] {
+        assert_eq!(
+            answer[1],
+            (
+                ERROR_INVALID_TOPIC_EXCEPTION,
+                format!(
+                    "{invalid}'a b' contains one or more characters other than ASCII \
+                     alphanumerics, '.', '_' and '-'"
+                )
+            )
+        );
+        assert_eq!(
+            answer[2],
+            (
+                ERROR_INVALID_TOPIC_EXCEPTION,
+                format!("{invalid}'.' is not allowed")
+            )
+        );
+        assert_eq!(answer[3].0, ERROR_INVALID_TOPIC_EXCEPTION);
+        assert_eq!(answer[3].1.len(), max);
+        assert!(answer[3]
+            .1
+            .starts_with(&format!("{invalid}the length of 'aaa")));
+        assert_eq!(answer[4].0, ERROR_NONE, "{:?}", answer[4]);
+    }
+    assert!(find_config(&described.results[4], "retention.ms").is_some());
+}
+
+/// Messages quoting a client's config names (up to 32,767 bytes each) are cut to fit a
+/// protocol string.
+#[test]
+fn test_incremental_alter_configs_messages_fit_a_string() {
+    let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+    let mut mock = MockKafkaStore::new();
+    expect_topics(&mut mock, |_| Ok(Some((1, 1))));
+    let env = TestEnv::new();
+    let ctx = env.ctx(&mock);
+    let key = |c: char| c.to_string().repeat(max);
+    let response = configs::handle_incremental_alter_configs(
+        &ctx,
+        vec![
+            (
+                RESOURCE_TYPE_TOPIC,
+                "t1".to_string(),
+                vec![(key('k'), OP_SET, Some("1".to_string()))],
+            ),
+            (
+                RESOURCE_TYPE_TOPIC,
+                "t2".to_string(),
+                vec![(key('k'), OP_SET, None), (key('l'), OP_SET, None)],
+            ),
+        ],
+        false,
+    )
+    .unwrap();
+    let codes: Vec<i16> = response.responses.iter().map(|r| r.error_code).collect();
+    assert_eq!(codes, [ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST]);
+    for r in &response.responses {
+        let message = r.error_message.as_deref().unwrap();
+        assert_eq!(message.len(), max);
+        assert!(message.ends_with("..."));
+    }
 }

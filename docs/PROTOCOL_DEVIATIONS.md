@@ -504,6 +504,16 @@ algorithm; see "Server-side sticky assignment" below)
   directly. A client that closes while its first JoinGroup is held never learns its
   id, so it cannot send LeaveGroup; it is removed by its session timeout once the join
   phase completes.
+- ✅ A new member's id is named as Kafka 3.7 names it (`GroupMetadata.generateMemberId`):
+  `<group_instance_id>-<uuid>` when the JoinGroup carries a group instance id, else
+  `<client_id>-<uuid>`. A prefix over 32,730 bytes would make an id longer than a protocol
+  string may be (32,767 bytes), which no JoinGroup v0-v5 or DescribeGroups v0-v4 response
+  could encode and the Java client could not read at any version; such a JoinGroup is
+  answered UNKNOWN_SERVER_ERROR (-1) with no member id and admits no one (no group is created),
+  as Kafka 3.7 answers an over-long client id (checked against a 3.7 broker; there a v4+
+  JoinGroup with a shorter one gets MEMBER_ID_REQUIRED, see above; the over-long instance id
+  follows from the same naming and was not checked against a broker). A known member rejoins
+  under the id it presents, whatever its client id.
 - ❌ No initial rebalance delay (`group.initial.rebalance.delay.ms`): the first member
   of an empty group completes its join at once, and members joining right after it
   start a second rebalance.
@@ -870,6 +880,7 @@ As in Kafka 3.7 (checked against a 3.7 broker): a name Kafka does not accept (lo
 - **DescribeConfigs** supports only TOPIC resources and reports only `retention.ms` and `cleanup.policy` (always `delete`; there is no log compaction). BROKER and other resource types return INVALID_REQUEST. Versions v1-v4 only (the kafka-protocol crate does not implement v0).
 - **IncrementalAlterConfigs** accepts only SET/DELETE of `retention.ms` on TOPIC resources. Any other key or operation (APPEND/SUBTRACT) fails the whole resource with INVALID_CONFIG rather than being silently accepted. A resource that names one key twice is INVALID_REQUEST (42) "Error due to duplicate config keys", and then a SET, APPEND or SUBTRACT without a value is INVALID_REQUEST whatever the key; both are checked first, before the resource type and the topic lookup (an unknown topic is then INVALID_REQUEST, not UNKNOWN_TOPIC_OR_PARTITION), and nothing of the resource is applied, as in Kafka 3.7.
 - **DescribeConfigs config types** are Kafka 3.7's: `retention.ms` LONG (5), `cleanup.policy` LIST (7).
+- **Topic names in DescribeConfigs and IncrementalAlterConfigs follow Kafka 3.7** (its messages read from the 3.7 jars): the name is checked (`Topic.validate`) before the topic is looked up, so a name Kafka does not accept (empty, `.` or `..`, longer than 249 characters counted in UTF-16 units as Java counts them, a character outside `[a-zA-Z0-9._-]`) is INVALID_TOPIC_EXCEPTION (17) with Kafka's message ("Topic name is invalid: '.' is not allowed", "... the length of '<name>' is longer than the max allowed length 249", "... '<name>' contains one or more characters other than ASCII alphanumerics, '.', '_' and '-'"), and a valid name of no topic is UNKNOWN_TOPIC_OR_PARTITION (3) with the message "" (DescribeConfigs) or "The topic '<name>' does not exist." (IncrementalAlterConfigs). Remaining differences: a topic stored under a name Kafka does not accept (created before the name rules were enforced) is still described and altered, as Metadata and Produce still serve it, where Kafka could hold no such topic; the empty name's answer was not checked against a broker. Every error message these APIs and CreateTopics, DeleteTopics and CreatePartitions send is at most 32,767 bytes: one quoting client strings near that length (a 32,767-byte topic name, or config names in "Unsupported config '<name>'" and "Null value not supported for : <names>") is cut to 32,767 bytes ending in "...", where Kafka's response quoting the whole name cannot be encoded at a non-flexible version.
 - **AlterConfigs (33)** is not implemented.
 - **Repeated entries follow Kafka 3.7** (checked against a 3.7 broker). OffsetCommit, TxnOffsetCommit, DeleteRecords, OffsetFetch and Fetch act on a partition the request names more than once a single time, with its last entry, and answer it once, under one entry per distinct topic; ListOffsets answers every entry of a repeated partition INVALID_REQUEST; DeleteTopics and CreatePartitions answer a repeated name with one INVALID_REQUEST "Duplicate topic name." entry; IncrementalAlterConfigs answers every entry of a repeated resource INVALID_REQUEST "Each resource must appear at most once."; DeleteGroups deletes and answers a repeated group once; DescribeConfigs, AddPartitionsToTxn and DescribeGroups answer every entry. A DescribeGroups entry carries its group's members' metadata and assignments (up to `pg_kafka.max_group_memory` for one group), so the entries described in full are bounded together by `pg_kafka.fetch_max_bytes`: an entry, a repeat included, whose description would take the response past it is answered COORDINATOR_NOT_AVAILABLE (retriable; a client describes that group again in a smaller request) instead of being described, except the first group described, so any one group can be (Kafka builds the whole response, so a 1.6 kB request repeating a group of 1 MB of member state is answered with 400 MB). Each distinct group is described once and its repeats share that entry's bytes. Whatever a request repeats, its topics (and, for DescribeGroups/DeleteGroups, its groups' committed offsets) are looked up in one statement, so a small request cannot hold the DB thread, which serves every client, for one round trip per entry. Remaining difference: entries are answered in the order first named; Kafka answers merged entries in no particular order.
 
@@ -972,8 +983,15 @@ than 0x7fff bytes at every version, and the broker closes the connection. pg_kaf
 the same way, in the decoder (the vendored kafka-protocol's `CompactString`, which covers
 every string field of every request, nested and tagged ones included; a non-flexible
 version's `i16` length cannot exceed it): group, member, transactional and instance ids,
-protocol names, topic names, metadata and the rest. So no stored or held id is longer than a
-non-flexible response or the Java client can carry.
+protocol names, topic names, metadata and the rest. The member ids the coordinator makes are
+bounded the same way (a JoinGroup whose client id or group instance id would make a longer one
+is refused UNKNOWN_SERVER_ERROR, see §5), and error messages that quote client
+strings are cut to 32,767 bytes (see §13). So no id this build stores or holds is longer than a
+non-flexible response or the Java client can carry. Builds before this cap could store longer
+group and transactional ids (taken at flexible versions, whose compact strings had no such
+limit); such rows survive an upgrade, are refused by DeleteGroups like any over-long id, and
+make ListGroups v0-v2 close its connection and the Java admin client fail to list groups until
+they are removed with SQL (`docs/UPGRADING.md`).
 
 Remaining deviations: a body that does not decode has no entries to echo, so APIs without
 a top-level error code (Produce, ListOffsets, DescribeGroups, CreateTopics, ...) answer with

@@ -25,10 +25,10 @@ use kafka_protocol::messages::incremental_alter_configs_response::{
 use kafka_protocol::messages::TopicName;
 use kafka_protocol::protocol::StrBytes;
 
-use super::helpers::{merge_by_partition, resolve_topics};
+use super::helpers::{bounded_message, invalid_topic_message, merge_by_partition, resolve_topics};
 use crate::kafka::constants::{
-    ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_OFFSET_OUT_OF_RANGE,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE,
+    ERROR_OFFSET_OUT_OF_RANGE, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
 };
 use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::handler_context::HandlerContext;
@@ -103,9 +103,13 @@ fn effective_topic_configs(
 /// Handle DescribeConfigs (API 32).
 ///
 /// TOPIC resources report the configs above (filtered to `configuration_keys`
-/// when the request names specific keys); unknown topics get a per-resource
-/// UNKNOWN_TOPIC_OR_PARTITION; non-topic resource types get INVALID_REQUEST
-/// (pg_kafka has no broker/broker-logger config store).
+/// when the request names specific keys); as in Kafka 3.7 (`ConfigHelper`), a name Kafka does
+/// not accept gets INVALID_TOPIC_EXCEPTION with `Topic.validate`'s message
+/// ([`invalid_topic_message`]) and a valid name of no topic UNKNOWN_TOPIC_OR_PARTITION with the
+/// message ""; non-topic resource types get INVALID_REQUEST
+/// (pg_kafka has no broker/broker-logger config store). A topic stored under a name Kafka does
+/// not accept (created before the name rules were enforced) is still described, as Metadata
+/// and Produce still serve it.
 pub fn handle_describe_configs(
     ctx: &HandlerContext,
     resources: Vec<(i8, String, Option<Vec<String>>)>,
@@ -163,6 +167,15 @@ pub fn handle_describe_configs(
             },
             Err(code) => Err((*code, format!("Failed to look up topic '{resource_name}'"))),
         };
+        // A name of no topic: refused for the name first, as Kafka validates it before the
+        // lookup.
+        let lookup = match lookup {
+            Ok(None) => match invalid_topic_message(&resource_name) {
+                Some(message) => Err((ERROR_INVALID_TOPIC_EXCEPTION, message)),
+                None => Ok(None),
+            },
+            other => other,
+        };
         match lookup {
             Ok(Some(configs)) => {
                 let wanted = |name: &str| match &requested_keys {
@@ -185,14 +198,13 @@ pub fn handle_describe_configs(
                 result.error_code = ERROR_NONE;
             }
             Ok(None) => {
+                // Kafka 3.7 sets no message: the field's default, "".
                 result.error_code = ERROR_UNKNOWN_TOPIC_OR_PARTITION;
-                result.error_message = Some(StrBytes::from_string(format!(
-                    "Unknown topic '{resource_name}'"
-                )));
+                result.error_message = Some(StrBytes::default());
             }
             Err((error_code, message)) => {
                 result.error_code = error_code;
-                result.error_message = Some(StrBytes::from_string(message));
+                result.error_message = Some(bounded_message(message));
             }
         }
         results.push(result);
@@ -272,7 +284,7 @@ pub fn handle_incremental_alter_configs(
                 Ok(()) => resp.error_code = ERROR_NONE,
                 Err((error_code, message)) => {
                     resp.error_code = error_code;
-                    resp.error_message = Some(StrBytes::from_string(message));
+                    resp.error_message = Some(bounded_message(message));
                 }
             }
             resp
@@ -306,13 +318,18 @@ fn alter_topic_configs(
         warn_if_server_error("alter configs for", resource_name, &e);
         (e.to_kafka_error_code(), e.to_string())
     };
+    // As in Kafka 3.7 (`AdminZkClient.validateTopicConfig`): a name Kafka does not accept is
+    // INVALID_TOPIC_EXCEPTION, then a valid name of no topic UNKNOWN_TOPIC_OR_PARTITION. A
+    // topic stored under a name Kafka does not accept (created before the name rules were
+    // enforced) can still be altered.
     let topic_id = topic
         .map_err(|code| (code, format!("Failed to look up topic '{resource_name}'")))?
-        .ok_or_else(|| {
-            (
+        .ok_or_else(|| match invalid_topic_message(resource_name) {
+            Some(message) => (ERROR_INVALID_TOPIC_EXCEPTION, message),
+            None => (
                 ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-                format!("Unknown topic '{resource_name}'"),
-            )
+                format!("The topic '{resource_name}' does not exist."),
+            ),
         })?;
     let planned = plan_retention_change(configs).map_err(|msg| (ERROR_INVALID_CONFIG, msg))?;
     if let (false, Some(change)) = (validate_only, planned) {
