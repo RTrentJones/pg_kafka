@@ -151,6 +151,26 @@ pub fn batch_was_full(deleted: u64, batch_size: i64) -> bool {
     u64::try_from(batch_size).is_ok_and(|size| size > 0 && deleted >= size)
 }
 
+/// Bytes of transactional ids one terminal-transaction prune batch takes at most (beyond
+/// its first candidate): the ids are client-chosen and up to 32,767 bytes, and the batch
+/// reads and compares each, so its rows alone ([`RETENTION_DELETE_BATCH`]) do not bound
+/// the statement. 4 MiB holds a full batch of ids up to 419 bytes (Kafka clients use
+/// short ones), and 128 ids of the maximum length.
+pub const TERMINAL_TXN_ID_BYTES_PER_BATCH: i64 = 4 * 1024 * 1024;
+
+/// Whether a terminal-transaction prune batch leaves more due rows for the next batch of
+/// the pass: it read `examined` candidates (at most `batch_size`), took the first
+/// `picked` of them (those within [`TERMINAL_TXN_ID_BYTES_PER_BATCH`]) and deleted
+/// `deleted`. More remain when it stopped at a limit (the row cap, or the byte cap
+/// before the last candidate it read) and deleted everything it took; one that kept a
+/// candidate (held by another transaction, or with a held child) ends the step for this
+/// pass, as a short batch does, since the next batch would read that candidate first
+/// again.
+pub fn terminal_batch_has_more(examined: u64, picked: u64, deleted: u64, batch_size: i64) -> bool {
+    let at_limit = batch_was_full(examined, batch_size) || picked < examined;
+    at_limit && deleted >= picked
+}
+
 /// The clock a pass is scheduled by: time since the pass started, and whether the pass
 /// must end now whatever its budget.
 pub trait PassClock {
@@ -926,6 +946,45 @@ mod scheduling_tests;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn terminal_batch_has_more_only_at_a_limit_with_everything_taken_deleted() {
+        let full = RETENTION_DELETE_BATCH.unsigned_abs();
+        // A short batch, all deleted: caught up.
+        assert!(!terminal_batch_has_more(10, 10, 10, RETENTION_DELETE_BATCH));
+        // Nothing due.
+        assert!(!terminal_batch_has_more(0, 0, 0, RETENTION_DELETE_BATCH));
+        // The row cap reached, all deleted: more.
+        assert!(terminal_batch_has_more(
+            full,
+            full,
+            full,
+            RETENTION_DELETE_BATCH
+        ));
+        // The byte cap cut the batch, all it took deleted: more.
+        assert!(terminal_batch_has_more(
+            500,
+            128,
+            128,
+            RETENTION_DELETE_BATCH
+        ));
+        // A kept candidate (held, or not locked): the step ends for this pass.
+        assert!(!terminal_batch_has_more(
+            full,
+            full,
+            full - 1,
+            RETENTION_DELETE_BATCH
+        ));
+        assert!(!terminal_batch_has_more(
+            500,
+            128,
+            127,
+            RETENTION_DELETE_BATCH
+        ));
+        // A non-positive batch size never counts as full.
+        assert!(!terminal_batch_has_more(5, 5, 5, 0));
+    }
+
     use super::*;
 
     #[test]
