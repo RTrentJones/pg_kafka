@@ -23,8 +23,12 @@ use tokio::net::TcpStream;
 pub(super) const LONG_POLLS: usize = 64;
 /// Partitions each long poll names.
 pub(super) const PARTITIONS: i32 = 1_000;
-/// Long enough that no long poll reaches its deadline while the test measures.
-const MAX_WAIT_MS: i32 = 60_000;
+/// Long enough that no long poll reaches its deadline while the test measures: the
+/// first reads alone take about 7 s on a CI runner and 55 s on a slower host, and a long
+/// poll that expires re-reads its 1,000 partitions on the DB thread (at 60 s the first of
+/// them expired in the measured phases there: Fetch attempts of no wake-up, and Produces
+/// held until they timed out). The test closes the connection when it is done.
+const MAX_WAIT_MS: i32 = 600_000;
 /// Produces timed in each phase.
 const PRODUCES: usize = 20;
 /// How long the idle phase is watched for Fetch attempts.
