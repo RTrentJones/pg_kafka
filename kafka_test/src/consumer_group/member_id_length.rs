@@ -38,15 +38,19 @@ fn join(group: &str, version: i16) -> JoinGroupRequest {
 /// Send JoinGroup `version` for a new member of `group` with client id `client_id` on a fresh
 /// connection; its answer, or an error naming the version if the broker closed the connection.
 async fn join_as(client_id: &str, group: &str, version: i16) -> DynResult<JoinGroupResponse> {
+    send_join_as(client_id, version, &join(group, version)).await
+}
+
+/// Send `request` as JoinGroup `version` with client id `client_id` on a fresh connection.
+async fn send_join_as(
+    client_id: &str,
+    version: i16,
+    request: &JoinGroupRequest,
+) -> DynResult<JoinGroupResponse> {
     let mut stream = TcpStream::connect(get_bootstrap_servers()).await?;
     stream.set_nodelay(true)?;
     stream
-        .write_all(&request_frame_as(
-            client_id,
-            version,
-            3,
-            &join(group, version),
-        ))
+        .write_all(&request_frame_as(client_id, version, 3, request))
         .await?;
     stream.flush().await?;
     let frame = read_frame_within(&mut stream, Duration::from_secs(15))
@@ -132,6 +136,106 @@ pub async fn test_member_id_longer_than_a_string_is_refused() -> TestResult {
         assert_eq!(leave(&mut c, &group, &member).await?, error_codes::NONE);
         println!("   JoinGroup v{version}: admitted with a {MAX_STRING}-byte member id");
     }
+
+    ctx.cleanup().await?;
+    println!("\n✅ Test PASSED\n");
+    Ok(())
+}
+
+/// Kafka 3.7 names a new member only after it has checked the JoinGroup: one that the
+/// protocol rules refuse (no protocols, an empty protocol type, a protocol type or protocols
+/// the group does not share) is INCONSISTENT_GROUP_PROTOCOL whatever its client id, and an
+/// invalid session timeout INVALID_SESSION_TIMEOUT. pg_kafka named the member first, so a
+/// client id too long for a member id got UNKNOWN_SERVER_ERROR for those too.
+pub async fn test_overlong_client_id_is_checked_after_the_protocol_rules() -> TestResult {
+    println!("=== Test: An Over-Long Client Id Is Checked After The Protocol Rules ===\n");
+    let ctx = TestContext::new().await?;
+    let too_long = "c".repeat(MAX_STRING - MEMBER_ID_SUFFIX + 1);
+
+    println!("Step 1: a new group, at JoinGroup v0, v5 and v7...");
+    for version in [0, 5, 7] {
+        let versioned = |mut r: JoinGroupRequest| {
+            if version < 1 {
+                r.rebalance_timeout_ms = JoinGroupRequest::default().rebalance_timeout_ms;
+            }
+            r
+        };
+        let group = ctx
+            .unique_group(&format!("long-client-rules-v{version}"))
+            .await;
+        let no_protocols = versioned(join_req(&group, "", "consumer", &[]));
+        let no_protocol_type = versioned(join_req(&group, "", "", &["range"]));
+        let mut bad_session = versioned(join_req(&group, "", "consumer", &["range"]));
+        bad_session.session_timeout_ms = 1;
+        for (what, request, want) in [
+            (
+                "no protocols",
+                &no_protocols,
+                error_codes::INCONSISTENT_GROUP_PROTOCOL,
+            ),
+            (
+                "an empty protocol type",
+                &no_protocol_type,
+                error_codes::INCONSISTENT_GROUP_PROTOCOL,
+            ),
+            (
+                "a 1 ms session timeout",
+                &bad_session,
+                error_codes::INVALID_SESSION_TIMEOUT,
+            ),
+        ] {
+            let r = send_join_as(&too_long, version, request).await?;
+            assert_eq!(r.error_code, want, "JoinGroup v{version} with {what}");
+            assert_eq!(r.member_id.as_str(), "", "JoinGroup v{version} with {what}");
+        }
+        // The same request with valid protocols is still refused for the id it would get.
+        let r = join_as(&too_long, &group, version).await?;
+        assert_eq!(
+            r.error_code,
+            error_codes::UNKNOWN_SERVER_ERROR,
+            "JoinGroup v{version}"
+        );
+        let (error, state, members) = described(&group, 5).await?;
+        assert_eq!(
+            (error, state.as_str(), members.len()),
+            (error_codes::NONE, "Dead", 0)
+        );
+        println!("   JoinGroup v{version}: the protocol rules answer first");
+    }
+
+    println!("Step 2: a group that has a member of another protocol type...");
+    let group = ctx.unique_group("long-client-rules-existing").await;
+    let first = join_as("short", &group, 5).await?;
+    assert_eq!(first.error_code, error_codes::NONE);
+    for (what, request) in [
+        (
+            "another protocol type",
+            join_req(&group, "", "other", &["range"]),
+        ),
+        (
+            "no common protocol",
+            join_req(&group, "", "consumer", &["roundrobin"]),
+        ),
+    ] {
+        let r = send_join_as(&too_long, 5, &request).await?;
+        assert_eq!(
+            r.error_code,
+            error_codes::INCONSISTENT_GROUP_PROTOCOL,
+            "JoinGroup with {what}"
+        );
+    }
+    let (error, _, members) = described(&group, 5).await?;
+    assert_eq!(
+        (error, members.len()),
+        (error_codes::NONE, 1),
+        "the member is kept"
+    );
+    let mut c = TcpStream::connect(get_bootstrap_servers()).await?;
+    assert_eq!(
+        leave(&mut c, &group, first.member_id.as_str()).await?,
+        error_codes::NONE
+    );
+    println!("   INCONSISTENT_GROUP_PROTOCOL, the group unchanged");
 
     ctx.cleanup().await?;
     println!("\n✅ Test PASSED\n");

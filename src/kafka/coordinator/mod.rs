@@ -493,19 +493,20 @@ impl GroupCoordinator {
             }
         }
 
-        // A new member's id, refused before anything is admitted when the client id would
-        // make it longer than a protocol string (no group is created and no Empty group is
-        // forgotten for it).
+        match groups.get(group_id.as_str()) {
+            Some(group) => Self::admit_member(group, params, limits.group_size)?,
+            None => Self::admit_new_group(groups, params, limits.groups)?,
+        }
+        // A new member is named only once its JoinGroup has passed the checks above, as in
+        // Kafka 3.7: a join the protocol rules or a cap refuse gets that answer whatever its
+        // client id. A client id that would make the id longer than a protocol string is
+        // refused here, before the group is created (an Empty group forgotten above to make
+        // room for it stays forgotten, as when the memory budget refuses the join).
         let known_id = params.member_id.clone();
         let member_id = match &known_id {
             Some(id) => id.clone(),
             None => new_member_id(&params.client_id, params.group_instance_id.as_deref())?,
         };
-
-        match groups.get(group_id.as_str()) {
-            Some(group) => Self::admit_member(group, params, limits.group_size)?,
-            None => Self::admit_new_group(groups, params, limits.groups)?,
-        }
         // Checked before the group is created, so a refused join leaves no group behind.
         Self::admit_memory(groups, params, &member_id, limits.memory)?;
 
@@ -1808,7 +1809,8 @@ const MEMBER_ID_SUFFIX_BYTES: usize = 37;
 /// string may be (32,767 bytes: a prefix over 32,730 bytes). Such an id could not be answered:
 /// JoinGroup v0-v5 and DescribeGroups v0-v4 cannot encode it (the connection would close) and
 /// the Java client cannot read it at any version. Kafka 3.7 answers that JoinGroup
-/// UNKNOWN_SERVER_ERROR with no member id and admits no one.
+/// UNKNOWN_SERVER_ERROR with no member id and admits no one (it does keep the group it
+/// created for the join, Empty; a JoinGroup refused here creates none).
 fn new_member_id(client_id: &str, group_instance_id: Option<&str>) -> Result<String> {
     let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
     let prefix = group_instance_id.unwrap_or(client_id);

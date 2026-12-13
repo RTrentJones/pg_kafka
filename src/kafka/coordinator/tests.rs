@@ -258,9 +258,10 @@ fn test_new_member_id_fits_a_protocol_string() {
 }
 
 /// A JoinGroup whose client id would make the new member's id too long is refused before
-/// anything is admitted: no group is created (nor an Empty group forgotten to make room for
-/// it), and a known member of an existing group may still rejoin with that client id, its
-/// id being the one it presents.
+/// the group is created, and a known member of an existing group may still rejoin with that
+/// client id, its id being the one it presents. The member is named only after the JoinGroup
+/// passed the protocol rules and the caps, as in Kafka 3.7, so a join those refuse gets
+/// their answer whatever its client id.
 #[test]
 fn test_join_with_too_long_client_id_admits_no_one() {
     let max = usize::from(i16::MAX.unsigned_abs());
@@ -283,14 +284,41 @@ fn test_join_with_too_long_client_id_admits_no_one() {
     );
     assert_eq!(c.get_group_state("g").unwrap().members.len(), 1);
 
-    // A full coordinator forgets no Empty group for it.
-    c.set_limits(1, 1000);
+    // The protocol rules answer first: no protocols or protocol type for a new group, a
+    // protocol type or protocols an existing group does not share.
+    let inconsistent = crate::kafka::constants::ERROR_INCONSISTENT_GROUP_PROTOCOL;
+    let mut q = params("new", None, &[]);
+    q.client_id = "c".repeat(max);
+    assert_eq!(join_error_code(&join_with(&c, &q)), inconsistent);
+    let mut q = params("new", None, &[("range", b"sub")]);
+    q.client_id = "c".repeat(max);
+    q.protocol_type = String::new();
+    assert_eq!(join_error_code(&join_with(&c, &q)), inconsistent);
+    let mut q = params("g", None, &[("range", b"sub")]);
+    q.client_id = "c".repeat(max);
+    q.protocol_type = "other".to_string();
+    assert_eq!(join_error_code(&join_with(&c, &q)), inconsistent);
+    let mut q = params("g", None, &[("roundrobin", b"sub")]);
+    q.client_id = "c".repeat(max);
+    assert_eq!(join_error_code(&join_with(&c, &q)), inconsistent);
+    assert!(!c.has_group("new"));
+    assert_eq!(c.get_group_state("g").unwrap().members.len(), 1);
+
+    // So do the caps: a full group, and a coordinator whose groups are all in use.
+    c.set_limits(1, 1);
+    p.group_id = "g".to_string();
+    assert_eq!(
+        join_error_code(&join_with(&c, &p)),
+        crate::kafka::constants::ERROR_GROUP_MAX_SIZE_REACHED
+    );
     p.group_id = "other".to_string();
     assert_eq!(
         join_error_code(&join_with(&c, &p)),
-        crate::kafka::constants::ERROR_UNKNOWN_SERVER_ERROR
+        crate::kafka::constants::ERROR_COORDINATOR_NOT_AVAILABLE
     );
     assert!(c.has_group("g"));
+    assert!(!c.has_group("other"));
+    c.set_limits(1, 1000);
 
     // A known member rejoins under its own id whatever its client id.
     let mut rejoin = params("g", Some(&member), &[("range", b"sub")]);
