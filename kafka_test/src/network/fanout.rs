@@ -43,15 +43,26 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-/// The longest a hostile request may hold the DB thread. Each request below costs it a few
-/// milliseconds once its entries share their lookups and a repeated entry is acted on once;
-/// one database round trip per entry costs it 65 ms to 11 s.
-const STALL_BOUND: Duration = Duration::from_millis(50);
+/// The longest a hostile request may hold the DB thread on a machine where an ordinary
+/// request costs it little: each request below costs it a few milliseconds once its entries
+/// share their lookups and a repeated entry is acted on once; one database round trip per
+/// entry costs it 65 ms to 11 s. A slower or busier machine gets the bound of
+/// [`STALL_REQUESTS`] instead, whichever is longer.
+const STALL_FLOOR: Duration = Duration::from_millis(50);
+
+/// The longest a hostile request may hold the DB thread, in ordinary requests: what this many
+/// reads of one partition's log end cost the DB thread, measured right before the request
+/// ([`ordinary_request_cost`]). The time a request takes depends on the machine and on what
+/// else runs on it, and so does this control, by the same factor.
+const STALL_REQUESTS: u32 = 150;
+
+/// Ordinary requests timed to learn what one costs the DB thread.
+const CALIBRATION_REQUESTS: usize = 512;
 
 /// The pause between two probes on the probe connection.
 const PROBE_GAP: Duration = Duration::from_millis(10);
 
-/// How often a request whose measurement exceeds [`STALL_BOUND`] is measured.
+/// How often a request whose measurement exceeds its bound is measured.
 const ATTEMPTS: usize = 3;
 
 fn s(v: &str) -> StrBytes {
@@ -82,6 +93,37 @@ struct Measured<T> {
     probes: usize,
     /// The most the request can have held the DB thread: see [`measure_each`].
     held: Duration,
+    /// What it may hold it for: see [`stall_bound`].
+    bound: Duration,
+}
+
+impl<T> Measured<T> {
+    /// How much of its bound the request used.
+    fn used(&self) -> f64 {
+        self.held.as_secs_f64() / self.bound.as_secs_f64()
+    }
+}
+
+/// What a hostile request sent now may hold the DB thread for: [`STALL_REQUESTS`] ordinary
+/// requests as measured now, at least [`STALL_FLOOR`], and at least `control`, a test's own
+/// measurement of work its request cannot avoid (zero for a request that has none).
+async fn stall_bound(probe_topic: &str, control: Duration) -> DynResult<Duration> {
+    let ordinary = ordinary_request_cost(probe_topic).await?;
+    let bound = STALL_FLOOR.max(ordinary * STALL_REQUESTS).max(control);
+    println!(
+        "  an ordinary request costs the DB thread {ordinary:?} now: bound {bound:?} \
+         ({STALL_REQUESTS} of them, at least {STALL_FLOOR:?} and the test's control {control:?})"
+    );
+    Ok(bound)
+}
+
+/// Keep the attempt that used the least of its bound in `best`; whether `m` is within its.
+fn keep_best<T>(best: &mut Option<Measured<T>>, m: Measured<T>) -> bool {
+    let within = m.held < m.bound;
+    if best.as_ref().is_none_or(|b| m.used() < b.used()) {
+        *best = Some(m);
+    }
+    within
 }
 
 /// [`measure_each`] of `request` itself on every attempt, for a request that costs the same
@@ -103,9 +145,10 @@ async fn measure<R: Request + Clone>(
 /// before the next one, since a probe sent while the DB thread is held waits until it is
 /// free and probes are sent until the answer arrives. A request answered before the first
 /// probe is bounded by its own time. One attempt can still measure a stall that is not the
-/// request's (a checkpoint, the test machine), so a measurement over [`STALL_BOUND`] is
-/// repeated, up to [`ATTEMPTS`] times, and the attempt with the smallest bound is returned:
-/// a request that holds the DB thread does so on every attempt.
+/// request's (a checkpoint, the test machine), so a measurement over its bound
+/// ([`stall_bound`], measured anew before each attempt) is repeated, up to [`ATTEMPTS`]
+/// times, and the attempt that used the least of its bound is returned: a request that holds
+/// the DB thread does so on every attempt.
 async fn measure_each<R: Request>(
     probe_topic: &str,
     version: i16,
@@ -116,16 +159,50 @@ async fn measure_each<R: Request>(
     assert_eq!(code, 0, "the probe works before the request");
     let mut best: Option<Measured<R::Response>> = None;
     for attempt in 0..ATTEMPTS {
-        let m = measure_once(&mut probe, probe_topic, version, &make(attempt), attempt).await?;
-        let done = m.held < STALL_BOUND;
-        if best.as_ref().is_none_or(|b| m.held < b.held) {
-            best = Some(m);
-        }
-        if done {
+        let bound = stall_bound(probe_topic, Duration::ZERO).await?;
+        let request = make(attempt);
+        let m = measure_once(&mut probe, probe_topic, version, &request, attempt, bound).await?;
+        if keep_best(&mut best, m) {
             break;
         }
     }
     Ok(best.expect("at least one attempt"))
+}
+
+/// What one ordinary request costs the DB thread right now: [`CALIBRATION_REQUESTS`] reads
+/// of the log end of partition 0 of `probe_topic` (ListOffsets v1, one partition) pipelined
+/// on a connection of their own, timed from the first byte sent to the last answer read,
+/// divided by their number. Pipelined, they queue on the DB thread, so the time is what it
+/// spends on them, not the round trips.
+async fn ordinary_request_cost(probe_topic: &str) -> DynResult<Duration> {
+    let mut p = ListOffsetsPartition::default();
+    p.partition_index = 0;
+    p.timestamp = -1;
+    let mut t = ListOffsetsTopic::default();
+    t.name = topic_name(probe_topic);
+    t.partitions = vec![p];
+    let mut req = ListOffsetsRequest::default();
+    req.replica_id = BrokerId(-1);
+    req.topics = vec![t];
+    let mut frames = Vec::new();
+    for corr in 0..CALIBRATION_REQUESTS {
+        frames.extend(request_frame(1, i32::try_from(corr)?, &req));
+    }
+    let mut stream = TcpStream::connect(crate::common::broker_addr()).await?;
+    stream.set_nodelay(true)?;
+    let started = Instant::now();
+    // Some 20 KB of requests and 25 KB of answers: both fit the socket buffers.
+    stream.write_all(&frames).await?;
+    for corr in 0..CALIBRATION_REQUESTS {
+        let frame = read_frame_within(&mut stream, Duration::from_secs(60))
+            .await?
+            .ok_or("connection closed during the calibration")?;
+        let (got, response) = decode_response::<ListOffsetsRequest>(1, &frame)?;
+        if got != i32::try_from(corr)? || response.topics[0].partitions[0].error_code != 0 {
+            return Err(format!("calibration request {corr} answered {response:?}").into());
+        }
+    }
+    Ok(started.elapsed() / u32::try_from(CALIBRATION_REQUESTS)?)
 }
 
 /// One attempt of [`measure_each`].
@@ -135,6 +212,7 @@ async fn measure_once<R: Request>(
     version: i16,
     request: &R,
     attempt: usize,
+    bound: Duration,
 ) -> DynResult<Measured<R::Response>> {
     let frame = request_frame(version, 1, request);
     let size = frame.len();
@@ -179,16 +257,18 @@ async fn measure_once<R: Request>(
         worst,
         probes,
         held,
+        bound,
     })
 }
 
 /// The request cannot have held the DB thread for long.
 fn assert_not_stalled<T>(m: &Measured<T>) {
     assert!(
-        m.held < STALL_BOUND,
-        "the request may have held the DB thread for {:?} on its best of {ATTEMPTS} attempts \
-         (answered after {:?}, {} probes alongside, the slowest {:?})",
+        m.held < m.bound,
+        "the request may have held the DB thread for {:?} on its best of {ATTEMPTS} attempts, \
+         for a bound of {:?} (answered after {:?}, {} probes alongside, the slowest {:?})",
         m.held,
+        m.bound,
         m.took,
         m.probes,
         m.worst
@@ -339,17 +419,67 @@ pub async fn test_metadata_of_many_missing_names_is_answered_quickly() -> TestRe
     Ok(())
 }
 
+/// What the creation of `rows` topics costs the database when one statement inserts them
+/// all: the statement run from the test's own session on names of its own and rolled back.
+/// This is work a request that creates as many topics cannot avoid, on this machine and
+/// under its present load.
+async fn one_statement_create_cost(ctx: &TestContext, rows: i32) -> DynResult<Duration> {
+    let prefix = short_name("ctl");
+    ctx.db().batch_execute("BEGIN").await?;
+    let started = Instant::now();
+    let inserted = ctx
+        .db()
+        .execute(
+            "INSERT INTO kafka.topics (name, partitions)
+             SELECT $1 || g, 1 FROM generate_series(1, $2::int4) AS g
+             ON CONFLICT (name) DO NOTHING",
+            &[&prefix, &rows],
+        )
+        .await;
+    let took = started.elapsed();
+    ctx.db().batch_execute("ROLLBACK").await?;
+    assert_eq!(
+        inserted?,
+        u64::try_from(rows)?,
+        "the control created its rows"
+    );
+    Ok(took)
+}
+
+/// What a request creating `rows` topics may hold the DB thread for, as a multiple of
+/// [`one_statement_create_cost`]: creating them one statement per name costs 3,000 names
+/// several times the one statement.
+const CREATE_ALLOWANCE: u32 = 2;
+
 /// Metadata v1 with auto-creation naming 3,000 distinct missing topics (42 KB): each is
-/// created, all in one statement. Each attempt names topics of its own.
+/// created, all in one statement. Creating 3,000 topics is work the request cannot avoid
+/// (55 to 80 ms on a four-core machine), so its bound is at least [`CREATE_ALLOWANCE`] times
+/// what one statement creating 3,000 topics costs when run directly, measured before each
+/// attempt. Each attempt names topics of its own.
 pub async fn test_metadata_auto_creates_many_names_together() -> TestResult {
+    const NAMES: i32 = 3_000;
     println!("=== Test: Metadata auto-creating 3,000 distinct names ===\n");
     let (ctx, probe) = setup("mda").await?;
     let base = short_name("ma");
     let prefix_of = |attempt: usize| format!("{base}{attempt}-");
-    let m = measure_each(&probe, 1, |attempt| {
-        metadata_request(&numbered(&prefix_of(attempt), 3_000), true)
-    })
-    .await?;
+    let mut wire = Wire::connect().await?;
+    let mut best = None;
+    for attempt in 0..ATTEMPTS {
+        let control = one_statement_create_cost(&ctx, NAMES).await?;
+        println!("  one statement creating {NAMES} topics takes {control:?}");
+        let bound = stall_bound(&probe, control * CREATE_ALLOWANCE).await?;
+        let request = metadata_request(
+            &numbered(&prefix_of(attempt), usize::try_from(NAMES)?),
+            true,
+        );
+        if keep_best(
+            &mut best,
+            measure_once(&mut wire, &probe, 1, &request, attempt, bound).await?,
+        ) {
+            break;
+        }
+    }
+    let m = best.expect("at least one attempt");
     let codes = tally(m.response.topics.iter().map(|t| t.error_code));
     let with_partitions = m
         .response
