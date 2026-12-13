@@ -1058,7 +1058,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.transactions TO pgkafka_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.txn_pending_offsets TO pgkafka_worker;
 GRANT SELECT ON kafka.shadow_config TO pgkafka_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.shadow_tracking TO pgkafka_worker;
-GRANT SELECT, INSERT, UPDATE ON kafka.shadow_metrics TO pgkafka_worker;
+-- DELETE: the worker removes the rows of deleted topics (the table has no foreign key).
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.shadow_metrics TO pgkafka_worker;
 
 -- =============================================================================
 -- Broker request metrics

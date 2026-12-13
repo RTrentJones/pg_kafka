@@ -238,13 +238,17 @@ impl MainLoop<'_> {
                 self.reload_config();
                 self.config_reload.ran();
             }
-            if crate::config::SHADOW_MODE_ENABLED.get()
-                && self
-                    .env
-                    .shadow_store
-                    .outbox_tick_due(self.last_outbox_tick.elapsed())
-            {
-                tick_shadow_outbox(self.env.shadow_store);
+            // With shadow mode off nothing is claimed, but acks and counts the worker
+            // still holds are settled (a restart would lose them).
+            let shadow_enabled = crate::config::SHADOW_MODE_ENABLED.get();
+            let since_tick = self.last_outbox_tick.elapsed();
+            let tick_due = if shadow_enabled {
+                self.env.shadow_store.outbox_tick_due(since_tick)
+            } else {
+                self.env.shadow_store.settling_tick_due(since_tick)
+            };
+            if tick_due {
+                tick_shadow_outbox(self.env.shadow_store, shadow_enabled);
                 self.last_outbox_tick = Instant::now();
             }
             self.serve_requests();

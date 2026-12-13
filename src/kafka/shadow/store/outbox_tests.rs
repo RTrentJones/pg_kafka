@@ -78,11 +78,21 @@ fn skipped_ack(key: RowKey) -> ForwardAck {
     ForwardAck::new(key, ForwardOutcome::NotAttempted("fenced".to_string()))
 }
 
+/// Run one step of the metrics write as the worker's subtransaction does: a step that
+/// reports failure is rolled back and reported.
+fn run_step(step: &mut dyn FnMut() -> bool) -> std::result::Result<(), String> {
+    if step() {
+        Ok(())
+    } else {
+        Err("lock timeout".to_string())
+    }
+}
+
 /// One ack application and metrics write whose transaction committed (the worker's
 /// tick, without the poll).
 fn drain(h: &Harness) -> usize {
     let applied = h.store.drain_forward_acks();
-    h.store.add_metrics_to_db();
+    h.store.write_metrics(run_step);
     h.store.commit_applied_acks();
     applied
 }
@@ -738,8 +748,8 @@ fn dead_flag_syncs(h: &Harness) -> Vec<i64> {
 /// One poll whose tick committed (the worker's tick: acks, then the poll).
 fn committed_poll(h: &Harness) {
     h.store.drain_forward_acks();
-    h.store.add_metrics_to_db();
     h.store.poll_and_forward_outbox().unwrap();
+    h.store.write_metrics(run_step);
     h.store.commit_applied_acks();
 }
 
@@ -1293,7 +1303,8 @@ fn a_held_metrics_row_keeps_its_counts_for_a_later_tick() {
     // after that has nothing left to write.
     h.store.db().state().held_metrics.clear();
     h.store.drain_forward_acks();
-    assert_eq!(h.store.add_metrics_to_db(), 1);
+    assert_eq!(h.store.write_metrics(run_step), None);
+    assert!(h.store.db().state().metrics.contains_key(&(T, 0)));
     h.store.db().state().metrics.remove(&(T, 0));
     drain(&h);
     drain(&h);
@@ -1302,6 +1313,367 @@ fn a_held_metrics_row_keeps_its_counts_for_a_later_tick() {
     assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 1);
     assert_eq!(s.metrics[&(T, 0)].last_forwarded_offset, Some(100));
     assert_eq!(s.metrics[&(T, 1)].messages_forwarded, 1);
+}
+
+/// One delivery of `key` applied by a committed tick whose metrics write runs at `now`.
+/// Returns the write's WARNING, if any.
+fn deliver_at(h: &Harness, key: RowKey, now: Instant) -> Option<String> {
+    seed_rows(&h.store, &[key]);
+    h.store.poll_and_forward_outbox().unwrap();
+    sent_records(h);
+    h.acks.send(ok_ack(key, 1)).unwrap();
+    h.store.drain_forward_acks();
+    let warning = h.store.write_metrics_at(now, run_step);
+    h.store.commit_applied_acks();
+    warning
+}
+
+/// A lock on kafka.shadow_metrics itself (LOCK TABLE, VACUUM FULL, DDL queued behind a
+/// reader): the write gives up, the acks are applied and the rows dispatched all the
+/// same, and nothing about the tick's pacing changes. The counts stay in memory, the
+/// write is not attempted again for COUNTS_RETRY_PAUSE (however many ticks run), and
+/// once the lock is gone every count is written exactly once.
+#[test]
+fn a_locked_metrics_table_costs_the_tick_nothing_and_loses_no_count() {
+    use crate::kafka::shadow::metrics_pacing::COUNTS_RETRY_PAUSE;
+    let h = async_harness(64);
+    let t0 = Instant::now();
+    // The first write also runs the worker's first orphan sweep; let it.
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 0), t0), None);
+    assert_eq!(h.store.db().state().metrics[&(T, 0)].messages_forwarded, 1);
+    let calls_before = h.store.db().state().metrics_calls;
+
+    h.store.db().state().metrics_table_locked = true;
+    let warning = deliver_at(&h, RowKey::new(T, 0, 1), t0);
+    assert!(
+        warning.is_some_and(|w| w.contains("kept in memory")),
+        "the first failed write is logged"
+    );
+    // The ack was applied, and the tick is neither paused nor robbed of its request.
+    assert_eq!(
+        h.store
+            .db()
+            .row(RowKey::new(T, 0, 1))
+            .unwrap()
+            .external_offset,
+        Some(1)
+    );
+    assert!(h.store.outbox_tick_due(OUTBOX_POLL_INTERVAL));
+    h.store.request_poll();
+    assert!(h.store.outbox_tick_due(OUTBOX_MIN_TICK_SPACING));
+    // Twenty more ticks inside the pause: no metrics statement runs.
+    for i in 0..20 {
+        let now = t0 + COUNTS_RETRY_PAUSE.saturating_sub(Duration::from_millis(1));
+        assert_eq!(deliver_at(&h, RowKey::new(T, 0, 2 + i), now), None);
+    }
+    let calls = h.store.db().state().metrics_calls;
+    assert_eq!(
+        calls.0,
+        calls_before.0 + 1,
+        "one attempt per COUNTS_RETRY_PAUSE while the table is locked"
+    );
+    assert_eq!(h.store.db().state().metrics[&(T, 0)].messages_forwarded, 1);
+    // The next attempt, still locked: fails again (logged, the 2nd), then not the 3rd.
+    let t1 = t0 + COUNTS_RETRY_PAUSE;
+    assert!(deliver_at(&h, RowKey::new(T, 0, 22), t1).is_some());
+    let t2 = t1 + COUNTS_RETRY_PAUSE;
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 23), t2), None);
+
+    // Unlocked: everything delivered meanwhile is counted, once.
+    h.store.db().state().metrics_table_locked = false;
+    let t3 = t2 + COUNTS_RETRY_PAUSE;
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 24), t3), None);
+    assert_eq!(h.store.db().state().metrics[&(T, 0)].messages_forwarded, 25);
+    h.store.drain_forward_acks();
+    assert_eq!(h.store.write_metrics_at(t3, run_step), None);
+    h.store.commit_applied_acks();
+    let s = h.store.db().state();
+    assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 25, "counted once");
+    assert_eq!(s.metrics[&(T, 0)].last_forwarded_offset, Some(24));
+}
+
+/// A row another open transaction inserted for a partition that has counts and no
+/// visible row: the insert cannot get past it, but the partitions that have a row are
+/// updated all the same (the insert is a step of its own), and the partition's counts
+/// are written once that transaction is gone, whether it committed or rolled back.
+#[test]
+fn an_uncommitted_metrics_row_holds_back_only_its_own_partition() {
+    use crate::kafka::shadow::metrics_pacing::COUNTS_RETRY_PAUSE;
+    for holder_commits in [true, false] {
+        let h = async_harness(64);
+        let t0 = Instant::now();
+        assert_eq!(deliver_at(&h, RowKey::new(T, 0, 0), t0), None);
+
+        h.store.db().state().uncommitted_metrics.insert((T, 1));
+        seed_rows(&h.store, &[RowKey::new(T, 0, 1), RowKey::new(T, 1, 0)]);
+        h.store.poll_and_forward_outbox().unwrap();
+        sent_records(&h);
+        h.acks.send(ok_ack(RowKey::new(T, 0, 1), 1)).unwrap();
+        h.acks.send(ok_ack(RowKey::new(T, 1, 0), 2)).unwrap();
+        h.store.drain_forward_acks();
+        assert!(h.store.write_metrics_at(t0, run_step).is_some());
+        h.store.commit_applied_acks();
+        {
+            let s = h.store.db().state();
+            assert_eq!(
+                s.metrics[&(T, 0)].messages_forwarded,
+                2,
+                "the partition that has a row is updated"
+            );
+            assert!(!s.metrics.contains_key(&(T, 1)));
+        }
+
+        // The other transaction ends.
+        {
+            let mut s = h.store.db().state();
+            s.uncommitted_metrics.clear();
+            if holder_commits {
+                s.metrics.insert(
+                    (T, 1),
+                    crate::kafka::shadow::outbox::fake::FakeMetrics::default(),
+                );
+            }
+        }
+        let t1 = t0 + COUNTS_RETRY_PAUSE;
+        h.store.drain_forward_acks();
+        assert_eq!(h.store.write_metrics_at(t1, run_step), None);
+        h.store.commit_applied_acks();
+        h.store.drain_forward_acks();
+        assert_eq!(h.store.write_metrics_at(t1, run_step), None);
+        h.store.commit_applied_acks();
+        let s = h.store.db().state();
+        assert_eq!(
+            s.metrics[&(T, 0)].messages_forwarded,
+            2,
+            "not counted twice"
+        );
+        assert_eq!(s.metrics[&(T, 1)].messages_forwarded, 1);
+        assert_eq!(s.metrics[&(T, 1)].last_forwarded_offset, Some(0));
+    }
+}
+
+/// kafka.shadow_metrics has no foreign key to kafka.topics. Counts still in memory when
+/// their topic is deleted are dropped, not inserted as a row nothing would remove; the
+/// rows the topic had are removed by the orphan sweep a DeleteTopics asks for, a held
+/// one once it is free.
+#[test]
+fn a_deleted_topics_metrics_rows_are_swept_and_its_counts_dropped() {
+    use crate::kafka::shadow::metrics_pacing::{ORPHAN_SWEEP_INTERVAL, ORPHAN_SWEEP_SPACING};
+    const GONE: i32 = 8;
+    let mut cfg2 = topic_config(SyncMode::Async, WriteMode::DualWrite);
+    cfg2.topic_id = GONE;
+    let h = harness(
+        MockKafkaStore::new(),
+        vec![topic_config(SyncMode::Async, WriteMode::DualWrite), cfg2],
+        64,
+    );
+    h.store.db().add_topic(GONE, "gone", Some("gone-ext"));
+    let t0 = Instant::now();
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 0), t0), None);
+    assert_eq!(deliver_at(&h, RowKey::new(GONE, 0, 0), t0), None);
+    assert_eq!(deliver_at(&h, RowKey::new(GONE, 1, 0), t0), None);
+    assert_eq!(h.store.db().state().metrics.len(), 3);
+
+    // Partition 2's delivery is applied with its row creation still ahead (the table
+    // is locked), and another session holds partition 1's row. Then the topic goes.
+    h.store.db().state().metrics_table_locked = true;
+    let t1 = t0 + Duration::from_secs(1);
+    assert!(deliver_at(&h, RowKey::new(GONE, 2, 0), t1).is_some());
+    {
+        let mut s = h.store.db().state();
+        s.metrics_table_locked = false;
+        s.held_metrics.insert((GONE, 1));
+        s.topics.remove(&GONE);
+    }
+    h.store.request_orphan_metrics_sweep();
+
+    // The sweep keeps its spacing from the first one (which committed just after t0).
+    let t2 = t0 + ORPHAN_SWEEP_SPACING + Duration::from_secs(1);
+    h.store.drain_forward_acks();
+    assert_eq!(
+        h.store
+            .write_metrics_at(t0 + ORPHAN_SWEEP_SPACING / 2, run_step),
+        None
+    );
+    h.store.commit_applied_acks();
+    assert_eq!(
+        h.store.db().state().metrics.len(),
+        3,
+        "no sweep before the spacing, and no row for the deleted topic's partition 2"
+    );
+    assert_eq!(h.store.write_metrics_at(t2, run_step), None);
+    h.store.commit_applied_acks();
+    {
+        let s = h.store.db().state();
+        let mut left: Vec<_> = s.metrics.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, [(T, 0), (GONE, 1)], "the free orphan is gone");
+    }
+    // The held one: swept a spacing after the sweep that skipped it (that sweep
+    // committed now, whatever instant its write was given), not before.
+    let swept_at = Instant::now();
+    h.store.db().state().held_metrics.clear();
+    assert_eq!(
+        h.store
+            .write_metrics_at(swept_at + ORPHAN_SWEEP_SPACING / 2, run_step),
+        None
+    );
+    h.store.commit_applied_acks();
+    assert_eq!(h.store.db().state().metrics.len(), 2);
+    let t3 = swept_at + ORPHAN_SWEEP_SPACING + Duration::from_secs(1);
+    assert_eq!(h.store.write_metrics_at(t3, run_step), None);
+    h.store.commit_applied_acks();
+    assert_eq!(
+        h.store
+            .db()
+            .state()
+            .metrics
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [(T, 0)]
+    );
+    // Nothing left: no sweep until the interval, and nothing brings a row back.
+    let calls = h.store.db().state().metrics_calls.2;
+    let t4 = t3 + ORPHAN_SWEEP_INTERVAL / 2;
+    assert_eq!(h.store.write_metrics_at(t4, run_step), None);
+    h.store.commit_applied_acks();
+    let s = h.store.db().state();
+    assert_eq!(s.metrics_calls.2, calls);
+    assert_eq!(s.metrics.len(), 1);
+}
+
+/// `last_forwarded_at` is when the forwarder learned of the delivery (the ack's time),
+/// the latest of a partition's, however much later the count is written.
+#[test]
+fn last_forwarded_at_is_the_delivery_time_not_the_write_time() {
+    use std::time::UNIX_EPOCH;
+    let h = async_harness(16);
+    let keys = [RowKey::new(T, 0, 0), RowKey::new(T, 0, 1)];
+    seed_rows(&h.store, &keys);
+    h.store.poll_and_forward_outbox().unwrap();
+    sent_records(&h);
+    // Delivered an hour ago, the higher offset first.
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let mut late = ok_ack(keys[1], 2);
+    late.at = hour_ago;
+    let mut early = ok_ack(keys[0], 1);
+    early.at = hour_ago - Duration::from_secs(5);
+    h.acks.send(late.clone()).unwrap();
+    h.acks.send(early).unwrap();
+    h.store.db().state().held_metrics.insert((T, 0));
+    drain(&h);
+    assert!(h.store.db().state().metrics.is_empty());
+    h.store.db().state().held_metrics.clear();
+    drain(&h);
+    let expected = i64::try_from(hour_ago.duration_since(UNIX_EPOCH).unwrap().as_micros()).unwrap();
+    assert_eq!(late.at_micros(), expected);
+    let s = h.store.db().state();
+    assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 2);
+    assert_eq!(s.metrics[&(T, 0)].last_forwarded_at, Some(expected));
+
+    // A failure or a sampled-out record moves no delivery time.
+    drop(s);
+    seed_rows(&h.store, &[RowKey::new(T, 0, 2)]);
+    h.store.poll_and_forward_outbox().unwrap();
+    sent_records(&h);
+    h.acks.send(err_ack(RowKey::new(T, 0, 2))).unwrap();
+    drain(&h);
+    let s = h.store.db().state();
+    assert_eq!(s.metrics[&(T, 0)].messages_failed, 1);
+    assert_eq!(s.metrics[&(T, 0)].last_forwarded_at, Some(expected));
+}
+
+/// The in-RAM skipped counter (the periodic log line) counts a request's sampled-out
+/// records only once the request committed, like the durable count.
+#[test]
+fn the_in_memory_skipped_counter_ignores_rolled_back_requests() {
+    let mut mock = MockKafkaStore::new();
+    mock.expect_insert_records().returning(|_, _, _| Ok(0));
+    let mut cfg = topic_config(SyncMode::Async, WriteMode::DualWrite);
+    cfg.forward_percentage = 50;
+    let h = harness(mock, vec![cfg], 16);
+    let records: Vec<Record> = (0..20u8).map(|i| record(&[i], b"v")).collect();
+    let per_request = (0..20u8)
+        .filter(|&i| make_forward_decision(Some(&[i]), i64::from(i), 50) == ForwardDecision::Skip)
+        .count();
+    let per_request = u64::try_from(per_request).unwrap();
+    assert!(per_request > 0);
+    // xid 41 commits, xid 42 rolls back.
+    h.store.db().state().current_xid = 41;
+    h.store.insert_records(T, 0, &records).unwrap();
+    h.store.db().state().current_xid = 42;
+    h.store.insert_records(T, 0, &records).unwrap();
+    assert_eq!(
+        h.store.metrics().skipped.load(Ordering::Relaxed),
+        0,
+        "nothing is counted before the commit"
+    );
+    h.store.db().state().committed_xids.insert(41);
+    h.store.take_sync_holds();
+    assert_eq!(
+        h.store.metrics().skipped.load(Ordering::Relaxed),
+        per_request
+    );
+    drain(&h);
+    // With shadow_metrics_enabled off the log counter still moves; the table does not.
+    h.store.db().state().settings.metrics_enabled = false;
+    h.store.db().state().current_xid = 43;
+    h.store.insert_records(T, 0, &records).unwrap();
+    h.store.db().state().committed_xids.insert(43);
+    h.store.take_sync_holds();
+    assert_eq!(
+        h.store.metrics().skipped.load(Ordering::Relaxed),
+        2 * per_request
+    );
+    drain(&h);
+    h.store.db().state().settings.metrics_enabled = true;
+    drain(&h);
+    assert_eq!(
+        h.store.db().state().metrics[&(T, 0)].messages_skipped,
+        i64::try_from(per_request).unwrap()
+    );
+}
+
+/// With pg_kafka.shadow_mode_enabled off the tick runs only while something is left to
+/// settle: acks (in the channel or kept for a retry), counts not written, an orphan
+/// sweep that is due. A tick that settles them leaves nothing, and no tick is due.
+#[test]
+fn a_settling_tick_is_due_only_while_acks_or_counts_are_left() {
+    let h = async_harness(16);
+    // The worker's first orphan sweep is due from the start.
+    assert!(h.store.settling_tick_due(OUTBOX_POLL_INTERVAL));
+    drain(&h);
+    assert!(!h.store.settling_tick_due(OUTBOX_POLL_INTERVAL));
+
+    // An ack arrives after the switch went off.
+    let key = RowKey::new(T, 0, 0);
+    seed_rows(&h.store, &[key]);
+    h.store.poll_and_forward_outbox().unwrap();
+    sent_records(&h);
+    h.acks.send(ok_ack(key, 9)).unwrap();
+    assert!(!h
+        .store
+        .settling_tick_due(OUTBOX_POLL_INTERVAL.saturating_sub(Duration::from_millis(1))));
+    assert!(h.store.settling_tick_due(OUTBOX_POLL_INTERVAL));
+    // Its count's row is held: the ack is applied, the count is left.
+    h.store.db().state().held_metrics.insert((T, 0));
+    drain(&h);
+    assert_eq!(h.store.db().row(key).unwrap().external_offset, Some(9));
+    assert!(
+        h.store.settling_tick_due(OUTBOX_POLL_INTERVAL),
+        "a count is left"
+    );
+    h.store.db().state().held_metrics.clear();
+    drain(&h);
+    assert_eq!(h.store.db().state().metrics[&(T, 0)].messages_forwarded, 1);
+    assert!(!h.store.settling_tick_due(OUTBOX_POLL_INTERVAL));
+    assert!(!h.store.settling_tick_due(Duration::from_secs(3600)));
+
+    // A failing tick's backoff holds for the settling tick too.
+    h.acks.send(skipped_ack(key)).unwrap();
+    h.store.note_outbox_tick(TickOutcome::Failed);
+    assert!(!h.store.settling_tick_due(OUTBOX_POLL_INTERVAL));
 }
 
 #[test]

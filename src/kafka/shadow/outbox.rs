@@ -21,7 +21,10 @@
 //! No statement a client request runs writes `kafka.shadow_metrics`: its rows are
 //! shared counters another session can hold (an operator's `SELECT ... FOR UPDATE`),
 //! and a request waiting for one stalled the DB thread. The counts are kept in memory
-//! and added by the outbox tick ([`ShadowDb::add_metrics`]), which skips a held row.
+//! and written by the worker after everything else an outbox tick does
+//! ([`ShadowDb::add_metrics`], [`ShadowDb::insert_metrics`]), skipping a held row and
+//! giving up at once on any other lock; a deleted topic's rows are removed the same way
+//! ([`ShadowDb::delete_orphan_metrics`]), not by DeleteTopics.
 
 use super::config::TopicShadowConfig;
 use super::{ForwardRecord, KeyColumns, RowKey};
@@ -161,6 +164,12 @@ pub struct MetricsDelta {
     pub failed: i64,
     /// The highest local offset delivered (`last_forwarded_offset`), -1 for none.
     pub last_forwarded_offset: i64,
+    /// When the latest of the deliveries happened (`last_forwarded_at`), in
+    /// microseconds since the Unix epoch ([`ForwardAck::at_micros`]); `None` without a
+    /// delivery. The count may be written much later (a held row, shadow mode off).
+    ///
+    /// [`ForwardAck::at_micros`]: super::ForwardAck::at_micros
+    pub last_forwarded_at: Option<i64>,
 }
 
 impl Default for MetricsDelta {
@@ -170,6 +179,7 @@ impl Default for MetricsDelta {
             skipped: 0,
             failed: 0,
             last_forwarded_offset: -1,
+            last_forwarded_at: None,
         }
     }
 }
@@ -181,11 +191,45 @@ impl MetricsDelta {
         self.skipped = self.skipped.saturating_add(other.skipped);
         self.failed = self.failed.saturating_add(other.failed);
         self.last_forwarded_offset = self.last_forwarded_offset.max(other.last_forwarded_offset);
+        // `None` orders below every `Some`.
+        self.last_forwarded_at = self.last_forwarded_at.max(other.last_forwarded_at);
     }
 }
 
 /// Per-partition `kafka.shadow_metrics` counts not written yet.
 pub type MetricsDeltas = HashMap<(i32, i32), MetricsDelta>;
+
+/// What [`ShadowDb::add_metrics`] did with a batch of counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetricsAdded {
+    /// Partitions whose row was updated: their counts are in the table.
+    pub written: Vec<(i32, i32)>,
+    /// Partitions with no row the statement could see: [`ShadowDb::insert_metrics`]
+    /// creates it. (A partition in neither list has a row another transaction holds.)
+    pub missing: Vec<(i32, i32)>,
+}
+
+/// Most rows one [`ShadowDb::delete_orphan_metrics`] call deletes: what the DB thread
+/// spends on one call stays bounded however many partitions the deleted topics had.
+pub const ORPHAN_METRICS_BATCH: i64 = 10_000;
+
+/// What one [`ShadowDb::delete_orphan_metrics`] call found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrphansDeleted {
+    /// Rows whose topic no longer exists, counted up to one more than
+    /// [`ORPHAN_METRICS_BATCH`].
+    pub found: u64,
+    /// How many of them were deleted (the others are held by another transaction, or
+    /// beyond the batch).
+    pub deleted: u64,
+}
+
+impl OrphansDeleted {
+    /// Whether rows are left for another call.
+    pub fn more_left(&self) -> bool {
+        self.found > self.deleted
+    }
+}
 
 /// What one batch of failure acks did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -214,19 +258,34 @@ pub struct AcksApplied {
     pub held: Vec<RowKey>,
 }
 
-/// Add per-partition counts to `kafka.shadow_metrics` ([`ShadowDb::add_metrics`];
-/// `$1`/`$2` the keys, `$3`-`$5` the forwarded, skipped and failed counts, `$6` the
-/// highest offset delivered or -1). A partition's existing row is locked
-/// `FOR UPDATE SKIP LOCKED` (a primary-key probe per partition) and updated; one another
-/// transaction holds is left out. A missing row is inserted (`ON CONFLICT DO NOTHING`: a
-/// row committed since the statement's snapshot is left for the next call). Returns the
-/// keys of the rows updated or inserted. `last_forwarded_at` moves only with deliveries.
+/// The columns every metrics statement takes its counts in: `$1`/`$2` the keys, `$3`-`$5`
+/// the forwarded, skipped and failed counts, `$6` the highest offset delivered or -1,
+/// `$7` the latest delivery time in microseconds since the Unix epoch or NULL.
+const METRICS_DELTAS_CTE: &str = "
+    d AS (
+        SELECT * FROM unnest($1::int4[], $2::int4[], $3::int8[], $4::int8[], $5::int8[],
+                             $6::int8[], $7::int8[]) AS d(t, p, f, s, x, o, a)
+    )";
+
+/// `a` (microseconds since the Unix epoch) as the `TIMESTAMP` the column holds: local
+/// time in the session's time zone, as the `NOW()` it replaces was. `int8 * interval`
+/// is exact here (microseconds are far below 2^53).
+const DELIVERED_AT_SQL: &str = "('epoch'::timestamptz + a * interval '1 microsecond')::timestamp";
+
+/// Add counts to the partitions' existing `kafka.shadow_metrics` rows
+/// ([`ShadowDb::add_metrics`]; parameters as [`METRICS_DELTAS_CTE`]). A partition's row
+/// is locked `FOR UPDATE SKIP LOCKED` (a primary-key probe per partition) and updated;
+/// one another transaction holds is left out. Returns the keys updated (`missing`
+/// false) and the keys with no visible row (`missing` true), which
+/// [`INSERT_METRICS_SQL`] creates in a statement, and a subtransaction, of its own: an
+/// insert that meets a row another open transaction inserted waits for that transaction
+/// whatever it says (`ON CONFLICT` included), and must not take the updates down with
+/// it. `last_forwarded_at` moves only with deliveries, to the latest delivery's time.
 /// Cost: one probe and at most one write per partition with counts.
-const ADD_METRICS_SQL: &str = "
-WITH d AS (
-    SELECT * FROM unnest($1::int4[], $2::int4[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
-        AS d(t, p, f, s, x, o)
-),
+fn add_metrics_sql() -> String {
+    format!(
+        "
+WITH {METRICS_DELTAS_CTE},
 locked AS (
     SELECT d.* FROM d
     CROSS JOIN LATERAL (
@@ -236,7 +295,7 @@ locked AS (
     ) l
 ),
 missing AS (
-    SELECT d.* FROM d
+    SELECT d.t, d.p FROM d
     WHERE NOT EXISTS (
         SELECT 1 FROM kafka.shadow_metrics m WHERE m.topic_id = d.t AND m.partition_id = d.p
     )
@@ -247,21 +306,68 @@ upd AS (
         messages_skipped = m.messages_skipped + l.s,
         messages_failed = m.messages_failed + l.x,
         last_forwarded_offset = GREATEST(m.last_forwarded_offset, l.o),
-        last_forwarded_at = CASE WHEN l.f > 0 THEN NOW() ELSE m.last_forwarded_at END
+        last_forwarded_at = GREATEST(m.last_forwarded_at, {DELIVERED_AT_SQL})
     FROM locked l
     WHERE m.topic_id = l.t AND m.partition_id = l.p
     RETURNING m.topic_id, m.partition_id
-),
+)
+SELECT topic_id, partition_id, false AS missing FROM upd
+UNION ALL
+SELECT t, p, true FROM missing"
+    )
+}
+
+/// Create the `kafka.shadow_metrics` rows of partitions that have none
+/// ([`ShadowDb::insert_metrics`]; parameters as [`METRICS_DELTAS_CTE`]), holding their
+/// counts. Returns the keys that are settled: the rows inserted, and the keys whose
+/// topic no longer exists (`kafka.topics`), for which nothing is inserted: the table
+/// has no foreign key, so a count that outlived its topic would leave a row nothing
+/// removes. A key whose row was committed since the statement's snapshot
+/// (`ON CONFLICT DO NOTHING`) is not returned: the next write updates it.
+fn insert_metrics_sql() -> String {
+    format!(
+        "
+WITH {METRICS_DELTAS_CTE},
 ins AS (
     INSERT INTO kafka.shadow_metrics (topic_id, partition_id, messages_forwarded,
         messages_skipped, messages_failed, last_forwarded_offset, last_forwarded_at)
-    SELECT t, p, f, s, x, o, CASE WHEN f > 0 THEN NOW() END FROM missing
+    SELECT t, p, f, s, x, o, {DELIVERED_AT_SQL} FROM d
+    WHERE EXISTS (SELECT 1 FROM kafka.topics tp WHERE tp.id = d.t)
     ON CONFLICT (topic_id, partition_id) DO NOTHING
     RETURNING topic_id, partition_id
 )
-SELECT topic_id, partition_id FROM upd
+SELECT topic_id, partition_id FROM ins
 UNION ALL
-SELECT topic_id, partition_id FROM ins";
+SELECT d.t, d.p FROM d WHERE NOT EXISTS (SELECT 1 FROM kafka.topics tp WHERE tp.id = d.t)"
+    )
+}
+
+/// Delete up to `$1` `kafka.shadow_metrics` rows whose topic no longer exists
+/// ([`ShadowDb::delete_orphan_metrics`]) and report how many there are (counted up to
+/// `$1 + 1`) and how many were deleted. A row another transaction holds is skipped
+/// (`SKIP LOCKED` under the `LIMIT`, so held rows do not use the batch up). The victims
+/// are joined back by primary key, and both reads are one pass over the table
+/// anti-joined to `kafka.topics`: a scan and a hash or index join whatever the
+/// statistics say, never a row-by-row comparison against a list. Cost: two passes over
+/// `kafka.shadow_metrics` (one row per partition that ever had a count), at most `$1`
+/// deletes.
+const DELETE_ORPHAN_METRICS_SQL: &str = "
+WITH victims AS MATERIALIZED (
+    SELECT o.topic_id, o.partition_id FROM kafka.shadow_metrics o
+    WHERE NOT EXISTS (SELECT 1 FROM kafka.topics t WHERE t.id = o.topic_id)
+    LIMIT $1
+    FOR UPDATE OF o SKIP LOCKED
+),
+del AS (
+    DELETE FROM kafka.shadow_metrics m USING victims v
+    WHERE m.topic_id = v.topic_id AND m.partition_id = v.partition_id
+    RETURNING 1
+)
+SELECT (SELECT count(*) FROM (
+            SELECT 1 FROM kafka.shadow_metrics o
+            WHERE NOT EXISTS (SELECT 1 FROM kafka.topics t WHERE t.id = o.topic_id)
+            LIMIT $1 + 1) f) AS found,
+       (SELECT count(*) FROM del) AS deleted";
 
 /// Lock the outbox rows of a batch of acks (`$1`-`$3`, their keys) and report what it
 /// found: the ctids and keys of the pending rows it locked (one primary-key probe per
@@ -431,12 +537,25 @@ pub trait ShadowDb {
     /// existing rows are left alone.
     fn insert_outbox_rows(&self, rows: &[RowKey]) -> Result<()>;
 
-    /// Add per-partition counts to `kafka.shadow_metrics`, in the current transaction,
-    /// creating missing rows. A row another transaction holds is skipped, not waited
-    /// for (only the outbox tick calls this; client requests never write the table).
-    /// Returns the partitions whose counts were added; the others' are to be added
-    /// again later.
-    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>>;
+    /// Add per-partition counts to the partitions' existing `kafka.shadow_metrics`
+    /// rows, in the current transaction. A row another transaction holds is skipped,
+    /// not waited for (only the worker's metrics write calls this; client requests
+    /// never write the table). Returns the partitions whose counts were added and those
+    /// that have no row yet; the counts of every other are to be added again later.
+    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<MetricsAdded>;
+
+    /// Create the `kafka.shadow_metrics` rows of partitions [`add_metrics`] found
+    /// missing, holding their counts, in the current transaction. Returns the
+    /// partitions settled: those inserted, and those whose topic no longer exists (their
+    /// counts are dropped, nothing is inserted).
+    ///
+    /// [`add_metrics`]: Self::add_metrics
+    fn insert_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>>;
+
+    /// Delete `kafka.shadow_metrics` rows whose topic no longer exists, in the current
+    /// transaction: at most [`ORPHAN_METRICS_BATCH`] of them, skipping any another
+    /// transaction holds.
+    fn delete_orphan_metrics(&self) -> Result<OrphansDeleted>;
 
     /// Insert, in the current transaction, a pending outbox row for each pending
     /// (uncommitted) record of the producer's transaction that routing selects: every
@@ -1086,41 +1205,64 @@ impl ShadowDb for SpiShadowDb {
         })
     }
 
-    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
+    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<MetricsAdded> {
+        use pgrx::prelude::*;
+        let mut added = MetricsAdded::default();
+        if deltas.is_empty() {
+            return Ok(added);
+        }
+        Spi::connect_mut(|client| {
+            let table = client.update(&add_metrics_sql(), None, &metrics_delta_args(deltas))?;
+            for row in table {
+                let key = (
+                    row.get_by_name("topic_id")?.unwrap_or(0),
+                    row.get_by_name("partition_id")?.unwrap_or(0),
+                );
+                if row.get_by_name("missing")?.unwrap_or(false) {
+                    added.missing.push(key);
+                } else {
+                    added.written.push(key);
+                }
+            }
+            Ok(added)
+        })
+    }
+
+    fn insert_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
         use pgrx::prelude::*;
         if deltas.is_empty() {
             return Ok(Vec::new());
         }
-        let topics: Vec<i32> = deltas.iter().map(|((t, _), _)| *t).collect();
-        let partitions: Vec<i32> = deltas.iter().map(|((_, p), _)| *p).collect();
-        let forwarded: Vec<i64> = deltas.iter().map(|(_, d)| d.forwarded).collect();
-        let skipped: Vec<i64> = deltas.iter().map(|(_, d)| d.skipped).collect();
-        let failed: Vec<i64> = deltas.iter().map(|(_, d)| d.failed).collect();
-        let offsets: Vec<i64> = deltas
-            .iter()
-            .map(|(_, d)| d.last_forwarded_offset)
-            .collect();
         Spi::connect_mut(|client| {
-            let table = client.update(
-                ADD_METRICS_SQL,
-                None,
-                &[
-                    topics.into(),
-                    partitions.into(),
-                    forwarded.into(),
-                    skipped.into(),
-                    failed.into(),
-                    offsets.into(),
-                ],
-            )?;
-            let mut written = Vec::with_capacity(table.len());
+            let table = client.update(&insert_metrics_sql(), None, &metrics_delta_args(deltas))?;
+            let mut settled = Vec::with_capacity(table.len());
             for row in table {
-                written.push((
+                settled.push((
                     row.get_by_name("topic_id")?.unwrap_or(0),
                     row.get_by_name("partition_id")?.unwrap_or(0),
                 ));
             }
-            Ok(written)
+            Ok(settled)
+        })
+    }
+
+    fn delete_orphan_metrics(&self) -> Result<OrphansDeleted> {
+        use pgrx::prelude::*;
+        Spi::connect_mut(|client| {
+            let table = client.update(
+                DELETE_ORPHAN_METRICS_SQL,
+                Some(1),
+                &[ORPHAN_METRICS_BATCH.into()],
+            )?;
+            let row = table.first();
+            let count = |name: &str| -> Result<u64> {
+                let n: i64 = row.get_by_name(name)?.unwrap_or(0);
+                Ok(u64::try_from(n).unwrap_or(0))
+            };
+            Ok(OrphansDeleted {
+                found: count("found")?,
+                deleted: count("deleted")?,
+            })
         })
     }
 
@@ -1429,6 +1571,31 @@ impl ShadowDb for SpiShadowDb {
             pgrx::pg_sys::TransactionIdDidCommit(pgrx::pg_sys::TransactionId::from_inner(xid))
         }
     }
+}
+
+/// The seven array arguments of [`METRICS_DELTAS_CTE`].
+fn metrics_delta_args(
+    deltas: &[((i32, i32), MetricsDelta)],
+) -> [pgrx::datum::DatumWithOid<'static>; 7] {
+    let topics: Vec<i32> = deltas.iter().map(|((t, _), _)| *t).collect();
+    let partitions: Vec<i32> = deltas.iter().map(|((_, p), _)| *p).collect();
+    let forwarded: Vec<i64> = deltas.iter().map(|(_, d)| d.forwarded).collect();
+    let skipped: Vec<i64> = deltas.iter().map(|(_, d)| d.skipped).collect();
+    let failed: Vec<i64> = deltas.iter().map(|(_, d)| d.failed).collect();
+    let offsets: Vec<i64> = deltas
+        .iter()
+        .map(|(_, d)| d.last_forwarded_offset)
+        .collect();
+    let delivered_at: Vec<Option<i64>> = deltas.iter().map(|(_, d)| d.last_forwarded_at).collect();
+    [
+        topics.into(),
+        partitions.into(),
+        forwarded.into(),
+        skipped.into(),
+        failed.into(),
+        offsets.into(),
+        delivered_at.into(),
+    ]
 }
 
 /// The `(topic_id, partition_id, local_offset)` of every row a statement returned.

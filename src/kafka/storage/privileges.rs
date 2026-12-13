@@ -27,9 +27,11 @@ pub const WORKER_ROLE: &str = "pgkafka_worker";
 ///
 /// * DELETE needs SELECT for its WHERE clause; `INSERT ... ON CONFLICT DO UPDATE`
 ///   needs UPDATE.
-/// * `partition_offsets` and `shadow_metrics` are only inserted/upserted, never
-///   deleted directly (rows go with their topic through ON DELETE CASCADE, which runs
-///   with the table owner's rights).
+/// * `partition_offsets` is only inserted/upserted, never deleted directly (rows go
+///   with their topic through ON DELETE CASCADE, which runs with the table owner's
+///   rights).
+/// * `shadow_metrics` has no foreign key to `kafka.topics`: the worker deletes the rows
+///   of deleted topics itself (the shadow outbox tick's orphan sweep).
 /// * `shadow_config` is only read (operators manage it).
 pub const WORKER_TABLE_GRANTS: &[(&str, &[&str])] = &[
     // Runtime metrics, flushed by one upsert per tick (kafka/metrics.rs FLUSH_SQL).
@@ -67,7 +69,10 @@ pub const WORKER_TABLE_GRANTS: &[(&str, &[&str])] = &[
         "kafka.shadow_tracking",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
     ),
-    ("kafka.shadow_metrics", &["SELECT", "INSERT", "UPDATE"]),
+    (
+        "kafka.shadow_metrics",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
     // SASL credential lookups (kafka/auth/credentials.rs), read only.
     ("kafka.sasl_credentials", &["SELECT"]),
     // The idempotent batch cache (upsert + trim) and the partitions and groups
