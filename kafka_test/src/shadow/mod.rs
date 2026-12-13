@@ -26,6 +26,7 @@ pub mod external_client;
 mod held_metrics;
 pub mod helpers;
 mod lag_view;
+mod metrics_locks;
 pub mod no_duplicates;
 mod outbox_robustness;
 pub mod percentage_routing;
@@ -87,6 +88,9 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         pipelined::test_shadow_gucs_take_effect_on_reload: sequential,
         lag_view::test_shadow_lag_view_is_per_partition,
         held_metrics::test_shadow_held_metrics_row_fails_no_request: sequential,
+        metrics_locks::test_shadow_metrics_holders_cost_forwarding_nothing: sequential, // Locks kafka.shadow_metrics; timing
+        metrics_locks::test_shadow_backlog_is_settled_with_shadow_mode_off: sequential, // Mutates shadow_mode_enabled, test_forward_ack_delay_ms
+        metrics_locks::test_shadow_metrics_rows_go_with_their_topic: sequential,
         // Outbox under stress and failure
         outbox_robustness::test_shadow_max_retries_refuses_zero: sequential,
         outbox_robustness::test_shadow_backlog_does_not_starve_other_topics: sequential,
