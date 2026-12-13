@@ -133,6 +133,21 @@ ways:
   the end of a transaction open during the change wakes all its partitions' long polls,
   as before.
 
+- **`kafka.shadow_metrics`: the worker needs DELETE.** The worker now removes the
+  `kafka.shadow_metrics` rows of deleted topics itself (after a DeleteTopics, at worker
+  start and every 10 minutes). The 0.0.0 -> 0.1.0 upgrade script and a fresh install grant
+  the privilege. On a 0.1.0 schema created by an earlier build, run once as a superuser:
+
+  ```sql
+  GRANT DELETE ON kafka.shadow_metrics TO pgkafka_worker;
+  ```
+
+  Without it the worker logs `Shadow metrics: rows of deleted topics not removed from
+  kafka.shadow_metrics ...` (sparsely, retrying with a backoff of up to 5 minutes) and the
+  rows of deleted topics stay. Forwarding, acks and the counts of existing topics are
+  unaffected. No manual cleanup is needed after the grant: the next sweep removes the
+  orphan rows.
+
 Re-creating the extension (`DROP EXTENSION pg_kafka CASCADE; CREATE EXTENSION pg_kafka`,
 which deletes its data) applies every change at once and is the way for any schema older
 than the ones this recipe was checked against. To keep the data, run the following as the
@@ -248,6 +263,81 @@ not add: re-create the extension. A 0.0.0 schema upgraded with this build's `ALT
 EXTENSION pg_kafka UPDATE` needs none of this.
 
 ## Ids and settings an earlier build accepted
+
+### Group ids and transactional ids over 1,024 bytes
+
+This build stores group ids and transactional ids of at most 1,024 bytes and refuses a
+request that would store a longer one (InitProducerId and AddOffsetsToTxn with
+INVALID_REQUEST for the transactional id; OffsetCommit, AddOffsetsToTxn, JoinGroup,
+SyncGroup, Heartbeat and LeaveGroup with INVALID_GROUP_ID for the group id;
+`docs/PROTOCOL_DEVIATIONS.md`, "Group and transactional ids over 1,024 bytes"). Earlier
+builds stored a longer id when its index rows happened to fit after compression (an id of
+repeated text at up to 32,767 bytes) and failed the request with UNKNOWN_SERVER_ERROR
+when they did not (from about 2,700 bytes of text that does not compress).
+
+Rows stored under longer ids are kept and need no migration:
+
+- a group's committed offsets are still read (OffsetFetch), listed (ListGroups), described
+  and deleted (DeleteGroups); a new OffsetCommit or JoinGroup for the group is refused, so
+  move its consumers to a shorter `group.id`. They start from their `auto.offset.reset`
+  policy, unless the offsets are copied first, with the old group's consumers stopped:
+
+  ```sql
+  INSERT INTO kafka.consumer_offsets (group_id, topic_id, partition_id, committed_offset, metadata)
+  SELECT '<new group id>', topic_id, partition_id, committed_offset, metadata
+  FROM kafka.consumer_offsets WHERE group_id = '<old group id>';
+  ```
+- a transactional producer that is running keeps producing and ending its transactions
+  until it next calls InitProducerId (a restart), which is refused, and its
+  AddOffsetsToTxn is refused at once: give it a shorter `transactional.id`. A
+  transaction it left open is aborted by its timeout as usual, and the rows of the old id
+  are pruned by the retention sweep once idle for the usual 7 days.
+
+To find them, as a superuser in the database the worker serves:
+
+```sql
+SELECT 'consumer_offsets' AS tbl, left(group_id, 40) AS id_prefix,
+       octet_length(group_id) AS bytes, count(*) AS rows
+FROM kafka.consumer_offsets WHERE octet_length(group_id) > 1024 GROUP BY 1, 2, 3
+UNION ALL
+SELECT 'transactions', left(transactional_id, 40), octet_length(transactional_id), 1
+FROM kafka.transactions WHERE octet_length(transactional_id) > 1024;
+```
+
+### The duplicate index `kafka.idx_producer_ids_txn_id`
+
+`kafka.producer_ids` had two indexes on `transactional_id` with the same predicate: the
+unique `idx_producer_ids_txn_id_unique`, which every lookup uses, and a non-unique
+`idx_producer_ids_txn_id`, which every InitProducerId of a transactional producer
+maintained and nothing read. This build's schema has only the unique one, and `ALTER
+EXTENSION pg_kafka UPDATE` from 0.0.0 drops the other. A 0.1.0 schema made by an earlier
+build keeps it; it is harmless, and can be dropped at any time (a brief ACCESS EXCLUSIVE
+lock on `kafka.producer_ids`; use a `lock_timeout`):
+
+```sql
+SET lock_timeout = '2s';
+DROP INDEX IF EXISTS kafka.idx_producer_ids_txn_id;
+```
+
+### Admin error answers and group expiry
+
+Admin error answers now follow Kafka 3.7: IncrementalAlterConfigs, CreateTopics and
+CreatePartitions return Kafka's codes and messages, and a request whose error message would
+exceed 32,767 bytes is answered UNKNOWN_SERVER_ERROR as a whole. DescribeGroups and Metadata
+report authorized operations when asked. An Empty consumer group without committed offsets
+is forgotten after 10 minutes, where it was 24 hours. Nothing to do on upgrade.
+
+### Producer ids are pruned after 7 to 10.5 idle days
+
+The retention sweep removes a producer id (and its sequence state) once it has been idle
+for `transactional.id.expiration.ms`' default of 7 days. A Produce refreshes a producer's
+activity time only when it is more than 3.5 days old (one row update per producer every few
+days, not one per batch), so the time the sweep reads can lag the last Produce by up to 3.5
+days. Earlier builds made up for that by reading every sequence row of every candidate in
+each statement; this build prunes a producer whose activity time is older than 10.5 days
+instead, which is known from the producer's own row: a producer is pruned between 7 and
+10.5 days after its last Produce (a transactional producer's InitProducerId and transaction
+ends refresh the time at once). Nothing to do on upgrade.
 
 ### Group ids, transactional ids and topic names over 32,767 bytes
 
