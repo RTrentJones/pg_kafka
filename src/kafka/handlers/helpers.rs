@@ -173,9 +173,9 @@ pub fn validate_topic_name(name: &str) -> Result<(), &'static str> {
 
 /// The message Kafka 3.7's `Topic.validate` refuses `name` with
 /// (`InvalidTopicException`, which DescribeConfigs and IncrementalAlterConfigs answer as
-/// INVALID_TOPIC_EXCEPTION), or `None` for a valid name. Kafka quotes the name whole; a
-/// message that would then be longer than a protocol string may be is cut by
-/// [`bounded_message`].
+/// INVALID_TOPIC_EXCEPTION, as CreateTopics does), or `None` for a valid name. Kafka quotes
+/// the name whole; when the message is then longer than a protocol string
+/// ([`fits_protocol_string`]) the request fails as a whole.
 pub fn invalid_topic_message(name: &str) -> Option<String> {
     let detail = match invalid_topic_name(name)? {
         InvalidTopicName::Empty => "the empty string is not allowed".to_string(),
@@ -191,14 +191,23 @@ pub fn invalid_topic_message(name: &str) -> Option<String> {
     Some(format!("Topic name is invalid: {detail}"))
 }
 
+/// Whether `message` fits a protocol string (32,767 bytes of UTF-8). Kafka 3.7 cannot send a
+/// response holding a longer one, at any version, and answers the whole request
+/// UNKNOWN_SERVER_ERROR instead; the handlers whose Kafka-worded messages quote client
+/// strings (DescribeConfigs, IncrementalAlterConfigs, CreateTopics) do the same.
+pub fn fits_protocol_string(message: &str) -> bool {
+    message.len() <= kafka_protocol::protocol::types::MAX_STRING_LENGTH
+}
+
 /// What a message ends with when [`bounded_message`] cuts it.
 const CUT_MARKER: &str = "...";
 
 /// `message` as a response's error message: unchanged when it fits a protocol string
-/// (32,767 bytes), else cut at a character boundary to end in "..." within that length. A
-/// message quoting a client's strings (topic or config names of up to 32,767 bytes each)
-/// can be longer, and a non-flexible response could not encode it (the connection would
-/// close) nor the Java client read it.
+/// (32,767 bytes), else cut at a character boundary to end in "..." within that length. For
+/// pg_kafka's own messages (a storage error's text, which can quote a client's strings of
+/// up to 32,767 bytes each): a longer one could not be encoded by a non-flexible response
+/// (the connection would close) nor read by the Java client. A message worded as Kafka
+/// words it is never cut; see [`fits_protocol_string`].
 pub fn bounded_message(mut message: String) -> StrBytes {
     let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
     if message.len() > max {
@@ -348,12 +357,22 @@ mod tests {
         let cut = bounded_message("€".repeat(max));
         assert!(cut.len() <= max && cut.len() > max - 6, "{}", cut.len());
         assert!(cut.ends_with("€..."));
-        // The longest name quoted in a Topic.validate message is cut, not refused.
-        let message = invalid_topic_message(&"a".repeat(max)).unwrap();
-        assert!(message.len() > max);
-        let cut = bounded_message(message);
-        assert_eq!(cut.len(), max);
-        assert!(cut.starts_with("Topic name is invalid: the length of 'aaa"));
+    }
+
+    /// `Topic.validate`'s message for a name that is too long adds 81 bytes to the name: it
+    /// fits a protocol string up to a name of 32,686 bytes (checked against a 3.7 broker,
+    /// which answers that name INVALID_TOPIC_EXCEPTION and one byte more
+    /// UNKNOWN_SERVER_ERROR).
+    #[test]
+    fn test_fits_protocol_string() {
+        let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+        let message = |len: usize| invalid_topic_message(&"a".repeat(len)).unwrap();
+        assert_eq!(message(max - 81).len(), max);
+        assert!(fits_protocol_string(&message(max - 81)));
+        assert!(!fits_protocol_string(&message(max - 80)));
+        // Bytes, not characters.
+        assert!(fits_protocol_string(&"é".repeat(max / 2)));
+        assert!(!fits_protocol_string(&"é".repeat(max / 2 + 1)));
     }
 
     // ========== TopicResolution Enum Tests ==========

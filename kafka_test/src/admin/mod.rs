@@ -9,6 +9,7 @@
 pub(crate) mod configs;
 mod create_validation;
 mod delete_cost;
+mod kafka_answers;
 mod total_partitions;
 
 use crate::common::create_admin_client;
@@ -686,6 +687,9 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         configs::test_config_api_answers_match_kafka,
         configs::test_incremental_alter_configs_duplicate_keys,
         configs::test_config_apis_refuse_invalid_topic_names_as_kafka,
+        kafka_answers::test_incremental_alter_configs_checks_in_kafkas_order,
+        kafka_answers::test_overlong_error_message_fails_the_request,
+        kafka_answers::test_create_topics_and_partitions_messages_match_kafka,
         test_create_multiple_topics,
         test_create_topic_invalid_name,
         test_create_partitions_not_found,

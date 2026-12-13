@@ -15,7 +15,10 @@ use kafka_protocol::messages::delete_topics_response::{
 use kafka_protocol::messages::{GroupId, TopicName};
 use kafka_protocol::protocol::StrBytes;
 
-use super::helpers::{bounded_message, resolve_topics, validate_topic_name};
+use super::helpers::{
+    bounded_message, fits_protocol_string, invalid_topic_message, resolve_topics,
+    validate_topic_name,
+};
 use crate::kafka::constants::{
     ERROR_GROUP_ID_NOT_FOUND, ERROR_INVALID_PARTITIONS, ERROR_INVALID_REPLICATION_FACTOR,
     ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_NON_EMPTY_GROUP,
@@ -31,8 +34,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 ///
 /// Validates each topic as Kafka 3.7 does and creates the valid ones:
 /// - a name repeated in the request: one result, INVALID_REQUEST ("Duplicate topic name.");
-/// - an invalid name, or one that collides with an existing topic once '.' and '_' are treated
-///   as equal (`a.b` vs `a_b`): INVALID_TOPIC_EXCEPTION;
+/// - an invalid name (with `Topic.validate`'s message, which quotes the name), or one that
+///   collides with an existing topic once '.' and '_' are treated as equal (`a.b` vs `a_b`):
+///   INVALID_TOPIC_EXCEPTION;
 /// - `num_partitions` 0 or below -1, or above `pg_kafka.max_partitions_per_topic`:
 ///   INVALID_PARTITIONS (-1 means `pg_kafka.default_partitions`, capped at the maximum);
 /// - `replication_factor` other than 1 or -1 (the default): INVALID_REPLICATION_FACTOR, since
@@ -41,6 +45,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// - a topic that would take the partitions of all topics, with the ones the request creates
 ///   before it (or, with `validate_only`, would create), above `pg_kafka.max_total_partitions`:
 ///   POLICY_VIOLATION.
+///
+/// A name of 32,687 bytes or more makes `Topic.validate`'s message longer than a protocol
+/// string (32,767 bytes), which Kafka 3.7 cannot send at any version: it answers the request
+/// as a whole, every topic UNKNOWN_SERVER_ERROR with a null message, and so does pg_kafka,
+/// which then creates none of the request's topics (Kafka creates the valid ones and still
+/// reports them failed).
 pub fn handle_create_topics(
     ctx: &HandlerContext,
     topics: Vec<CreateTopicRequest>,
@@ -68,13 +78,22 @@ pub fn handle_create_topics(
     };
     let mut reported = HashSet::new();
     let mut budget = PartitionBudget::new(ctx.store);
+    // A repeated name is answered "Duplicate topic name." before its name is validated.
+    let request_failed = topics.iter().any(|t| {
+        !repeated.contains(&t.name)
+            && invalid_topic_message(&t.name).is_some_and(|m| !fits_protocol_string(&m))
+    });
 
     let mut results = Vec::new();
     for topic in topics {
         if !reported.insert(topic.name.clone()) {
             continue;
         }
-        results.push(if repeated.contains(&topic.name) {
+        results.push(if request_failed {
+            let mut result = failed_topic(&topic.name, ERROR_UNKNOWN_SERVER_ERROR, String::new());
+            result.error_message = None;
+            result
+        } else if repeated.contains(&topic.name) {
             failed_topic(
                 &topic.name,
                 ERROR_INVALID_REQUEST,
@@ -140,9 +159,10 @@ fn validate_new_topic(
     max_partitions: i32,
     existing: &std::result::Result<ExistingTopics, String>,
 ) -> std::result::Result<i32, (i16, String)> {
-    // Length, charset, and "."/".." in addition to empty.
-    validate_topic_name(&topic.name)
-        .map_err(|msg| (ERROR_INVALID_TOPIC_EXCEPTION, msg.to_string()))?;
+    // Empty, "." or "..", length and charset, with Kafka's message.
+    if let Some(message) = invalid_topic_message(&topic.name) {
+        return Err((ERROR_INVALID_TOPIC_EXCEPTION, message));
+    }
 
     // -1 means "use the broker default" (pg_kafka.default_partitions, capped like an
     // auto-created topic); any other value < 1 (e.g. 0) is rejected.
@@ -388,7 +408,11 @@ pub fn handle_delete_topics(
 /// Increases the partition count for existing topics.
 /// Cannot decrease partition count, and refuses growth above `pg_kafka.max_partitions_per_topic`
 /// (INVALID_PARTITIONS) or that would take the partitions of all topics above
-/// `pg_kafka.max_total_partitions` (POLICY_VIOLATION).
+/// `pg_kafka.max_total_partitions` (POLICY_VIOLATION). A count that is not an increase and a
+/// topic that does not exist are answered as Kafka 3.7 answers them in KRaft mode
+/// (`ReplicationControlManager.createPartitions`): INVALID_PARTITIONS "The topic <name>
+/// currently has N partition(s); M would not be an increase." or "Topic already has N
+/// partition(s).", and UNKNOWN_TOPIC_OR_PARTITION with a null message, whatever the name.
 pub fn handle_create_partitions(
     ctx: &HandlerContext,
     topics: Vec<CreatePartitionsTopicRequest>,
@@ -425,15 +449,15 @@ pub fn handle_create_partitions(
                 if topic.count < current_count {
                     result.error_code = ERROR_INVALID_PARTITIONS;
                     result.error_message = Some(bounded_message(format!(
-                        "Cannot reduce partition count from {} to {}",
-                        current_count, topic.count
+                        "The topic {} currently has {} partition(s); {} would not be an increase.",
+                        topic.name, current_count, topic.count
                     )));
                 } else if topic.count == current_count {
-                    // Kafka rejects a no-op partition count as INVALID_PARTITIONS
-                    // ("Topic already has N partitions") rather than silently succeeding.
+                    // Kafka rejects a no-op partition count as INVALID_PARTITIONS rather
+                    // than silently succeeding.
                     result.error_code = ERROR_INVALID_PARTITIONS;
                     result.error_message = Some(bounded_message(format!(
-                        "Topic already has {current_count} partitions"
+                        "Topic already has {current_count} partition(s)."
                     )));
                 } else if let Err(msg) = crate::kafka::limits::check_partition_count(
                     topic.count,
@@ -466,7 +490,7 @@ pub fn handle_create_partitions(
             }
             Ok(None) => {
                 result.error_code = ERROR_UNKNOWN_TOPIC_OR_PARTITION;
-                result.error_message = Some(StrBytes::from_static_str("Topic does not exist"));
+                result.error_message = None;
             }
             Err(&code) => {
                 result.error_code = code;
@@ -1198,6 +1222,123 @@ mod tests {
             handle_create_partitions(&ctx, vec![grow("a", 4), grow("b", 4)], false).unwrap();
         let codes: Vec<i16> = response.results.iter().map(|r| r.error_code).collect();
         assert_eq!(codes, [ERROR_NONE, ERROR_POLICY_VIOLATION]);
+    }
+
+    /// CreateTopics refuses a name with `Topic.validate`'s message, which quotes it. A name
+    /// whose message would be longer than a protocol string fails the whole request, as in
+    /// Kafka 3.7 (UNKNOWN_SERVER_ERROR and a null message for every topic, none created),
+    /// unless the name is repeated: that is answered "Duplicate topic name." first.
+    #[test]
+    fn test_create_topics_invalid_name_messages_and_overlong_failure() {
+        let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+        let fits = "x".repeat(max - 81);
+        let over = "x".repeat(max - 80);
+        let mut store = MockKafkaStore::new();
+        store.expect_total_partition_count().returning(|| Ok(0));
+        store.expect_colliding_topics().returning(|_| Ok(vec![]));
+        store
+            .expect_create_topic()
+            .withf(|name, _| name == "ok")
+            .times(2)
+            .returning(|_, _| Ok(1));
+        let coordinator = crate::kafka::GroupCoordinator::new();
+        let broker = crate::kafka::BrokerMetadata::new("localhost".to_string(), 9092);
+        let ctx = ctx_for(&store, &coordinator, &broker);
+        let answers = |names: &[&str]| -> Vec<(i16, Option<String>)> {
+            let topics = names.iter().map(|n| topic(n, 1, 1)).collect();
+            handle_create_topics(&ctx, topics, false)
+                .unwrap()
+                .topics
+                .iter()
+                .map(|t| {
+                    (
+                        t.error_code,
+                        t.error_message.as_ref().map(ToString::to_string),
+                    )
+                })
+                .collect()
+        };
+        let invalid = |detail: &str| {
+            (
+                ERROR_INVALID_TOPIC_EXCEPTION,
+                Some(format!("Topic name is invalid: {detail}")),
+            )
+        };
+        assert_eq!(
+            answers(&["", ".", "a b", &fits, "ok"]),
+            [
+                invalid("the empty string is not allowed"),
+                invalid("'.' is not allowed"),
+                invalid(
+                    "'a b' contains one or more characters other than ASCII alphanumerics, \
+                     '.', '_' and '-'"
+                ),
+                invalid(&format!(
+                    "the length of '{fits}' is longer than the max allowed length 249"
+                )),
+                (ERROR_NONE, None),
+            ]
+        );
+        assert_eq!(
+            answers(&["ok", &over, "a b"]),
+            vec![(ERROR_UNKNOWN_SERVER_ERROR, None); 3]
+        );
+        assert_eq!(
+            answers(&[&over, "ok", &over]),
+            [
+                (
+                    ERROR_INVALID_REQUEST,
+                    Some("Duplicate topic name.".to_string())
+                ),
+                (ERROR_NONE, None)
+            ]
+        );
+    }
+
+    /// CreatePartitions words a count that is not an increase as Kafka 3.7 does, and answers
+    /// a topic that does not exist with a null message.
+    #[test]
+    fn test_create_partitions_messages_match_kafka() {
+        let mut store = MockKafkaStore::new();
+        store.expect_total_partition_count().returning(|| Ok(0));
+        crate::testing::expect_topics(&mut store, |name| Ok((name == "t").then_some((1, 2))));
+        store.expect_set_topic_partition_count().times(0);
+        let coordinator = crate::kafka::GroupCoordinator::new();
+        let broker = crate::kafka::BrokerMetadata::new("localhost".to_string(), 9092);
+        let ctx = ctx_for(&store, &coordinator, &broker);
+        let answer = |name: &str, count: i32| {
+            let request = vec![CreatePartitionsTopicRequest {
+                name: name.to_string(),
+                count,
+            }];
+            let response = handle_create_partitions(&ctx, request, false).unwrap();
+            let r = &response.results[0];
+            (
+                r.error_code,
+                r.error_message.as_ref().map(ToString::to_string),
+            )
+        };
+        for count in [1, 0, -5] {
+            assert_eq!(
+                answer("t", count),
+                (
+                    ERROR_INVALID_PARTITIONS,
+                    Some(format!(
+                        "The topic t currently has 2 partition(s); {count} would not be an increase."
+                    ))
+                )
+            );
+        }
+        assert_eq!(
+            answer("t", 2),
+            (
+                ERROR_INVALID_PARTITIONS,
+                Some("Topic already has 2 partition(s).".to_string())
+            )
+        );
+        for name in ["ghost", "a b", ""] {
+            assert_eq!(answer(name, 3), (ERROR_UNKNOWN_TOPIC_OR_PARTITION, None));
+        }
     }
 
     /// Kafka 3.7 answers a CreatePartitions name given more than once with one

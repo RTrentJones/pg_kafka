@@ -15,6 +15,9 @@ const OP_SET: i8 = 0;
 const OP_DELETE: i8 = 1;
 const OP_APPEND: i8 = 2;
 
+/// A resource's alterations: (config name, operation, value).
+type Alterations = Vec<(String, i8, Option<String>)>;
+
 fn find_config<'a>(
     result: &'a kafka_protocol::messages::describe_configs_response::DescribeConfigsResult,
     name: &str,
@@ -694,14 +697,16 @@ fn test_handle_describe_configs_reports_kafka_config_types() {
 }
 
 /// As Kafka 3.7 answers them: a name Kafka does not accept is INVALID_TOPIC_EXCEPTION with
-/// `Topic.validate`'s message (cut to 32,767 bytes for the longest names), a valid name of no
+/// `Topic.validate`'s message (sent whole when it is exactly 32,767 bytes), a valid name of no
 /// topic UNKNOWN_TOPIC_OR_PARTITION with "" (DescribeConfigs) or "The topic '<name>' does not
-/// exist." (IncrementalAlterConfigs), and a stored topic whose name Kafka would refuse is
-/// still served.
+/// exist." (IncrementalAlterConfigs), the empty name INVALID_TOPIC_EXCEPTION (DescribeConfigs)
+/// or INVALID_REQUEST "Default topic resources are not allowed." (IncrementalAlterConfigs),
+/// and a stored topic whose name Kafka would refuse is still served.
 #[test]
 fn test_config_apis_answer_invalid_and_unknown_names_as_kafka() {
     let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
-    let longest = "a".repeat(max);
+    // The longest name whose message fits a protocol string.
+    let longest = "a".repeat(max - 81);
     let mut mock = MockKafkaStore::new();
     expect_topics(&mut mock, |name| {
         Ok((name == "legacy topic").then_some((7, 1)))
@@ -714,7 +719,7 @@ fn test_config_apis_answer_invalid_and_unknown_names_as_kafka() {
         .returning(|_, _| Ok(()));
     let env = TestEnv::new();
     let ctx = env.ctx(&mock);
-    let names = ["ghost", "a b", ".", longest.as_str(), "legacy topic"];
+    let names = ["ghost", "a b", ".", longest.as_str(), "legacy topic", ""];
     let invalid = "Topic name is invalid: ";
 
     let described = configs::handle_describe_configs(
@@ -778,48 +783,375 @@ fn test_config_apis_answer_invalid_and_unknown_names_as_kafka() {
                 format!("{invalid}'.' is not allowed")
             )
         );
-        assert_eq!(answer[3].0, ERROR_INVALID_TOPIC_EXCEPTION);
+        assert_eq!(
+            answer[3],
+            (
+                ERROR_INVALID_TOPIC_EXCEPTION,
+                format!(
+                    "{invalid}the length of '{longest}' is longer than the max allowed length 249"
+                )
+            )
+        );
         assert_eq!(answer[3].1.len(), max);
-        assert!(answer[3]
-            .1
-            .starts_with(&format!("{invalid}the length of 'aaa")));
         assert_eq!(answer[4].0, ERROR_NONE, "{:?}", answer[4]);
     }
     assert!(find_config(&described.results[4], "retention.ms").is_some());
+    assert_eq!(
+        d[5],
+        (
+            ERROR_INVALID_TOPIC_EXCEPTION,
+            format!("{invalid}the empty string is not allowed")
+        )
+    );
+    assert_eq!(
+        a[5],
+        (
+            ERROR_INVALID_REQUEST,
+            "Default topic resources are not allowed.".to_string()
+        )
+    );
 }
 
-/// Messages quoting a client's config names (up to 32,767 bytes each) are cut to fit a
-/// protocol string.
+/// A resource whose error message would be longer than a protocol string (32,767 bytes)
+/// fails the request as a whole, as in Kafka 3.7, which cannot send such a response: every
+/// resource is UNKNOWN_SERVER_ERROR (DescribeConfigs with that error's message and no
+/// configs, IncrementalAlterConfigs with a null message) and nothing is applied.
 #[test]
-fn test_incremental_alter_configs_messages_fit_a_string() {
+fn test_config_apis_fail_the_request_for_an_overlong_message() {
     let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+    let over = "a".repeat(max - 80);
     let mut mock = MockKafkaStore::new();
-    expect_topics(&mut mock, |_| Ok(Some((1, 1))));
+    expect_topics(&mut mock, |name| Ok((name == "t").then_some((7, 1))));
+    mock.expect_get_topics_retention_ms()
+        .returning(|ids| Ok(ids.iter().map(|&id| (id, None)).collect()));
+    mock.expect_set_topic_retention_ms().times(0);
     let env = TestEnv::new();
     let ctx = env.ctx(&mock);
+
+    let described = configs::handle_describe_configs(
+        &ctx,
+        ["t", over.as_str(), "ghost"]
+            .iter()
+            .map(|n| (RESOURCE_TYPE_TOPIC, (*n).to_string(), None))
+            .collect(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(described.results.len(), 3);
+    for r in &described.results {
+        assert_eq!(r.error_code, ERROR_UNKNOWN_SERVER_ERROR);
+        assert_eq!(
+            r.error_message.as_deref(),
+            Some("The server experienced an unexpected error when processing the request.")
+        );
+        assert_eq!(r.configs.len(), 0);
+    }
+
+    let set = |value: &str| vec![("retention.ms".to_string(), OP_SET, Some(value.to_string()))];
     let key = |c: char| c.to_string().repeat(max);
+    let overlong: Vec<(String, Alterations)> = vec![
+        // Topic.validate's message, quoting the name.
+        (over.clone(), set("1")),
+        // "Unknown topic config name: <key>"
+        (
+            "t".to_string(),
+            vec![(key('k'), OP_SET, Some("1".to_string()))],
+        ),
+        // "Can't APPEND to key <key> because its type is not LIST."
+        (
+            "t".to_string(),
+            vec![(key('k'), OP_APPEND, Some("1".to_string()))],
+        ),
+        // "Null value not supported for : <key>, <key>"
+        (
+            "ghost".to_string(),
+            vec![(key('k'), OP_SET, None), (key('l'), OP_SET, None)],
+        ),
+        // "Invalid value <value> for configuration retention.ms: ..."
+        ("t".to_string(), set(&key('v'))),
+    ];
+    for (name, configs) in overlong {
+        let response = configs::handle_incremental_alter_configs(
+            &ctx,
+            vec![
+                (RESOURCE_TYPE_TOPIC, "t".to_string(), set("5")),
+                (RESOURCE_TYPE_TOPIC, format!("{name}2"), configs),
+                (RESOURCE_TYPE_TOPIC, "ghost".to_string(), set("5")),
+            ],
+            false,
+        )
+        .unwrap();
+        let answers: Vec<(i16, Option<&str>)> = response
+            .responses
+            .iter()
+            .map(|r| (r.error_code, r.error_message.as_deref()))
+            .collect();
+        assert_eq!(
+            answers,
+            [(ERROR_UNKNOWN_SERVER_ERROR, None); 3],
+            "{name:.20}"
+        );
+    }
+}
+
+/// One resource's answer to `configs` for the topic `name` ("t" exists), with the
+/// `retention.ms` overrides the store was told to set (`None` removes the override).
+fn alter_one(
+    name: &str,
+    configs: &[(&str, i8, Option<&str>)],
+) -> (i16, Option<String>, Vec<Option<i64>>) {
+    let stored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut mock = MockKafkaStore::new();
+    expect_topics(&mut mock, |name| {
+        Ok((name == "t" || name == "legacy topic").then_some((7, 1)))
+    });
+    let seen = stored.clone();
+    mock.expect_set_topic_retention_ms()
+        .returning(move |_, ms| {
+            seen.lock().unwrap().push(ms);
+            Ok(())
+        });
+    let env = TestEnv::new();
+    let ctx = env.ctx(&mock);
     let response = configs::handle_incremental_alter_configs(
         &ctx,
-        vec![
-            (
-                RESOURCE_TYPE_TOPIC,
-                "t1".to_string(),
-                vec![(key('k'), OP_SET, Some("1".to_string()))],
-            ),
-            (
-                RESOURCE_TYPE_TOPIC,
-                "t2".to_string(),
-                vec![(key('k'), OP_SET, None), (key('l'), OP_SET, None)],
-            ),
-        ],
+        vec![(
+            RESOURCE_TYPE_TOPIC,
+            name.to_string(),
+            configs
+                .iter()
+                .map(|(key, op, value)| ((*key).to_string(), *op, value.map(str::to_string)))
+                .collect(),
+        )],
         false,
     )
     .unwrap();
-    let codes: Vec<i16> = response.responses.iter().map(|r| r.error_code).collect();
-    assert_eq!(codes, [ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST]);
-    for r in &response.responses {
-        let message = r.error_message.as_deref().unwrap();
-        assert_eq!(message.len(), max);
-        assert!(message.ends_with("..."));
+    let r = &response.responses[0];
+    let change = stored.lock().unwrap().clone();
+    (
+        r.error_code,
+        r.error_message.as_ref().map(ToString::to_string),
+        change,
+    )
+}
+
+/// The order Kafka 3.7 checks a TOPIC resource in (KRaft mode; each answer read from a 3.7.0
+/// broker): an APPEND or SUBTRACT to a key that is not a list, then the name, then the
+/// config names and values, and only then whether the topic exists.
+#[test]
+fn test_incremental_alter_configs_checks_in_kafkas_order() {
+    const OP_SUBTRACT: i8 = 3;
+    let refused = |code: i16, message: &str| (code, Some(message.to_string()), vec![]);
+    let not_a_list = "Can't APPEND to key retention.ms because its type is not LIST.";
+    let not_a_long = "Invalid value abc for configuration retention.ms: Not a number of type LONG";
+    let bad_name = "Topic name is invalid: 'a b' contains one or more characters other than ASCII \
+                    alphanumerics, '.', '_' and '-'";
+    let default_resource = "Default topic resources are not allowed.";
+
+    // The same for a topic that exists and one that does not: the configs are checked first.
+    for name in ["t", "ghost"] {
+        for (configs, message) in [
+            (
+                vec![("foo", OP_SET, Some("1"))],
+                "Unknown topic config name: foo",
+            ),
+            (vec![("", OP_SET, Some("1"))], "Unknown topic config name: "),
+            (vec![("retention.ms", OP_SET, Some("abc"))], not_a_long),
+            (
+                vec![("retention.ms", OP_SET, Some(""))],
+                "Invalid value  for configuration retention.ms: Not a number of type LONG",
+            ),
+            (
+                vec![("retention.ms", OP_SET, Some(" -5 "))],
+                "Invalid value -5 for configuration retention.ms: Value must be at least -1",
+            ),
+            (vec![("retention.ms", OP_APPEND, Some("5"))], not_a_list),
+            (
+                vec![("foo", OP_SUBTRACT, Some("5"))],
+                "Can't SUBTRACT to key foo because its type is not LIST.",
+            ),
+            // The APPEND before the unknown name, the unknown name before the bad value,
+            // and of two unknown names the first in sort order.
+            (
+                vec![
+                    ("foo", OP_SET, Some("1")),
+                    ("retention.ms", OP_APPEND, Some("5")),
+                ],
+                not_a_list,
+            ),
+            (
+                vec![
+                    ("retention.ms", OP_SET, Some("abc")),
+                    ("foo", OP_SET, Some("1")),
+                ],
+                "Unknown topic config name: foo",
+            ),
+            (
+                vec![("zzz", OP_SET, Some("1")), ("aaa", OP_SET, Some("1"))],
+                "Unknown topic config name: aaa",
+            ),
+        ] {
+            assert_eq!(
+                alter_one(name, &configs),
+                refused(ERROR_INVALID_CONFIG, message),
+                "{name}: {configs:?}"
+            );
+        }
     }
+
+    // A missing topic whose configs are valid.
+    for configs in [
+        vec![("retention.ms", OP_SET, Some("5"))],
+        vec![("retention.ms", OP_DELETE, None)],
+        vec![("foo", OP_DELETE, None)],
+        vec![("segment.bytes", OP_SET, Some("1048576"))],
+        vec![],
+    ] {
+        assert_eq!(
+            alter_one("ghost", &configs),
+            refused(
+                ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+                "The topic 'ghost' does not exist."
+            ),
+            "{configs:?}"
+        );
+    }
+
+    // The name: after APPEND/SUBTRACT and the malformed-resource checks, before the configs.
+    for (name, code, message) in [
+        ("", ERROR_INVALID_REQUEST, default_resource),
+        ("a b", ERROR_INVALID_TOPIC_EXCEPTION, bad_name),
+    ] {
+        for configs in [
+            vec![("foo", OP_SET, Some("1"))],
+            vec![("retention.ms", OP_SET, Some("abc"))],
+            vec![("foo", OP_DELETE, None)],
+            vec![],
+        ] {
+            assert_eq!(
+                alter_one(name, &configs),
+                refused(code, message),
+                "'{name}': {configs:?}"
+            );
+        }
+        assert_eq!(
+            alter_one(name, &[("retention.ms", OP_APPEND, Some("5"))]),
+            refused(ERROR_INVALID_CONFIG, not_a_list)
+        );
+        assert_eq!(
+            alter_one(name, &[("retention.ms", OP_SET, None)]),
+            refused(
+                ERROR_INVALID_REQUEST,
+                "Null value not supported for : retention.ms"
+            )
+        );
+    }
+
+    // An existing topic. Values are read as Java reads a long: trimmed, with an optional sign.
+    for (value, stored) in [(" 5 ", 5), ("+7", 7), ("-1", -1), ("\t9\n", 9)] {
+        assert_eq!(
+            alter_one("t", &[("retention.ms", OP_SET, Some(value))]),
+            (ERROR_NONE, None, vec![Some(stored)]),
+            "'{value}'"
+        );
+    }
+    assert_eq!(
+        alter_one("t", &[("retention.ms", OP_DELETE, Some("ignored"))]),
+        (ERROR_NONE, None, vec![None])
+    );
+    // A DELETE of a key without an override, and no alterations: accepted, nothing stored.
+    for configs in [
+        vec![("foo", OP_DELETE, None)],
+        vec![("segment.bytes", OP_DELETE, None)],
+        vec![],
+    ] {
+        assert_eq!(
+            alter_one("t", &configs),
+            (ERROR_NONE, None, vec![]),
+            "{configs:?}"
+        );
+    }
+    assert_eq!(
+        alter_one(
+            "t",
+            &[
+                ("foo", OP_DELETE, None),
+                ("retention.ms", OP_SET, Some("3"))
+            ]
+        ),
+        (ERROR_NONE, None, vec![Some(3)])
+    );
+    // pg_kafka's own refusal, for a config Kafka has: nothing of the resource is applied.
+    for configs in [
+        vec![("segment.bytes", OP_SET, Some("1048576"))],
+        vec![("cleanup.policy", OP_APPEND, Some("compact"))],
+        vec![
+            ("retention.ms", OP_SET, Some("3")),
+            ("cleanup.policy", OP_SUBTRACT, Some("delete")),
+        ],
+    ] {
+        let key = configs.last().unwrap().0;
+        assert_eq!(
+            alter_one("t", &configs),
+            refused(
+                ERROR_INVALID_CONFIG,
+                &format!("Unsupported config '{key}' (pg_kafka honors: retention.ms)")
+            ),
+            "{configs:?}"
+        );
+    }
+    // A topic stored under a name Kafka refuses is still altered.
+    assert_eq!(
+        alter_one("legacy topic", &[("retention.ms", OP_SET, Some("3"))]),
+        (ERROR_NONE, None, vec![Some(3)])
+    );
+}
+
+/// An operation that is none of SET, DELETE, APPEND and SUBTRACT fails the whole request, as
+/// in Kafka 3.7: every resource is UNKNOWN_SERVER_ERROR with a null message and nothing is
+/// applied. A resource refused as malformed, or repeated, is not read that far.
+#[test]
+fn test_incremental_alter_configs_unknown_operation_fails_the_request() {
+    let mut mock = MockKafkaStore::new();
+    expect_topics(&mut mock, |name| Ok((name == "t").then_some((7, 1))));
+    mock.expect_set_topic_retention_ms().times(0);
+    let env = TestEnv::new();
+    let ctx = env.ctx(&mock);
+    let resource = |name: &str, op: i8, value: Option<&str>| {
+        (
+            RESOURCE_TYPE_TOPIC,
+            name.to_string(),
+            vec![("retention.ms".to_string(), op, value.map(str::to_string))],
+        )
+    };
+    let answers = |resources| {
+        let response = configs::handle_incremental_alter_configs(&ctx, resources, false).unwrap();
+        response
+            .responses
+            .iter()
+            .map(|r| (r.error_code, r.error_message.is_some()))
+            .collect::<Vec<_>>()
+    };
+    for op in [4, 7, -1, i8::MAX, i8::MIN] {
+        assert_eq!(
+            answers(vec![
+                resource("t", OP_SET, Some("5")),
+                resource("u", op, Some("1")),
+                resource("ghost", OP_SET, Some("5")),
+            ]),
+            [(ERROR_UNKNOWN_SERVER_ERROR, false); 3],
+            "operation {op}"
+        );
+    }
+    // Without a value the resource is malformed first, and the rest of the request is served.
+    assert_eq!(
+        answers(vec![
+            resource("u", 7, None),
+            resource("ghost", OP_SET, Some("5"))
+        ]),
+        [
+            (ERROR_INVALID_REQUEST, true),
+            (ERROR_UNKNOWN_TOPIC_OR_PARTITION, true)
+        ]
+    );
 }

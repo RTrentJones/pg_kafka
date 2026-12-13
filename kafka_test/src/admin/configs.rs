@@ -27,7 +27,7 @@ use rdkafka::producer::FutureRecord;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
-async fn db_topic_retention(
+pub(super) async fn db_topic_retention(
     db: &tokio_postgres::Client,
     topic: &str,
 ) -> Result<Option<i64>, Box<dyn std::error::Error>> {
@@ -58,7 +58,7 @@ const OP_SET: i8 = 0;
 const RESOURCE_TYPE_TOPIC: i8 = 2;
 
 /// One request on a fresh connection.
-async fn call<R: Request>(
+pub(super) async fn call<R: Request>(
     version: i16,
     correlation_id: i32,
     request: &R,
@@ -562,8 +562,10 @@ pub async fn test_incremental_alter_configs_duplicate_keys() -> TestResult {
 /// the message "" (DescribeConfigs) or "The topic '<name>' does not exist." (IAC). pg_kafka
 /// answered every one of them UNKNOWN_TOPIC_OR_PARTITION "Unknown topic '<name>'", which with
 /// a 32,767-byte name was longer than a string may be: the non-flexible versions could not
-/// encode the response and closed the connection. Messages quoting a client's config names
-/// stay within 32,767 bytes too.
+/// encode the response and closed the connection. The longest message that fits a string
+/// (for a name of 32,686 bytes) is sent whole; a request whose message would be longer fails
+/// as a whole with UNKNOWN_SERVER_ERROR, as in Kafka 3.7
+/// (`kafka_answers::test_overlong_error_message_fails_the_request`).
 pub async fn test_config_apis_refuse_invalid_topic_names_as_kafka() -> TestResult {
     // (error code, message)
     type Answer = (i16, Option<String>);
@@ -577,7 +579,9 @@ pub async fn test_config_apis_refuse_invalid_topic_names_as_kafka() -> TestResul
     let missing = ctx.unique_topic("configs-names-missing").await;
     let invalid = |detail: &str| format!("Topic name is invalid: {detail}");
     let too_long = "a".repeat(250);
-    let longest = "a".repeat(MAX_STRING);
+    // The longest name whose message ("Topic name is invalid: the length of '<name>' is longer
+    // than the max allowed length 249", 81 bytes more than the name) fits a string.
+    let longest = "a".repeat(MAX_STRING - 81);
     // (name, DescribeConfigs answer, IncrementalAlterConfigs answer); a `None` message is
     // checked by its length and prefix only.
     let cases: Vec<(String, Answer, Answer)> = vec![
@@ -628,7 +632,12 @@ pub async fn test_config_apis_refuse_invalid_topic_names_as_kafka() -> TestResul
         ),
         (
             longest.clone(),
-            (error_codes::INVALID_TOPIC_EXCEPTION, None),
+            (
+                error_codes::INVALID_TOPIC_EXCEPTION,
+                Some(invalid(&format!(
+                    "the length of '{longest}' is longer than the max allowed length 249"
+                ))),
+            ),
             (error_codes::INVALID_TOPIC_EXCEPTION, None),
         ),
     ];
@@ -696,16 +705,11 @@ pub async fn test_config_apis_refuse_invalid_topic_names_as_kafka() -> TestResul
     }
 
     println!("Step 2: messages quoting {MAX_STRING}-byte config names...");
+    // Kafka 3.7 cannot send a message longer than a string: the request fails as a whole.
     let long_key = |c: char| c.to_string().repeat(MAX_STRING);
-    for (configs, code) in [
-        (
-            vec![(long_key('k'), Some("1"))],
-            error_codes::INVALID_CONFIG,
-        ),
-        (
-            vec![(long_key('k'), None), (long_key('l'), None)],
-            error_codes::INVALID_REQUEST,
-        ),
+    for configs in [
+        vec![(long_key('k'), Some("1"))],
+        vec![(long_key('k'), None), (long_key('l'), None)],
     ] {
         let request = IncrementalAlterConfigsRequest::default().with_resources(vec![
             AlterConfigsResource::default()
@@ -725,14 +729,11 @@ pub async fn test_config_apis_refuse_invalid_topic_names_as_kafka() -> TestResul
         ]);
         let response = call(0, 7008, &request).await?;
         let r = &response.responses[0];
-        let message = r.error_message.as_deref().unwrap_or_default();
-        assert_eq!(r.error_code, code, "{message:.80}");
-        assert!(
-            message.len() <= MAX_STRING,
-            "a {}-byte message",
-            message.len()
+        assert_eq!(
+            (r.error_code, r.error_message.as_deref()),
+            (error_codes::UNKNOWN_SERVER_ERROR, None)
         );
-        println!("   answered {code} with a {}-byte message", message.len());
+        println!("   answered UNKNOWN_SERVER_ERROR with a null message");
     }
     assert_eq!(db_topic_retention(ctx.db(), &topic).await?, None);
 
