@@ -6,7 +6,7 @@ use super::producers::{bump_producer_epoch, insert_producer_id, reset_producer_s
 use super::{internal, internal_unless, is_txn_error, PostgresStore};
 use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::messages::Record;
-use crate::kafka::storage::{TransactionState, TxnPartitions};
+use crate::kafka::storage::{stored_ids, TransactionState, TxnPartitions};
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiError};
 
@@ -290,6 +290,7 @@ impl PostgresStore {
         transaction_timeout_ms: i32,
         client_id: Option<&str>,
     ) -> Result<(i64, i16)> {
+        stored_ids::check_transactional_id(transactional_id)?;
         crate::pg_debug!(
             "PostgresStore::get_or_create_transactional_producer: transactional_id={transactional_id}, timeout_ms={transaction_timeout_ms}"
         );
@@ -517,6 +518,8 @@ impl PostgresStore {
         offset: i64,
         metadata: Option<&str>,
     ) -> Result<()> {
+        stored_ids::check_transactional_id(transactional_id)?;
+        stored_ids::check_group_id(group_id)?;
         crate::pg_debug!(
             "PostgresStore::store_txn_pending_offset: txn_id={transactional_id}, group_id={group_id}, topic_id={topic_id}, partition_id={partition_id}, offset={offset}"
         );

@@ -1398,8 +1398,12 @@ mod long_strings {
         assert!(refused.is_err(), "{refused:?}");
         assert!(rx.try_recv().is_err(), "nothing is answered");
 
-        let data = expect_body!(decode(&join(MAX_STRING_LENGTH), 7), JoinGroup);
-        assert_eq!(data.group_id.len(), MAX_STRING_LENGTH);
+        // (In a member id: a group id that long decodes too, and JoinGroup then answers
+        // it INVALID_GROUP_ID, as any group id longer than `storage::stored_ids` stores.)
+        let mut longest = join(1);
+        longest.member_id = StrBytes::from_string("m".repeat(MAX_STRING_LENGTH));
+        let data = expect_body!(decode(&longest, 7), JoinGroup);
+        assert_eq!(data.member_id.len(), MAX_STRING_LENGTH);
 
         // A transactional id at InitProducerId v4 (a nullable compact string) likewise.
         let mut init = InitProducerIdRequest::default();

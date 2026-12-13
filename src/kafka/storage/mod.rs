@@ -23,6 +23,7 @@ mod delegate;
 mod headers;
 mod record_bytes;
 mod sequence;
+pub mod stored_ids;
 
 pub(crate) use delegate::{
     delegate_log_store, delegate_maintenance_store, delegate_offset_store, delegate_producer_store,

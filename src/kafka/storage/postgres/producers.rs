@@ -8,6 +8,7 @@ use super::maintenance::PRODUCER_ACTIVITY_REFRESH;
 use super::{internal, internal_unless, select_cached, PostgresStore, INT4OID, INT8OID};
 use crate::kafka::constants::ERROR_INVALID_PRODUCER_EPOCH;
 use crate::kafka::error::{KafkaError, Result};
+use crate::kafka::storage::stored_ids;
 use crate::kafka::storage::{
     transactional_epoch_is_stale, validate_sequence, validate_unknown_producer, CachedBatch,
     PartitionSequence, ProducerBatch, SequenceCheck, SequenceValidation, TransactionalProducer,
@@ -578,6 +579,8 @@ impl PostgresStore {
     }
 
     pub(super) fn add_txn_group(transactional_id: &str, group_id: &str) -> Result<()> {
+        stored_ids::check_transactional_id(transactional_id)?;
+        stored_ids::check_group_id(group_id)?;
         Spi::connect_mut(|client| {
             client.update(
                 "INSERT INTO kafka.txn_groups (transactional_id, group_id) VALUES ($1, $2)

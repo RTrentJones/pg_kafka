@@ -38,8 +38,11 @@ use crate::kafka::response_builders as rb;
 /// OffsetFetch, DescribeGroups and DeleteGroups; JoinGroup, SyncGroup, Heartbeat, LeaveGroup
 /// and TxnOffsetCommit need a real group (TxnOffsetCommit checks it in its handler, which
 /// also tells unknown partitions apart). FindCoordinator and AddOffsetsToTxn take `""`.
+///
+/// A group id longer than the schema stores (`storage::stored_ids`) is refused the same
+/// way: such a group could form but never commit an offset.
 fn require_group_id<E>(group_id: &GroupId, echo: impl FnOnce() -> E) -> Result<(), Rejection<E>> {
-    if group_id.is_empty() {
+    if group_id.is_empty() || !crate::kafka::storage::stored_ids::fits_stored_id(group_id) {
         return Err(Rejection::Reply {
             error_code: ERROR_INVALID_GROUP_ID,
             echo: Some(echo()),

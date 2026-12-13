@@ -18,6 +18,7 @@ mod offset_errors;
 mod producer_errors;
 mod review_regressions;
 mod storage_tests;
+mod stored_ids;
 
 /// The `error_paths` tests, in run order.
 pub fn tests() -> Vec<crate::registry::TestDef> {
@@ -98,5 +99,6 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         kafka_parity::test_negative_partition_max_bytes_is_unknown_server_error,
         kafka_parity::test_negative_max_bytes_is_unknown_server_error_for_the_first_partition,
         kafka_parity::test_create_topics_success_has_a_null_error_message,
+        stored_ids::test_ids_longer_than_stored_are_refused_before_any_write,
     ]
 }
