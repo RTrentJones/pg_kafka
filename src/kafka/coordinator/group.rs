@@ -8,8 +8,12 @@ use super::{JoinGroupParams, JoinOutcome, JoinResult, SyncOutcome};
 use crate::kafka::error::KafkaError;
 use crate::pg_log;
 
-/// TTL for empty consumer groups before cleanup (24 hours)
-pub(super) const EMPTY_GROUP_TTL_SECS: u64 = 86400;
+/// How long an Empty group stays in memory after its last activity: 10 minutes, the default
+/// interval (`offsets.retention.check.interval.ms`) of the sweep at which Kafka 3.7 removes
+/// an Empty group that holds no offsets (checked against a 3.7 broker: such a group is Dead
+/// after the next sweep, one with a committed offset stays Empty). A group forgotten here
+/// that has offsets is still listed and described as an Empty group, from its offsets.
+pub(super) const EMPTY_GROUP_TTL_SECS: u64 = 600;
 
 /// Default rebalance timeout (5 minutes), used when a member advertises neither a
 /// positive rebalance timeout nor a positive session timeout.

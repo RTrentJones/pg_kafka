@@ -108,7 +108,7 @@ async fn run(ctx: &TestContext) -> DynResult<()> {
 }
 
 /// The review's reproduction, scaled to a small budget: every JoinGroup and LeaveGroup under a
-/// long group id leaves an Empty group (no members) that holds the id for 24 hours. With
+/// long group id leaves an Empty group (no members) that holds the id (then for 24 hours). With
 /// `pg_kafka.max_group_memory` = 4MB about 60 of them, with 30 000-byte ids, filled the budget
 /// and every JoinGroup that created a group got COORDINATOR_NOT_AVAILABLE from then on, though
 /// nothing else held the memory. The least recently active Empty groups are forgotten to make
