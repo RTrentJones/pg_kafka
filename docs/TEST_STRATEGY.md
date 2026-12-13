@@ -14,10 +14,10 @@ they match the commit they are in.
 
 | Suite | Count | Coverage |
 |-------|-------|----------|
-| Unit Tests | <!--gen:tests-unit-->1208<!--/gen--> | Core logic, handlers, storage, protocol, shadow (`src/`, includes in-module proptest fuzz harnesses) |
+| Unit Tests | <!--gen:tests-unit-->1236<!--/gen--> | Core logic, handlers, storage, protocol, shadow (`src/`, includes in-module proptest fuzz harnesses) |
 | Property Tests | <!--gen:tests-property-->10<!--/gen--> | `tests/property_tests.rs`: proptest round-trips of the kafka-protocol crate's header and field encodings that pg_kafka relies on (no pg_kafka code) |
-| E2E Tests | <!--gen:tests-e2e-->533<!--/gen--> | Full protocol integration (`kafka_test/`, per category [below](#e2e-test-categories)) |
-| **Total** | **<!--gen:tests-total-->1751<!--/gen-->** | |
+| E2E Tests | <!--gen:tests-e2e-->547<!--/gen--> | Full protocol integration (`kafka_test/`, per category [below](#e2e-test-categories)) |
+| **Total** | **<!--gen:tests-total-->1793<!--/gen-->** | |
 
 The generator counts with (none of these needs a running broker):
 
@@ -66,13 +66,13 @@ Generated from `kafka_test --list` (what each category covers: CLAUDE.md, "Test 
 <!--gen:tests-e2e-categories-->
 | Category | Tests |
 |----------|-------|
-| `admin` | 26 |
+| `admin` | 29 |
 | `producer` | 8 |
 | `consumer` | 7 |
 | `offset_management` | 19 |
-| `consumer_group` | 36 |
+| `consumer_group` | 38 |
 | `partition` | 9 |
-| `error_paths` | 75 |
+| `error_paths` | 76 |
 | `edge_cases` | 13 |
 | `concurrent` | 16 |
 | `negative` | 5 |
@@ -81,14 +81,14 @@ Generated from `kafka_test --list` (what each category covers: CLAUDE.md, "Test 
 | `compression` | 10 |
 | `idempotent` | 17 |
 | `transaction` | 45 |
-| `shadow` | 62 |
-| `metadata` | 5 |
-| `protocol` | 6 |
-| `part` | 49 |
+| `shadow` | 65 |
+| `metadata` | 6 |
+| `protocol` | 7 |
+| `part` | 52 |
 | `auth` | 16 |
 | `network` | 71 |
 | `worker` | 15 |
-| **Total** | **533** |
+| **Total** | **547** |
 <!--/gen-->
 
 ### Running E2E Tests
