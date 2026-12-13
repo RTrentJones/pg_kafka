@@ -17,6 +17,7 @@ use super::txn::{
 };
 use crate::kafka::api::emit_txn_end_notification;
 use crate::kafka::coordinator::shown;
+use crate::kafka::dispatch::RequestOutcome;
 use crate::kafka::metrics::MetricsFlusher;
 use crate::kafka::shadow::store::TickOutcome;
 use crate::kafka::shadow::ShadowStore;
@@ -162,33 +163,46 @@ pub(super) fn reload_shadow_config(shadow_store: &ShadowStore<PostgresStore>) {
 /// `pg_kafka.worker_lock_timeout_ms` (5 s by default).
 const OUTBOX_TICK_LOCK_TIMEOUT_MS: i32 = 50;
 
+/// The `lock_timeout` of the statements that write `kafka.shadow_metrics`: the shortest
+/// there is. The table's rows are counters an operator may lock for as long as they
+/// like; a write that does not get its locks at once is given up and tried again a
+/// second later (`shadow::metrics_pacing`), so whatever is held there costs the DB
+/// thread about a millisecond a second.
+const SHADOW_METRICS_LOCK_TIMEOUT_MS: i32 = 1;
+
 /// SH-9: one tick of the durable shadow outbox: apply the forward acks the network
-/// thread returned, add the counts not written yet to `kafka.shadow_metrics`, then
-/// dispatch the next due batch, in one transaction; the applied acks and the written
-/// counts are made final after its commit. Failures (for example a dropped schema) pause
-/// the tick exponentially and are logged sparsely (`note_outbox_tick`).
+/// thread returned, dispatch the next due batch (`claim`: only while
+/// `pg_kafka.shadow_mode_enabled` is on; with it off the tick only settles what is
+/// left, see `ShadowStore::settling_tick_due`), then write `kafka.shadow_metrics`, in
+/// one transaction; the applied acks and the written counts are made final after its
+/// commit. Failures (for example a dropped schema) pause the tick exponentially and are
+/// logged sparsely (`note_outbox_tick`).
 ///
 /// Lock waits: the tick's statements update outbox rows, which other sessions hold
 /// across statements: `kafka.replay_shadow_messages` holds every row it re-queues until
 /// its caller commits (seconds, or as long as an operator keeps the transaction open),
 /// and an on-demand retention sweep holds the rows it reaped until its pass commits. The
-/// claim, the ack statements, the metrics write and the dead-flag sync never wait for
-/// such a row: they lock theirs `FOR UPDATE SKIP LOCKED`, the claim cuts each partition
-/// at its first held row (so a held row stops only its own partition, in order), a
-/// skipped ack stays queued for a later tick and a held `kafka.shadow_metrics` row's
-/// counts stay in memory (see `SpiShadowDb` in `shadow/outbox.rs`). What can still wait
-/// (a relation lock held by DDL or `LOCK TABLE`, a metrics row inserted by a transaction
-/// still open) runs with a transaction-local `lock_timeout` of
-/// [`OUTBOX_TICK_LOCK_TIMEOUT_MS`] (or the worker's, if lower): a wait that runs out
-/// fails the ack subtransaction, the metrics write or the poll like any ERROR, and the
-/// next tick comes after the usual interval
+/// claim, the ack statements and the dead-flag sync never wait for such a row: they
+/// lock theirs `FOR UPDATE SKIP LOCKED`, the claim cuts each partition at its first
+/// held row (so a held row stops only its own partition, in order), and a skipped ack
+/// stays queued for a later tick (see `SpiShadowDb` in `shadow/outbox.rs`). What can
+/// still wait (a relation lock on an outbox table held by DDL or `LOCK TABLE`) runs
+/// with a transaction-local `lock_timeout` of [`OUTBOX_TICK_LOCK_TIMEOUT_MS`] (or the
+/// worker's, if lower): a wait that runs out fails the ack subtransaction or the poll
+/// like any ERROR, and the next tick comes after the usual interval
 /// ([`TickOutcome::LockTimedOut`]: no exponential backoff, which kept forwarding stopped
 /// up to 30 s after the holder was gone). A failed ack application keeps its acks (they
 /// stay in `unapplied_acks` until a tick that applied them commits) and their rows in
 /// flight, so nothing is lost or sent twice. A cycle cannot outlast the timeout: the
 /// tick's wait ends within it, long before the other session's deadlock check
 /// (deadlock_timeout, 1 s by default) for a wait it began after the tick took its rows.
-pub(super) fn tick_shadow_outbox(shadow_store: &ShadowStore<PostgresStore>) {
+///
+/// `kafka.shadow_metrics` is written last ([`write_shadow_metrics`]), after the tick's
+/// outcome is decided: nothing held on that table (a table lock of any mode, a row, a
+/// row inserted by a transaction still open, DDL queued behind a reader) delays the
+/// acks or the claim, changes when the next tick runs, or costs more than
+/// [`SHADOW_METRICS_LOCK_TIMEOUT_MS`] per retry.
+pub(super) fn tick_shadow_outbox(shadow_store: &ShadowStore<PostgresStore>, claim: bool) {
     let outcome = worker_transaction(|| {
         bound_lock_waits(OUTBOX_TICK_LOCK_TIMEOUT_MS, "Shadow outbox");
         // The acks are applied first (marking delivered rows done so the poll does not
@@ -206,37 +220,28 @@ pub(super) fn tick_shadow_outbox(shadow_store: &ShadowStore<PostgresStore>) {
                 panic.message
             ));
         }
-        // The kafka.shadow_metrics counts (the acks' and the requests' sampled-out
-        // records) in a subtransaction of their own: a row another session holds is
-        // skipped, but a relation lock (DDL, LOCK TABLE) still makes it wait, and that
-        // must not roll the acks back.
-        if let Err(panic) = run_in_subtransaction(|| {
-            shadow_store.add_metrics_to_db();
-        }) {
-            lock_timeouts_only &= panic.lock_timeout;
-            let msg = format!("metrics write failed, rolled back: {}", panic.message);
-            failure = Some(failure.map_or(msg.clone(), |f| format!("{f}; {msg}")));
-        }
         let mut poll_error: Option<String> = None;
-        let result = run_in_subtransaction(|| match shadow_store.poll_and_forward_outbox() {
-            Ok(dispatched) => {
-                if applied > 0 || dispatched > 0 {
-                    tracing::debug!(
-                        "Shadow outbox: {applied} ack(s) applied, {dispatched} row(s) dispatched"
-                    );
+        if claim {
+            let result = run_in_subtransaction(|| match shadow_store.poll_and_forward_outbox() {
+                Ok(dispatched) => {
+                    if applied > 0 || dispatched > 0 {
+                        tracing::debug!(
+                            "Shadow outbox: {applied} ack(s) applied, {dispatched} row(s) dispatched"
+                        );
+                    }
                 }
+                Err(e) => {
+                    lock_timeouts_only = false;
+                    poll_error = Some(format!("poll failed: {e:?}"));
+                }
+            });
+            if let Err(panic) = result {
+                lock_timeouts_only &= panic.lock_timeout;
+                poll_error = Some(format!("poll failed, rolled back: {}", panic.message));
             }
-            Err(e) => {
-                lock_timeouts_only = false;
-                poll_error = Some(format!("poll failed: {e:?}"));
+            if poll_error.is_some() {
+                shadow_store.discard_staged_poll();
             }
-        });
-        if let Err(panic) = result {
-            lock_timeouts_only &= panic.lock_timeout;
-            poll_error = Some(format!("poll failed, rolled back: {}", panic.message));
-        }
-        if poll_error.is_some() {
-            shadow_store.discard_staged_poll();
         }
         match failure.or(poll_error) {
             Some(msg) if lock_timeouts_only => {
@@ -256,12 +261,46 @@ pub(super) fn tick_shadow_outbox(shadow_store: &ShadowStore<PostgresStore>) {
                 shadow_store.note_outbox_tick(TickOutcome::Ok);
             }
         }
+        write_shadow_metrics(shadow_store);
     });
     match outcome {
         // The acks applied in it are final only now (a failed COMMIT rolls them
         // back, and the next tick applies them again).
         Ok(()) => shadow_store.commit_applied_acks(),
         Err(e) => log_txn_error("Shadow outbox poll", &e),
+    }
+}
+
+/// Write `kafka.shadow_metrics` at the end of an outbox tick's transaction
+/// (`ShadowStore::write_metrics`): each step in a subtransaction of its own under
+/// [`SHADOW_METRICS_LOCK_TIMEOUT_MS`]. It runs after everything else in the tick, so the
+/// short timeout applies to nothing but its own statements (a committed
+/// subtransaction's `SET LOCAL` lasts until the transaction ends). A step that fails
+/// or does not get its locks is rolled back alone; the acks and the claim before it
+/// stand, and the tick's pacing does not hear of it.
+fn write_shadow_metrics(shadow_store: &ShadowStore<PostgresStore>) {
+    let warning = shadow_store.write_metrics(|step| {
+        let mut ok = false;
+        let result = run_in_subtransaction(|| {
+            bound_lock_waits(SHADOW_METRICS_LOCK_TIMEOUT_MS, "Shadow metrics");
+            ok = step();
+            if ok {
+                RequestOutcome::Commit
+            } else {
+                RequestOutcome::Rollback
+            }
+        });
+        match result {
+            Ok(_) if ok => Ok(()),
+            Ok(_) => Err("a statement failed".to_string()),
+            Err(panic) if panic.lock_timeout => {
+                Err("another session holds a lock the write needs".to_string())
+            }
+            Err(panic) => Err(panic.message),
+        }
+    });
+    if let Some(msg) = warning {
+        pg_warning!("Shadow metrics: {msg}");
     }
 }
 
@@ -454,7 +493,7 @@ pub(super) fn flush_broker_metrics(flusher: &mut MetricsFlusher, inbox: &Inbox) 
 mod tests {
     use super::{
         bounded_lock_timeout_ms, MAINTENANCE_LOCK_TIMEOUT_MS, METRICS_FLUSH_LOCK_TIMEOUT_MS,
-        OUTBOX_TICK_LOCK_TIMEOUT_MS, SHADOW_RELOAD_LOCK_TIMEOUT_MS,
+        OUTBOX_TICK_LOCK_TIMEOUT_MS, SHADOW_METRICS_LOCK_TIMEOUT_MS, SHADOW_RELOAD_LOCK_TIMEOUT_MS,
         TXN_TIMEOUT_CHECK_LOCK_TIMEOUT_MS,
     };
 
@@ -466,6 +505,7 @@ mod tests {
             TXN_TIMEOUT_CHECK_LOCK_TIMEOUT_MS,
             MAINTENANCE_LOCK_TIMEOUT_MS,
             SHADOW_RELOAD_LOCK_TIMEOUT_MS,
+            SHADOW_METRICS_LOCK_TIMEOUT_MS,
         ] {
             assert_eq!(bounded_lock_timeout_ms(5000, bound), bound);
             assert_eq!(bounded_lock_timeout_ms(0, bound), bound);

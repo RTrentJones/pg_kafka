@@ -46,6 +46,8 @@ pub struct FakeMetrics {
     pub messages_failed: i64,
     pub messages_skipped: i64,
     pub last_forwarded_offset: Option<i64>,
+    /// Microseconds since the Unix epoch.
+    pub last_forwarded_at: Option<i64>,
 }
 
 #[derive(Default)]
@@ -80,12 +82,42 @@ pub struct State {
     /// Outbox rows another transaction holds (`kafka.replay_shadow_messages` open):
     /// the claim and the acks skip them, as `FOR UPDATE SKIP LOCKED` does.
     pub held: std::collections::HashSet<RowKey>,
-    /// `kafka.shadow_metrics` rows another transaction holds: `add_metrics` skips them.
+    /// `kafka.shadow_metrics` rows another transaction holds: `add_metrics` and
+    /// `delete_orphan_metrics` skip them.
     pub held_metrics: std::collections::HashSet<(i32, i32)>,
+    /// `kafka.shadow_metrics` rows another transaction inserted and has not committed:
+    /// invisible to `add_metrics` (it reports them missing), and `insert_metrics` fails
+    /// on one (its wait for that transaction runs out).
+    pub uncommitted_metrics: std::collections::HashSet<(i32, i32)>,
+    /// Another session holds a lock on `kafka.shadow_metrics` itself: every metrics
+    /// statement fails (its lock wait runs out).
+    pub metrics_table_locked: bool,
+    /// How many times each metrics statement ran (`add`, `insert`, `delete`).
+    pub metrics_calls: (usize, usize, usize),
     /// What `current_transaction_id` returns.
     pub current_xid: u32,
     /// Xids `transaction_committed` reports as committed.
     pub committed_xids: std::collections::HashSet<u32>,
+}
+
+/// The error of a statement whose lock wait ran out.
+fn lock_not_available() -> KafkaError {
+    KafkaError::Internal("canceling statement due to lock timeout".to_string())
+}
+
+/// Add `d` to a metrics row, as the metrics statements do.
+fn apply_delta(m: &mut FakeMetrics, d: &MetricsDelta) {
+    m.messages_forwarded += d.forwarded;
+    m.messages_skipped += d.skipped;
+    m.messages_failed += d.failed;
+    if d.last_forwarded_offset >= 0 {
+        m.last_forwarded_offset = Some(
+            m.last_forwarded_offset
+                .unwrap_or(i64::MIN)
+                .max(d.last_forwarded_offset),
+        );
+    }
+    m.last_forwarded_at = m.last_forwarded_at.max(d.last_forwarded_at);
 }
 
 /// A claimable outbox row: pending, under the retry cap, its message still present.
@@ -307,27 +339,76 @@ impl ShadowDb for InMemoryShadowDb {
         Ok(())
     }
 
-    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
+    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<MetricsAdded> {
         let mut s = self.state();
-        let mut written = Vec::new();
+        s.metrics_calls.0 += 1;
+        if s.metrics_table_locked {
+            return Err(lock_not_available());
+        }
+        let mut added = MetricsAdded::default();
         for (partition, d) in deltas {
             if s.held_metrics.contains(partition) {
                 continue;
             }
-            let m = s.metrics.entry(*partition).or_default();
-            m.messages_forwarded += d.forwarded;
-            m.messages_skipped += d.skipped;
-            m.messages_failed += d.failed;
-            if d.last_forwarded_offset >= 0 {
-                m.last_forwarded_offset = Some(
-                    m.last_forwarded_offset
-                        .unwrap_or(i64::MIN)
-                        .max(d.last_forwarded_offset),
-                );
-            }
-            written.push(*partition);
+            let Some(m) = s.metrics.get_mut(partition) else {
+                added.missing.push(*partition);
+                continue;
+            };
+            apply_delta(m, d);
+            added.written.push(*partition);
         }
-        Ok(written)
+        Ok(added)
+    }
+
+    fn insert_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
+        let mut s = self.state();
+        s.metrics_calls.1 += 1;
+        if s.metrics_table_locked
+            || deltas
+                .iter()
+                .any(|(partition, _)| s.uncommitted_metrics.contains(partition))
+        {
+            return Err(lock_not_available());
+        }
+        let mut settled = Vec::new();
+        for (partition, d) in deltas {
+            if !s.topics.contains_key(&partition.0) {
+                // The topic was deleted: nothing is inserted, the counts are dropped.
+                settled.push(*partition);
+            } else if !s.metrics.contains_key(partition) {
+                apply_delta(s.metrics.entry(*partition).or_default(), d);
+                settled.push(*partition);
+            }
+        }
+        Ok(settled)
+    }
+
+    fn delete_orphan_metrics(&self) -> Result<OrphansDeleted> {
+        let mut s = self.state();
+        s.metrics_calls.2 += 1;
+        if s.metrics_table_locked {
+            return Err(lock_not_available());
+        }
+        let batch = usize::try_from(ORPHAN_METRICS_BATCH).unwrap_or(usize::MAX);
+        let orphans: Vec<(i32, i32)> = s
+            .metrics
+            .keys()
+            .filter(|(t, _)| !s.topics.contains_key(t))
+            .copied()
+            .collect();
+        let victims: Vec<(i32, i32)> = orphans
+            .iter()
+            .filter(|k| !s.held_metrics.contains(k))
+            .take(batch)
+            .copied()
+            .collect();
+        for key in &victims {
+            s.metrics.remove(key);
+        }
+        Ok(OrphansDeleted {
+            found: orphans.len().min(batch + 1) as u64,
+            deleted: victims.len() as u64,
+        })
     }
 
     fn enqueue_pending_txn_records(

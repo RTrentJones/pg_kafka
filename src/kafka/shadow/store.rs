@@ -34,9 +34,13 @@
 //! - **Metrics** (`kafka.shadow_metrics`, when `pg_kafka.shadow_metrics_enabled`)
 //!   are counted in memory: a request's sampled-out records once its
 //!   transaction committed, the forward acks once the tick that applied them
-//!   committed. The outbox tick adds them to the table, skipping a row another
-//!   session holds (its counts wait for a later tick); no client request writes
-//!   the table, so a held row never makes a request wait or fail.
+//!   committed. The worker writes them to the table after everything else an
+//!   outbox tick does (`write_metrics`): a row another session holds is skipped,
+//!   any other lock ends the write within a millisecond, and the counts wait in
+//!   memory for the next attempt (`metrics_pacing`). No client request writes the
+//!   table and no lock on it changes when the next tick runs, so nothing held on
+//!   it makes a request or a forward wait. The rows of deleted topics are removed
+//!   by the same write (DeleteTopics does not touch the table).
 //! - **Reads** of an external-primary topic (`ExternalOnly`) are suppressed, so
 //!   consumers cut over to the external cluster; a dead-lettered forward lifts
 //!   the suppression unless `pg_kafka.shadow_external_primary_strict`.
@@ -48,8 +52,10 @@
 
 use super::config::{SyncMode, TopicConfigCache, TopicShadowConfig, WriteMode};
 use super::license::LicenseValidator;
+use super::metrics_pacing::{CountsPause, OrphanSweep};
 use super::outbox::{
-    MetricsDelta, MetricsDeltas, OutboxClaim, ShadowDb, SpiShadowDb, OUTBOX_MAX_BACKOFF_MS,
+    MetricsDelta, MetricsDeltas, OrphansDeleted, OutboxClaim, ShadowDb, SpiShadowDb,
+    OUTBOX_MAX_BACKOFF_MS,
 };
 use super::primary::PrimaryStatus;
 use super::routing::{make_forward_decision, ForwardDecision};
@@ -195,11 +201,15 @@ pub struct ShadowStore<S: KafkaStore, D: ShadowDb = SpiShadowDb> {
     /// transaction committed (see `take_sync_holds`).
     batch_skips: Mutex<HashMap<BatchSkipKey, u64>>,
     /// Counts for `kafka.shadow_metrics` whose transaction committed and that are not
-    /// in the table yet: the outbox tick adds them (`add_metrics_to_db`).
+    /// in the table yet: the outbox tick adds them (`write_metrics`).
     unwritten_metrics: Mutex<MetricsDeltas>,
-    /// The partitions the current tick's `add_metrics_to_db` wrote, made final (their
-    /// counts leave `unwritten_metrics`) by `commit_applied_acks`.
-    staged_metrics_written: Mutex<Option<Vec<(i32, i32)>>>,
+    /// What the current tick's `write_metrics` did, made final (the written counts
+    /// leave `unwritten_metrics`, the sweep is rescheduled) by `commit_applied_acks`.
+    staged_metrics: Mutex<StagedMetrics>,
+    /// The pause of the counts write after one that failed.
+    counts_pause: Mutex<CountsPause>,
+    /// When the rows of deleted topics are next removed from `kafka.shadow_metrics`.
+    orphan_sweep: Mutex<OrphanSweep>,
     /// The schema epoch: moved by [`forget_dropped_schema`](Self::forget_dropped_schema).
     /// Acks of another epoch answer forwards of a dropped schema and are ignored.
     epoch: AtomicU64,
@@ -232,6 +242,20 @@ struct StagedAcks {
     metrics: MetricsDeltas,
 }
 
+/// What one `write_metrics` did inside the tick's transaction: final once it committed.
+#[derive(Debug, Default)]
+struct StagedMetrics {
+    /// The counts the write took: those not written yet plus the tick's acks'.
+    deltas: MetricsDeltas,
+    /// Partitions whose counts are settled: their row was updated or inserted, or their
+    /// topic is gone and the counts were dropped.
+    settled: Vec<(i32, i32)>,
+    /// Partitions that have no row yet (the update step found none).
+    missing: Vec<(i32, i32)>,
+    /// What the orphan sweep found, if it ran.
+    swept: Option<OrphansDeleted>,
+}
+
 /// The outbox tick's failure backoff.
 #[derive(Debug, Default)]
 struct TickFailures {
@@ -248,8 +272,9 @@ struct TickFailures {
 pub enum TickOutcome {
     Ok,
     /// A statement ran out of the tick's short lock_timeout: another session holds a
-    /// lock the tick needs (an open transaction's row of kafka.shadow_metrics, DDL on
-    /// an outbox table). That is no fault of the outbox, and it ends as soon as the
+    /// lock the tick needs (DDL or `LOCK TABLE` on an outbox table; never one on
+    /// kafka.shadow_metrics, whose write has no say in the tick's outcome, see
+    /// `write_metrics`). That is no fault of the outbox, and it ends as soon as the
     /// holder commits, so the next tick comes after the usual interval instead of an
     /// exponential backoff, which kept forwarding stopped up to 30 s after the holder
     /// was gone.
@@ -263,6 +288,23 @@ struct SyncPending {
     slot: u64,
     xid: u32,
     key: RowKey,
+}
+
+/// The counts of `only` (or of every partition), in key order: two writes never lock
+/// the same rows in another order.
+fn sorted_deltas(
+    deltas: &MetricsDeltas,
+    only: Option<&[(i32, i32)]>,
+) -> Vec<((i32, i32), MetricsDelta)> {
+    let mut out: Vec<((i32, i32), MetricsDelta)> = match only {
+        Some(keys) => keys
+            .iter()
+            .filter_map(|key| deltas.get(key).map(|delta| (*key, *delta)))
+            .collect(),
+        None => deltas.iter().map(|(key, delta)| (*key, *delta)).collect(),
+    };
+    out.sort_unstable_by_key(|(partition, _)| *partition);
+    out
 }
 
 impl<S: KafkaStore> ShadowStore<S> {
@@ -299,7 +341,9 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             staged_dead_flags: Mutex::new(None),
             batch_skips: Mutex::new(HashMap::new()),
             unwritten_metrics: Mutex::new(HashMap::new()),
-            staged_metrics_written: Mutex::new(None),
+            staged_metrics: Mutex::new(StagedMetrics::default()),
+            counts_pause: Mutex::new(CountsPause::default()),
+            orphan_sweep: Mutex::new(OrphanSweep::new(Instant::now())),
             epoch: AtomicU64::new(0),
             reset_pending: AtomicBool::new(false),
         }
@@ -440,20 +484,16 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         }
     }
 
-    /// Count sampled-out records of one partition in the in-RAM counter and (when
-    /// `pg_kafka.shadow_metrics_enabled`) for `kafka.shadow_metrics.messages_skipped`.
+    /// Note sampled-out records of one partition, for the in-RAM counter and (when
+    /// `pg_kafka.shadow_metrics_enabled`) `kafka.shadow_metrics.messages_skipped`.
     ///
-    /// Nothing is written here: the request's statement would have to wait for the
-    /// partition's metrics row whenever another session holds it, on the DB thread,
-    /// and then fail the request. The count is noted under the xid of the request's
-    /// (sub)transaction and kept in memory once that committed (`take_sync_holds`);
-    /// the outbox tick writes it.
-    fn count_skipped(&self, partition: (i32, i32), n: u64, metrics_enabled: bool) {
+    /// Nothing is counted or written here. The request may still roll back, and a
+    /// statement of its own would have to wait for the partition's metrics row
+    /// whenever another session holds it, on the DB thread, and then fail the request.
+    /// The count is noted under the xid of the request's (sub)transaction and counted
+    /// once that committed (`take_sync_holds`); the outbox tick writes it.
+    fn count_skipped(&self, partition: (i32, i32), n: u64) {
         if n == 0 {
-            return;
-        }
-        self.metrics.skipped.fetch_add(n, Ordering::Relaxed);
-        if !metrics_enabled {
             return;
         }
         let xid = self.db.current_transaction_id();
@@ -495,9 +535,8 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             &forward_all,
             &sampled,
         )?;
-        let metrics_enabled = self.db.settings().metrics_enabled;
         for (partition, n) in skipped {
-            self.count_skipped(partition, n, metrics_enabled);
+            self.count_skipped(partition, n);
         }
         Ok(())
     }
@@ -535,7 +574,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 }
             }
         }
-        self.count_skipped((topic_id, partition_id), skipped, settings.metrics_enabled);
+        self.count_skipped((topic_id, partition_id), skipped);
 
         if rows.is_empty() {
             return;
@@ -584,8 +623,10 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
     /// writes committed, by request slot (a row from a rolled-back request is
     /// dropped: its outbox row is gone too). Asks for an immediate outbox poll
     /// so the rows go out at once. The sampled-out records of the requests that
-    /// committed are kept for the outbox tick to count; those of the others are
-    /// dropped (so are those of a batch whose commit failed, at the next call).
+    /// committed are counted (the in-RAM counter, and, with
+    /// `pg_kafka.shadow_metrics_enabled`, kept for the outbox tick to write); those of
+    /// the others are dropped (so are those of a batch whose commit failed, at the next
+    /// call).
     pub fn take_sync_holds(&self) -> HashMap<u64, Vec<RowKey>> {
         let queued = std::mem::take(&mut *lock(&self.sync_pending));
         let skips = std::mem::take(&mut *lock(&self.batch_skips));
@@ -600,12 +641,17 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             }
         }
         if !skips.is_empty() {
+            let metrics_enabled = self.db.settings().metrics_enabled;
             let mut unwritten = lock(&self.unwritten_metrics);
             for ((xid, partition), n) in skips {
                 let ok = *committed
                     .entry(xid)
                     .or_insert_with(|| self.db.transaction_committed(xid));
-                if ok {
+                if !ok {
+                    continue;
+                }
+                self.metrics.skipped.fetch_add(n, Ordering::Relaxed);
+                if metrics_enabled {
                     let delta = MetricsDelta {
                         skipped: i64::try_from(n).unwrap_or(i64::MAX),
                         ..MetricsDelta::default()
@@ -651,6 +697,28 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         }
         (self.poll_requested.load(Ordering::Relaxed) && since_last >= OUTBOX_MIN_TICK_SPACING)
             || since_last >= OUTBOX_POLL_INTERVAL
+    }
+
+    /// Whether a tick should run with `pg_kafka.shadow_mode_enabled` off, `since_last`
+    /// after the previous one. Nothing is claimed then, but what the worker still
+    /// holds must not wait for the switch to come back on (a restart would lose it):
+    /// acks of forwards dispatched before the switch (unapplied, their rows would be
+    /// sent a second time), counts not yet in `kafka.shadow_metrics`, and the rows of
+    /// deleted topics. Such a tick runs every `OUTBOX_POLL_INTERVAL` while any is left,
+    /// and not at all otherwise.
+    pub fn settling_tick_due(&self, since_last: Duration) -> bool {
+        since_last >= OUTBOX_POLL_INTERVAL && !self.outbox_paused() && self.has_unsettled_work()
+    }
+
+    /// Acks to apply, counts to write or orphaned metrics rows to remove.
+    fn has_unsettled_work(&self) -> bool {
+        let now = Instant::now();
+        !lock(&self.unapplied_acks).is_empty()
+            || read_lock(&self.forward_ack_rx)
+                .as_ref()
+                .is_some_and(|rx| !rx.is_empty())
+            || self.counts_write_due(now)
+            || lock(&self.orphan_sweep).due(now)
     }
 
     /// How long the worker may wait for requests, `since_last` after the
@@ -818,7 +886,8 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         // Counts of the old schema's partitions (a re-created one reuses topic ids).
         lock(&self.batch_skips).clear();
         lock(&self.unwritten_metrics).clear();
-        lock(&self.staged_metrics_written).take();
+        *lock(&self.staged_metrics) = StagedMetrics::default();
+        *lock(&self.counts_pause) = CountsPause::default();
         self.forget_dead_flags_sync();
         self.acks_only_not_attempted.store(false, Ordering::Relaxed);
         self.reset_pending.store(true, Ordering::Relaxed);
@@ -877,7 +946,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         // reported was rolled back.
         lock(&self.staged_acks).take();
         lock(&self.staged_dead_flags).take();
-        lock(&self.staged_metrics_written).take();
+        *lock(&self.staged_metrics) = StagedMetrics::default();
         let acks: Vec<ForwardAck> = {
             let mut unapplied = lock(&self.unapplied_acks);
             let guard = read_lock(&self.forward_ack_rx);
@@ -920,20 +989,22 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             *lock(&self.dead_flags) = Some(cap);
         }
         let staged = lock(&self.staged_acks).take();
+        let metrics = std::mem::take(&mut *lock(&self.staged_metrics));
         {
-            // The acks' counts join those not written yet; the partitions the tick wrote
-            // (it wrote both) leave.
+            // The acks' counts join those not written yet; the partitions the tick
+            // settled (it wrote both) leave.
             let mut unwritten = lock(&self.unwritten_metrics);
             if let Some(staged) = &staged {
                 for (partition, delta) in &staged.metrics {
                     unwritten.entry(*partition).or_default().merge(delta);
                 }
             }
-            if let Some(written) = lock(&self.staged_metrics_written).take() {
-                for partition in written {
-                    unwritten.remove(&partition);
-                }
+            for partition in metrics.settled {
+                unwritten.remove(&partition);
             }
+        }
+        if let Some(swept) = metrics.swept {
+            lock(&self.orphan_sweep).succeeded(Instant::now(), swept.more_left());
         }
         let Some(staged) = staged else {
             return;
@@ -983,11 +1054,19 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             return staged;
         }
         let mut delivered: Vec<(RowKey, i64)> = Vec::new();
+        // When each delivery happened: the count may be written much later.
+        let mut delivered_at: HashMap<RowKey, i64> = HashMap::new();
         let mut failed: Vec<(RowKey, String)> = Vec::new();
         let mut not_attempted: Vec<RowKey> = Vec::new();
         for ack in acks {
             match &ack.outcome {
-                ForwardOutcome::Delivered(x) => delivered.push((ack.row, *x)),
+                ForwardOutcome::Delivered(x) => {
+                    delivered.push((ack.row, *x));
+                    if settings.metrics_enabled {
+                        let at = delivered_at.entry(ack.row).or_insert(i64::MIN);
+                        *at = (*at).max(ack.at_micros());
+                    }
+                }
                 ForwardOutcome::Failed(e) => failed.push((ack.row, e.clone())),
                 ForwardOutcome::NotAttempted(_) => not_attempted.push(ack.row),
             }
@@ -1009,6 +1088,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                             .merge(&MetricsDelta {
                                 forwarded: 1,
                                 last_forwarded_offset: row.local_offset,
+                                last_forwarded_at: delivered_at.get(row).copied(),
                                 ..MetricsDelta::default()
                             });
                     }
@@ -1079,19 +1159,93 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         staged
     }
 
-    /// Add the counts not written yet (requests' sampled-out records, and the acks the
-    /// current tick applied) to `kafka.shadow_metrics`, in the current transaction (the
-    /// outbox tick's, in a subtransaction of its own after the acks). A row another
-    /// session holds is skipped: its counts stay in memory for a later tick. Staged like
-    /// the acks: [`commit_applied_acks`](Self::commit_applied_acks) drops the written
-    /// counts once the transaction committed. With `pg_kafka.shadow_metrics_enabled` off
-    /// nothing is written and the unwritten counts are dropped. Returns the number of
-    /// partitions written.
-    pub fn add_metrics_to_db(&self) -> usize {
-        lock(&self.staged_metrics_written).take();
+    /// Write `kafka.shadow_metrics`: add the counts not written yet (requests'
+    /// sampled-out records, and the acks the current tick applied), and remove the rows
+    /// of deleted topics when a sweep is due. Called by the outbox tick after everything
+    /// else it does, in its transaction.
+    ///
+    /// `run` runs one step (a closure returning whether it succeeded) in a
+    /// subtransaction of its own under the metrics `lock_timeout`, and reports a failed
+    /// or rolled-back step as `Err` with the reason. The steps: update the partitions'
+    /// existing rows; if some have none, insert those (only this one can meet a row
+    /// another open transaction inserted, and it must not undo the updates); the orphan
+    /// sweep. Nothing here waits for a row (`SKIP LOCKED`); a lock on the table, or
+    /// that insert, ends its step within the timeout, and the counts wait in memory for
+    /// `COUNTS_RETRY_PAUSE` (`metrics_pacing`). Staged like the acks:
+    /// [`commit_applied_acks`](Self::commit_applied_acks) drops the written counts once
+    /// the transaction committed. Returns a WARNING to log, sparsely, for a step that
+    /// failed.
+    ///
+    /// No result of this changes when the next tick runs or what it claims: the tick's
+    /// own outcome is decided before it.
+    pub fn write_metrics<R>(&self, run: R) -> Option<String>
+    where
+        R: FnMut(&mut dyn FnMut() -> bool) -> std::result::Result<(), String>,
+    {
+        self.write_metrics_at(Instant::now(), run)
+    }
+
+    /// [`write_metrics`](Self::write_metrics) at `now`.
+    fn write_metrics_at<R>(&self, now: Instant, mut run: R) -> Option<String>
+    where
+        R: FnMut(&mut dyn FnMut() -> bool) -> std::result::Result<(), String>,
+    {
+        *lock(&self.staged_metrics) = StagedMetrics::default();
+        let mut warnings: Vec<String> = Vec::new();
+        if self.counts_write_due(now) {
+            let mut result = run(&mut || self.add_metrics_to_db());
+            if result.is_ok() && !lock(&self.staged_metrics).missing.is_empty() {
+                result = run(&mut || self.insert_missing_metrics());
+            }
+            match result {
+                Ok(()) => lock(&self.counts_pause).succeeded(),
+                Err(e) => {
+                    if lock(&self.counts_pause).failed(now) {
+                        warnings.push(format!(
+                            "counts not written to kafka.shadow_metrics (kept in memory, \
+                             retried every {} s): {e}",
+                            super::metrics_pacing::COUNTS_RETRY_PAUSE.as_secs()
+                        ));
+                    }
+                }
+            }
+        }
+        if lock(&self.orphan_sweep).due(now) {
+            if let Err(e) = run(&mut || self.sweep_orphan_metrics()) {
+                if lock(&self.orphan_sweep).failed(now) {
+                    warnings.push(format!(
+                        "rows of deleted topics not removed from kafka.shadow_metrics \
+                         (retried): {e}"
+                    ));
+                }
+            }
+        }
+        (!warnings.is_empty()).then(|| warnings.join("; "))
+    }
+
+    /// Whether there are counts to write at `now` and the write is not paused.
+    fn counts_write_due(&self, now: Instant) -> bool {
+        lock(&self.counts_pause).due(now)
+            && (!lock(&self.unwritten_metrics).is_empty()
+                || lock(&self.staged_acks)
+                    .as_ref()
+                    .is_some_and(|staged| !staged.metrics.is_empty()))
+    }
+
+    /// Topics were deleted (a DeleteTopics committed): their `kafka.shadow_metrics`
+    /// rows are removed by an orphan sweep at the next tick the spacing allows.
+    pub fn request_orphan_metrics_sweep(&self) {
+        lock(&self.orphan_sweep).request(Instant::now());
+    }
+
+    /// The first step of [`write_metrics`](Self::write_metrics): add the counts to the
+    /// partitions' existing rows and note which partitions have none. With
+    /// `pg_kafka.shadow_metrics_enabled` off nothing is written and the unwritten
+    /// counts are dropped. Returns whether the statement ran.
+    fn add_metrics_to_db(&self) -> bool {
         if !self.db.settings().metrics_enabled {
             lock(&self.unwritten_metrics).clear();
-            return 0;
+            return true;
         }
         let mut deltas: MetricsDeltas = lock(&self.unwritten_metrics).clone();
         if let Some(staged) = lock(&self.staged_acks).as_ref() {
@@ -1100,20 +1254,60 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             }
         }
         if deltas.is_empty() {
-            return 0;
+            return true;
         }
-        let mut deltas: Vec<((i32, i32), MetricsDelta)> = deltas.into_iter().collect();
-        // A stable order: two ticks never lock the same rows in another order.
-        deltas.sort_unstable_by_key(|(partition, _)| *partition);
-        match self.db.add_metrics(&deltas) {
-            Ok(written) => {
-                let n = written.len();
-                *lock(&self.staged_metrics_written) = Some(written);
-                n
+        match self.db.add_metrics(&sorted_deltas(&deltas, None)) {
+            Ok(added) => {
+                let mut staged = lock(&self.staged_metrics);
+                staged.deltas = deltas;
+                staged.settled = added.written;
+                staged.missing = added.missing;
+                true
             }
             Err(e) => {
                 tracing::warn!("Shadow: failed to write kafka.shadow_metrics (retried): {e:?}");
-                0
+                false
+            }
+        }
+    }
+
+    /// The second step: create the rows of the partitions the first found missing. A
+    /// partition whose topic no longer exists gets none, and its counts are dropped.
+    fn insert_missing_metrics(&self) -> bool {
+        let deltas = {
+            let staged = lock(&self.staged_metrics);
+            sorted_deltas(&staged.deltas, Some(&staged.missing))
+        };
+        match self.db.insert_metrics(&deltas) {
+            Ok(settled) => {
+                lock(&self.staged_metrics).settled.extend(settled);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Shadow: failed to insert kafka.shadow_metrics rows (retried): {e:?}"
+                );
+                false
+            }
+        }
+    }
+
+    /// The last step: remove rows whose topic no longer exists.
+    fn sweep_orphan_metrics(&self) -> bool {
+        match self.db.delete_orphan_metrics() {
+            Ok(swept) => {
+                if swept.deleted > 0 {
+                    tracing::debug!(
+                        "Shadow: removed {} kafka.shadow_metrics row(s) of deleted topics",
+                        swept.deleted
+                    );
+                }
+                lock(&self.staged_metrics).swept = Some(swept);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("Shadow: kafka.shadow_metrics orphan sweep failed (retried): {e:?}");
+                false
             }
         }
     }

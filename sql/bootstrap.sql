@@ -1269,7 +1269,8 @@ GRANT SELECT ON kafka.shadow_status TO pgkafka_reader;
 -- The worker only reads shadow_config (operators manage it).
 GRANT SELECT ON kafka.shadow_config TO pgkafka_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.shadow_tracking TO pgkafka_worker;
-GRANT SELECT, INSERT, UPDATE ON kafka.shadow_metrics TO pgkafka_worker;
+-- DELETE: the worker removes the rows of deleted topics (the table has no foreign key).
+GRANT SELECT, INSERT, UPDATE, DELETE ON kafka.shadow_metrics TO pgkafka_worker;
 
 COMMENT ON TABLE kafka.shadow_config IS 'Per-topic shadow mode configuration for forwarding to external Kafka.';
 COMMENT ON TABLE kafka.shadow_tracking IS 'Tracks which messages have been forwarded and their external offsets.';

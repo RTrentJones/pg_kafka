@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::txn::{log_txn_error, run_request_in_subtransaction, worker_transaction};
 use crate::kafka::api::ResponseBody;
 use crate::kafka::auth::CredentialRequest;
-use crate::kafka::constants::API_KEY_PRODUCE;
+use crate::kafka::constants::{API_KEY_DELETE_TOPICS, API_KEY_PRODUCE};
 use crate::kafka::dispatch::RequestOutcome;
 use crate::kafka::shadow::ShadowStore;
 use crate::kafka::{
@@ -437,6 +437,11 @@ pub(super) fn execute_batch(
     match txn_result {
         Ok(()) => {
             release_committed(pending, env.shadow_store);
+            if api_keys.contains(&API_KEY_DELETE_TOPICS) {
+                // The deleted topics' kafka.shadow_metrics rows are removed by the
+                // outbox tick, not by the request (which would wait for a held row).
+                env.shadow_store.request_orphan_metrics_sweep();
+            }
         }
         Err(err) => {
             // Nothing of the batch committed. Every request gets an API-typed error

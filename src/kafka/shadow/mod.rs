@@ -44,6 +44,7 @@ pub(crate) mod error;
 pub(crate) mod forwarder_task;
 pub(crate) mod inflight;
 pub(crate) mod license;
+pub(crate) mod metrics_pacing;
 pub(crate) mod outbox;
 pub(crate) mod primary;
 pub(crate) mod producer;
@@ -257,6 +258,10 @@ pub struct ForwardAck {
     /// processed before sending the ack (0 before any). The DB thread ignores an
     /// ack of another epoch: it answers a forward of a dropped schema.
     pub epoch: u64,
+    /// When the forwarder made the ack: for a delivery, when it learned of it. This,
+    /// not the time the DB thread writes the count, is
+    /// `kafka.shadow_metrics.last_forwarded_at` (an ack can wait for a held row).
+    pub at: std::time::SystemTime,
 }
 
 impl ForwardAck {
@@ -265,7 +270,15 @@ impl ForwardAck {
             row,
             outcome,
             epoch: 0,
+            at: std::time::SystemTime::now(),
         }
+    }
+
+    /// [`at`](Self::at) in microseconds since the Unix epoch.
+    pub fn at_micros(&self) -> i64 {
+        self.at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
     }
 }
 
