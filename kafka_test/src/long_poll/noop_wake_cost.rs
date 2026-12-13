@@ -10,10 +10,10 @@
 //! every other client's requests behind them.
 
 use super::idle_cost::{
-    fetches_executed, long_poll_frame, median_produce_latency, LONG_POLLS, PARTITIONS,
+    fetches_at_rest, fetches_executed, median_produce_latency, open_long_polls, LONG_POLLS,
+    PARTITIONS,
 };
-use super::txn_end_cost::wait_for_first_reads;
-use crate::common::{create_producer, get_bootstrap_servers, TestResult};
+use crate::common::{create_producer, TestResult};
 use crate::fixtures::topic_with_partitions;
 use crate::setup::TestContext;
 use crate::wire::Wire;
@@ -25,8 +25,6 @@ use kafka_protocol::protocol::StrBytes;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 
 /// What a loop of no-op requests may cost the long polls: a Fetch attempt or two from the
 /// safety net's shared allowance, none per request.
@@ -115,18 +113,48 @@ async fn spam(
     Ok(())
 }
 
-/// Time another client's Produce while `noop` runs in a loop, and count the long polls'
-/// Fetch attempts meanwhile: `(median Produce latency, attempts, requests sent)`.
+/// What [`measure`] saw while a loop of no-op requests ran.
+struct Measured {
+    /// The median latency of another client's Produce, or why a Produce failed.
+    during: Result<Duration, String>,
+    /// How the loop ended.
+    looped: Result<(), String>,
+    /// The broker's Fetch attempts meanwhile.
+    attempts: i64,
+    /// No-op requests answered.
+    sent: usize,
+}
+
+impl Measured {
+    /// The median Produce latency and the requests sent, or the error of a Produce or of the
+    /// loop: a loop that failed, or sent nothing, measured nothing.
+    fn completed(self, what: &str) -> Result<(Duration, usize), Box<dyn std::error::Error>> {
+        self.looped
+            .map_err(|e| format!("the loop of {what}: {e}"))?;
+        let during = self
+            .during
+            .map_err(|e| format!("Produce beside {what}: {e}"))?;
+        if self.sent == 0 {
+            return Err(format!("no {what} ran").into());
+        }
+        Ok((during, self.sent))
+    }
+}
+
+/// Time another client's Produce while `noop` runs in a loop, and count the broker's Fetch
+/// attempts meanwhile (from a counter at rest, so with long polls open they are theirs).
+/// The attempts are counted whatever became of the Produces and the loop: long polls woken
+/// by every request can hold both past their timeouts, and it is the attempts that say so.
 async fn measure(
     ctx: &TestContext,
     noop: Noop,
     watched: &str,
     other: &str,
     txn_id: &str,
-) -> Result<(Duration, i64, usize), Box<dyn std::error::Error>> {
+) -> Result<Measured, Box<dyn std::error::Error>> {
     let producer = create_producer()?;
     median_produce_latency(&producer, other).await?; // warm-up: connection and metadata
-    let watch_start = fetches_executed(ctx).await?;
+    let watch_start = fetches_at_rest(ctx, 0, "before the no-op requests").await?;
     let stop = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicUsize::new(0));
     let task = tokio::spawn(spam(
@@ -136,13 +164,23 @@ async fn measure(
         stop.clone(),
         sent.clone(),
     ));
-    let during = median_produce_latency(&producer, other).await?;
+    let during = median_produce_latency(&producer, other)
+        .await
+        .map_err(|e| e.to_string());
     stop.store(true, Ordering::Relaxed);
-    task.await??;
+    let looped = match task.await {
+        Ok(result) => result,
+        Err(e) => Err(format!("its task died: {e}")),
+    };
     // The counter is published at most once a second.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let attempts = fetches_executed(ctx).await? - watch_start;
-    Ok((during, attempts, sent.load(Ordering::Relaxed)))
+    Ok(Measured {
+        during,
+        looped,
+        attempts,
+        sent: sent.load(Ordering::Relaxed),
+    })
 }
 
 /// InitProducerId of `txn_id` (no transaction open): its producer id and epoch.
@@ -184,9 +222,11 @@ async fn wait_for_timeout_abort(ctx: &TestContext, txn_id: &str) -> TestResult {
 
 /// 64 read_committed long polls of 1,000 partitions run no Fetch attempt per empty
 /// transaction of those partitions (ended by EndTxn, by an InitProducerId that aborts it, or
-/// by its timeout) or per DeleteRecords of one of them that moves no log start, and loops of those
-/// requests leave another client's Produce latency within a small factor of what it is
-/// without them. Sequential: it reads the broker's Fetch counter and times Produce.
+/// by its timeout) or per DeleteRecords of one of them that moves no log start, and beside
+/// loops of those requests the long polls leave another client's Produce latency within a
+/// small factor of what the same loop costs it before they open (the control: an empty
+/// transaction of 1,000 partitions itself holds the Produce for tens of milliseconds). The
+/// attempts are counted from a Fetch counter at rest. Sequential: it reads the broker's Fetch counter and times Produce.
 pub async fn test_noop_changes_wake_no_long_poll() -> TestResult {
     println!("=== Test: No-op Changes Wake No Long Poll ===\n");
 
@@ -199,43 +239,52 @@ pub async fn test_noop_changes_wake_no_long_poll() -> TestResult {
     let baseline = median_produce_latency(&producer, &other).await?;
     println!("Step 1: median Produce latency: {baseline:?}");
 
-    println!("Step 2: {LONG_POLLS} read_committed long polls of {PARTITIONS} partitions...");
-    let before = fetches_executed(&ctx).await?;
-    let mut stream = TcpStream::connect(get_bootstrap_servers()).await?;
-    for i in 0..LONG_POLLS {
-        stream
-            .write_all(&long_poll_frame(i32::try_from(i)?, &watched, 1))
-            .await?;
-    }
-    stream.flush().await?;
-    wait_for_first_reads(&ctx, before).await?;
-
-    let bound = (baseline * 3).max(baseline + Duration::from_millis(50));
-    for (noop, what) in [
+    // The control: what each loop itself costs another client's Produce, with no long poll
+    // open. An empty transaction of 1,000 partitions is not free (the Produce waits behind
+    // its AddPartitionsToTxn and EndTxn), so the long polls' cost is what they add to this.
+    let loops = [
         (Noop::EmptyTransaction, "empty transactions (EndTxn)"),
         (Noop::DeleteRecords, "DeleteRecords that move nothing"),
-    ] {
+    ];
+    let mut controls = Vec::new();
+    for (noop, what) in loops {
+        let measured = measure(&ctx, noop, &watched, &other, &txn_id).await?;
+        let (control, sent) = measured.completed(what)?;
+        println!("   beside {sent} {what} and no long poll: {control:?}");
+        controls.push(control);
+    }
+
+    println!("Step 2: {LONG_POLLS} read_committed long polls of {PARTITIONS} partitions...");
+    let (stream, _) = open_long_polls(&ctx, &watched, 1).await?;
+
+    for ((noop, what), control) in loops.into_iter().zip(controls) {
         println!("Step 3: {what} of the watched partitions while timing Produce...");
-        let (during, attempts, sent) = measure(&ctx, noop, &watched, &other, &txn_id).await?;
+        let measured = measure(&ctx, noop, &watched, &other, &txn_id).await?;
+        let attempts = measured.attempts;
         println!(
-            "   {sent} requests: median Produce latency {during:?}, {attempts} Fetch \
-             attempts of the long polls"
+            "   {} requests: Produce {:?}, {attempts} Fetch attempts of the long polls",
+            measured.sent, measured.during
         );
-        assert!(sent > 0, "no {what} ran");
         assert!(
             attempts <= ALLOWED_ATTEMPTS,
-            "{sent} {what} ran {attempts} Fetch attempts of read_committed long polls"
+            "{} {what} ran {attempts} Fetch attempts of read_committed long polls \
+             (Produce beside them: {:?}; the loop: {:?})",
+            measured.sent,
+            measured.during,
+            measured.looped
         );
+        let (during, _) = measured.completed(what)?;
+        let bound = (control * 3).max(control + Duration::from_millis(50));
         assert!(
             during <= bound,
-            "{what} slowed another client's Produce from {baseline:?} to {during:?} \
-             (bound {bound:?})"
+            "the long polls slowed another client's Produce beside {what} from {control:?} \
+             to {during:?} (bound {bound:?})"
         );
     }
 
     println!("Step 4: empty transactions aborted by InitProducerId and by their timeout...");
     let partitions: Vec<i32> = (0..PARTITIONS).collect();
-    let watch_start = fetches_executed(&ctx).await?;
+    let watch_start = fetches_at_rest(&ctx, 0, "before the aborts").await?;
     let mut wire = Wire::connect().await?;
     let abort_id = ctx.unique_topic("lp-noop-cost-abort").await;
     let (code, mut producer_id, mut epoch) = wire.init_producer_id(Some(&abort_id), 60_000).await?;
