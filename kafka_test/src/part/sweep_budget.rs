@@ -47,23 +47,41 @@ impl Drop for StopOnDrop {
 
 /// Create the one-hour leaf starting `hour` hours after 2000-01-01 (a year no other
 /// test's leaves use, so these are the oldest leaves) and return its name.
+///
+/// `kafka.create_message_partition` returns 0, creating nothing, when it cannot take its
+/// table locks within 2 s (it warns and leaves the leaf to the next maintenance pass): a
+/// transaction of the worker that has read kafka.messages and is still running, its sweep
+/// working through a backlog an earlier test left, holds them that long. The leaf is then
+/// asked for again, for up to a minute.
 pub(super) async fn hour_leaf(db: &Client, hour: i32) -> SendResult<String> {
-    db.query_one(
-        "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
-         FROM (SELECT timestamptz '2000-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
-        &[&hour],
-    )
-    .await
-    .map_err(boxed)?;
-    Ok(db
-        .query_one(
-            "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-             WHERE lower_bound = timestamptz '2000-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
+    let started = Instant::now();
+    loop {
+        db.query_one(
+            "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
+             FROM (SELECT timestamptz '2000-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
             &[&hour],
         )
         .await
-        .map_err(boxed)?
-        .get(0))
+        .map_err(boxed)?;
+        let leaf = db
+            .query_opt(
+                "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
+                 WHERE lower_bound = timestamptz '2000-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
+                &[&hour],
+            )
+            .await
+            .map_err(boxed)?;
+        if let Some(row) = leaf {
+            return Ok(row.get(0));
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            return Err(format!(
+                "the leaf of hour {hour} was not created within 60 s \
+                 (kafka.create_message_partition kept giving up its lock wait)"
+            )
+            .into());
+        }
+    }
 }
 
 /// `rows` committed rows of `topic_id` in the leaf of `hour`, from `first_offset`.
