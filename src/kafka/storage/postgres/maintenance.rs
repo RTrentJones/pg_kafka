@@ -1765,9 +1765,20 @@ const PROBE_SETTINGS: [(&str, &str); 8] = [
 
 /// Run `f` under [`PROBE_SETTINGS`], set transaction-locally and put back as they were
 /// right after it (an on-demand sweep runs in the caller's transaction, which goes on).
-/// When `f` fails the settings are put back too if the transaction still takes
-/// statements; a Postgres ERROR instead unwinds through here, and the rollback of the
-/// (sub)transaction it ends restores them.
+///
+/// The settings stay in force while the statement runs, so they also apply to the
+/// queries of the foreign keys' triggers, which run inside it and are planned at their
+/// first use (the cascade of each deleted kafka.transactions row to its three child
+/// tables, of each deleted sequence row to its cached batches, the check of each
+/// deleted producer id against kafka.transactions): those read through their indexes
+/// too. For an empty child table that costs more than reading its empty heap (about 60
+/// against 25 µs a trigger call on PG18: a bare DELETE of 10,000 transactions whose
+/// child tables are all empty takes 1.9 s under the settings and 0.75 s without) and
+/// the same once the table holds rows, when the planner chooses the index anyway. A
+/// build that planned the statement under the settings and ran it without them
+/// (prepared, run once with a row cap of 0, then for real) drained a backlog of
+/// 100,000 producers with their transactions no faster, sweep for sweep, than this
+/// one or than the statements before round 16, so the simpler form stays.
 fn with_probe_settings<T>(
     client: &mut SpiClient<'_>,
     f: impl FnOnce(&mut SpiClient<'_>) -> Result<T>,
@@ -1863,6 +1874,18 @@ fn present_children<'a>(
     Ok(present)
 }
 
+/// `NOT EXISTS (SELECT 1 FROM {from_where})` as a scalar subquery, for the prunes' probes
+/// of a table below a candidate. The planner turns a correlated NOT EXISTS into an anti
+/// join and then chooses how to run it from the statistics; under [`PROBE_SETTINGS`] (no
+/// hash or merge join) a table the statistics call empty (emptied, analyzed, filled
+/// again) made that a nested loop over one materialized scan of the whole table: 10,000
+/// candidates each compared with every transaction row, 8 s for a batch that takes 0.3 s.
+/// A scalar subquery is not turned into a join: it runs once per candidate, and the only
+/// index path it has is the probe by the candidate's key.
+fn no_row(from_where: &str) -> String {
+    format!("(SELECT 1 FROM {from_where} LIMIT 1) IS NULL")
+}
+
 /// The CTEs that trim one child table of a prune: `{cte}` locks, without waiting, at
 /// most `$cap` of the rows `read` selects (a query of their ctids, itself limited to
 /// `$cap` rows, so the statement reads no more of the table whatever hangs below its
@@ -1946,14 +1969,16 @@ fn terminal_txn_prune_sql(children: &[&ChildTable]) -> String {
         // Writing to a String cannot fail.
         let _ = write!(
             childless,
-            "{}NOT EXISTS (SELECT 1 FROM {} n
-                           WHERE n.transactional_id = c.transactional_id)",
+            "{}{}",
             if childless.is_empty() {
                 "WHERE "
             } else {
                 "\n                   AND "
             },
-            c.table
+            no_row(&format!(
+                "{} n WHERE n.transactional_id = c.transactional_id",
+                c.table
+            ))
         );
     }
     let trimmed = trimmed_count_sql(children);
@@ -2093,7 +2118,8 @@ fn terminal_transactions_batch(client: &mut SpiClient<'_>) -> Result<(u64, bool,
 ///
 /// The rows are named by `= ANY (ARRAY(...))` and TIDs, not a join with the CTE, and
 /// the plan is fixed by [`PROBE_SETTINGS`]: an array is probed through the primary keys,
-/// the anti-joins through idx_transactions_producer and the primary keys.
+/// and each check that a candidate has no row in a table ([`no_row`]) is one probe of
+/// idx_transactions_producer or of a primary key.
 ///
 /// Concurrency: `pg_kafka_run_retention_sweep()` runs this in its own session, beside
 /// the worker, whose group commit holds the rows of every request in a batch until one
@@ -2155,14 +2181,21 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32, batches: bool) -> S
                      LIMIT $3"
                 ),
             ),
-            "WHERE NOT EXISTS (
-                         SELECT 1 FROM kafka.producer_batches b
+            format!(
+                "WHERE {}",
+                no_row(
+                    "kafka.producer_batches b
                          WHERE b.producer_id = f.producer_id AND b.topic_id = f.topic_id
-                           AND b.partition_id = f.partition_id)",
+                           AND b.partition_id = f.partition_id"
+                )
+            ),
         )
     } else {
-        (String::new(), "")
+        (String::new(), String::new())
     };
+    let unreferenced = no_row("kafka.transactions t WHERE t.producer_id = p.producer_id");
+    let without_sequences =
+        no_row("kafka.producer_sequences s WHERE s.producer_id = v.producer_id");
     let trim_sequences = trim_child_ctes(
         &PRODUCER_SEQUENCES,
         &format!(
@@ -2203,10 +2236,7 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32, batches: bool) -> S
                -- the DELETE below takes only rows locked here, which nothing changes
                -- before it.
                AND p.last_active_at < NOW() - ($1 || ' seconds')::interval
-               AND NOT EXISTS (
-                   SELECT 1 FROM kafka.transactions t
-                   WHERE t.producer_id = p.producer_id
-               )
+               AND {unreferenced}
              FOR UPDATE OF p SKIP LOCKED
          ),
          -- At most $3 of their cached batches, then at most $3 of their sequence rows
@@ -2217,8 +2247,7 @@ fn producer_prune_sql(with_cursor: bool, test_pause_ms: i32, batches: bool) -> S
              DELETE FROM kafka.producer_ids p
              WHERE p.ctid = ANY (ARRAY(
                  SELECT v.row_id FROM victims v
-                 WHERE NOT EXISTS (SELECT 1 FROM kafka.producer_sequences s
-                                   WHERE s.producer_id = v.producer_id)))
+                 WHERE {without_sequences}))
              RETURNING 1
          )
          SELECT (SELECT count(*) FROM doomed)::bigint AS deleted,
@@ -2561,8 +2590,14 @@ mod tests {
                 "the parents go by TID: {doomed}"
             );
             assert!(
-                doomed.contains("NOT EXISTS (SELECT 1 FROM"),
+                doomed.contains("LIMIT 1) IS NULL"),
                 "a parent goes only when it has no child row: {doomed}"
+            );
+            // Not an anti join the planner may run as a nested loop over one scan of
+            // the whole table when the statistics call it empty.
+            assert!(
+                !sql.contains("NOT EXISTS"),
+                "every probe below a candidate is a scalar subquery: {sql}"
             );
             assert!(
                 !sql.contains("EXCEPT"),
@@ -2574,7 +2609,10 @@ mod tests {
         let doomed = between(&sql, "doomed AS (", "RETURNING");
         for c in &TXN_CHILDREN {
             assert!(
-                doomed.contains(&format!("NOT EXISTS (SELECT 1 FROM {} n", c.table)),
+                doomed.contains(&format!(
+                    "(SELECT 1 FROM {} n WHERE n.transactional_id = c.transactional_id LIMIT 1) IS NULL",
+                    c.table
+                )),
                 "{doomed}"
             );
         }
@@ -2582,9 +2620,9 @@ mod tests {
         let sql = producer_prune_sql(true, 0, true);
         let seqs = between(&sql, "seqs_locked AS MATERIALIZED (", "seqs_locked_gone");
         assert!(
-            seqs.contains("NOT EXISTS (")
+            seqs.contains("LIMIT 1) IS NULL")
                 && seqs.contains("FROM kafka.producer_batches b")
-                && seqs.find("LIMIT $3") < seqs.find("NOT EXISTS ("),
+                && seqs.find("LIMIT $3") < seqs.find("FROM kafka.producer_batches b"),
             "the batch check filters the rows the cap let through: {seqs}"
         );
         let doomed = between(&sql, "doomed AS (", "RETURNING");

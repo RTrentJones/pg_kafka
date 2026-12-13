@@ -173,10 +173,14 @@ later pass.
    id is up to 1,024 bytes from clients of this build and up to 32,767 in rows an earlier build
    stored, so a batch of terminal transactions also stops at 1 MiB of ids, counted from their
    stored lengths: its memory and time are linear in that, whatever the ids' length. The rows
-   are named by arrays of keys and TIDs, and the statements run with the planner's sequential
-   scans, bitmap scans and hash and merge joins disabled for their duration (transaction-local
-   settings, put back after each statement): the plan is index probes and TID scans whatever
-   the statistics say. Left to the planner, statistics taken when a table was nearly empty
+   are named by arrays of keys and TIDs, every check of a table below a candidate is a scalar
+   subquery (one index probe a candidate, never a join), and the statements run with the
+   planner's sequential scans, bitmap scans and hash and merge joins disabled for their
+   duration (transaction-local settings, put back after each statement): the plan is index
+   probes and TID scans whatever the statistics say. The settings also apply to the foreign
+   keys' triggers, which run inside the statements and then probe their tables through
+   indexes as well (dearer than reading an empty child table, the same once it holds rows).
+   Left to the planner, statistics taken when a table was nearly empty
    (`reltuples` 3 over 706 pages after a burst of producers) chose a sequential scan that
    compared every row with every element of the 10,000-element array, 100 s for one sweep over
    100,000 producers with their transactions. To know a producer idle from its own row, the

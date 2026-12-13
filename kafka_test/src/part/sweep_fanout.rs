@@ -30,8 +30,13 @@ const FANOUT_PRODUCERS: i64 = 3_000;
 const SMALL_FANOUT: i32 = 10;
 /// Partitions each wrote in the measured run: 450,000 rows a table.
 const LARGE_FANOUT: i32 = 150;
-/// How long the test waits for the worker's own sweep (every 60 s) to reach the rows.
-const WORKER_SWEEP_WAIT: Duration = Duration::from_secs(100);
+/// How long the test waits for the worker's own sweep to reach the rows: two of its passes
+/// (one every 60 s) and slack. One is not enough: the worker's prune resumes after the last
+/// producer it examined, so when earlier tests left its cursor behind younger rows than the
+/// test's (idle for 11 days, say, against 30 years), the first pass only walks to the end
+/// and the second starts from the oldest (in a run of the whole category the first pass
+/// pruned nothing of the test's rows, and the test failed after 100 s).
+const WORKER_SWEEP_WAIT: Duration = Duration::from_secs(150);
 /// Sweeps the drain may take: 450,000 rows a table at 10,000 a statement is 90
 /// statements of two tables, several of which fit a pass.
 const MAX_DRAIN_SWEEPS: usize = 120;
@@ -558,7 +563,10 @@ async fn seq_scans_in_transaction(sweeper: &Client) -> SendResult<Vec<(String, i
 /// 3, relpages = 706 forced on both tables. Asserts: one statement of each prune (a sweep
 /// at pass budget 0) then starts no sequential scan on any table of the prunes, deletes
 /// transactions, and takes no more than three times (plus 1 s) what the next one takes
-/// after ANALYZE (the control, same run, same rows).
+/// after ANALYZE (the control, same run, same rows); and so does a third with the
+/// statistics of a kafka.transactions emptied, analyzed and filled again (reltuples = 0
+/// over its pages: every scan of it estimated at one row; the plan that state gave a
+/// prune is what `test_sweep_prunes_producers_within_its_budget` checks).
 pub async fn test_sweep_prunes_keep_their_plans_under_stale_statistics() -> TestResult {
     into_test_result(stale_statistics().await)
 }
@@ -650,9 +658,25 @@ async fn stale_statistics_with(db: &Client, sweeper: &Client, prefix: &str) -> S
         .await
         .map_err(boxed)?;
     let control = timed_sweep(sweeper).await?;
-    one_turn.restore().await?;
     println!(
         "Step 2: with fresh statistics the next took {control:?}, left {:?}",
+        left().await?
+    );
+    // What kafka.transactions looks like once emptied, analyzed and filled again: no rows
+    // in the pages it has, so every scan of it is estimated at one row (and one scan of
+    // all of it, kept in memory, at less than a probe for each of several producers).
+    db.execute(
+        "UPDATE pg_class SET reltuples = 0, relpages = pg_relation_size(oid) / 8192
+         WHERE oid = 'kafka.transactions'::regclass",
+        &[],
+    )
+    .await
+    .map_err(boxed)?;
+    let emptied = timed_sweep(sweeper).await;
+    one_turn.restore().await?;
+    let emptied = emptied?;
+    println!(
+        "Step 3: with reltuples = 0 over the pages of kafka.transactions the next took {emptied:?}, left {:?}",
         left().await?
     );
     if !scans.is_empty() {
@@ -668,6 +692,13 @@ async fn stale_statistics_with(db: &Client, sweeper: &Client, prefix: &str) -> S
         return Err(format!(
             "one statement of each prune took {took:?} under stale statistics, {control:?} \
              with fresh ones: over {limit:?}"
+        )
+        .into());
+    }
+    if emptied > limit {
+        return Err(format!(
+            "one statement of each prune took {emptied:?} with statistics of empty tables, \
+             {control:?} with fresh ones: over {limit:?}"
         )
         .into());
     }

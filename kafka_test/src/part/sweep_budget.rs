@@ -922,9 +922,19 @@ async fn expiry_share() -> SendResult<()> {
 
 /// Idle producer ids with a terminal transaction each, seeded for the prune test.
 const EXPIRING_PRODUCERS: i64 = 100_000;
-/// What one sweep with that backlog may take: the 1.5 s budget, one statement per step
-/// and slack.
+/// The producers one statement of the prune examines (the server's batch size).
+const PRUNE_BATCH: i64 = 10_000;
+/// What one sweep with that backlog may take at least: the 1.5 s budget, one statement
+/// per step and slack.
 const PRUNE_PASS_LIMIT: Duration = Duration::from_secs(5);
+/// What a sweep may take in terms of the run's first, when that allows more than
+/// [`PRUNE_PASS_LIMIT`]. The first sweep is the control: it prunes transactions only
+/// (every producer still has one), a later one also deletes a batch of producers, each
+/// checked against kafka.transactions by its foreign key, and measured up to three times
+/// the first on a slow host (4.2 to 5.0 s against 2.4 s before round 16; 6.3 s against
+/// 2.0 s once, after a full functional run). An unbounded statement is far beyond it
+/// (18.6 s for 40,000 ids).
+const PRUNE_PASS_FACTOR: u32 = 4;
 
 /// The terminal-transaction and stale-producer prunes are bounded steps: index-driven
 /// (every deleted producer id checks the transactions that reference it through an
@@ -934,8 +944,16 @@ const PRUNE_PASS_LIMIT: Duration = Duration::from_secs(5);
 /// scans in one statement (40,000 ids: 18.6 s on the DB thread).
 ///
 /// Asserts: with 100,000 producer ids idle for 11 days, each with a CompleteCommit
-/// transaction as old, one sweep returns within 5 s (statement_timeout 30 s), and
-/// repeated sweeps remove every seeded id and transaction.
+/// transaction as old, every sweep returns within 5 s or four times the run's first
+/// sweep, whichever is longer (statement_timeout 30 s), and
+/// repeated sweeps remove every seeded id and transaction; and the same for a second
+/// such backlog seeded after the first is drained, whose first sweep is planned with
+/// reltuples = 0 over the pages of kafka.transactions (a table analyzed with every row
+/// dead and filled again) and must start at least one scan of idx_transactions_producer
+/// for each of the 10,000 producers its prune examines. Planned without hash joins, the
+/// prune's `NOT EXISTS` against kafka.transactions became a nested loop over one kept
+/// scan of the whole table (one index scan, 50 million row comparisons, 8 s for the
+/// batch, sweeps of 5 to 6 s).
 pub async fn test_sweep_prunes_producers_within_its_budget() -> TestResult {
     into_test_result(producer_prune().await)
 }
@@ -946,7 +964,6 @@ async fn producer_prune() -> SendResult<()> {
     db.batch_execute("SET statement_timeout = '30s'")
         .await
         .map_err(boxed)?;
-    let prefix = unique("prune");
     // The worker's own sweep skips while this session holds the maintenance lock (it is
     // released when the session ends): without it the worker pruned part of the seed
     // between this test's sweeps, or held the lock when the first one started, and "the
@@ -954,6 +971,44 @@ async fn producer_prune() -> SendResult<()> {
     db.execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
         .await
         .map_err(boxed)?;
+    // The second backlog is planned from the statistics a drained kafka.transactions can
+    // be left with (analyzed with every row dead, then filled again): no rows in the
+    // pages it has. Autovacuum is kept off the table for the whole test, so that none
+    // started on the first round's dead rows corrects them before the sweep they are for.
+    db.batch_execute("ALTER TABLE kafka.transactions SET (autovacuum_enabled = false)")
+        .await
+        .map_err(boxed)?;
+    let result = async {
+        let first = producer_prune_round(&db, 1, false, PRUNE_PASS_LIMIT).await?;
+        let limit = PRUNE_PASS_LIMIT.max(first * PRUNE_PASS_FACTOR);
+        producer_prune_round(&db, 2, true, limit).await
+    }
+    .await;
+    db.batch_execute(
+        "ALTER TABLE kafka.transactions RESET (autovacuum_enabled);
+         ANALYZE kafka.transactions",
+    )
+    .await
+    .map_err(boxed)?;
+    result?;
+    println!("✅ the prune stayed bounded and drained");
+    Ok(())
+}
+
+/// Seed [`EXPIRING_PRODUCERS`] idle producers with a terminal transaction each and
+/// sweep until they are gone, every sweep within [`PRUNE_PASS_LIMIT`]. With
+/// `emptied_statistics` the first sweep runs with reltuples = 0 over the pages of
+/// kafka.transactions and must check its producers against the table by one probe of
+/// idx_transactions_producer each (real statistics are put back after it). The first
+/// sweep may take `first_limit`, the later ones that or [`PRUNE_PASS_FACTOR`] times the
+/// first; returns what the first took.
+async fn producer_prune_round(
+    db: &Client,
+    round: u32,
+    emptied_statistics: bool,
+    first_limit: Duration,
+) -> SendResult<Duration> {
+    let prefix = unique("prune");
     // The producers first, analyzed before the transactions that reference them arrive:
     // the transactions' foreign-key check is planned at its first use, and planned
     // against a kafka.producer_ids the statistics call empty it could read the whole
@@ -986,10 +1041,10 @@ async fn producer_prune() -> SendResult<()> {
     .await
     .map_err(boxed)?;
     println!(
-        "Step 0: {EXPIRING_PRODUCERS} producer ids idle 11 days, each with a terminal transaction"
+        "Round {round}, step 0: {EXPIRING_PRODUCERS} producer ids idle 11 days, each with a \
+         terminal transaction"
     );
     let left = || {
-        let db = &db;
         let prefix = &prefix;
         async move {
             db.query_one(
@@ -1003,37 +1058,110 @@ async fn producer_prune() -> SendResult<()> {
         }
     };
 
-    let t = Instant::now();
-    db.query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
+    if emptied_statistics {
+        db.execute(
+            "UPDATE pg_class SET reltuples = 0, relpages = pg_relation_size(oid) / 8192
+             WHERE oid = 'kafka.transactions'::regclass",
+            &[],
+        )
         .await
         .map_err(boxed)?;
-    let took = t.elapsed();
-    println!(
-        "Step 1: first sweep took {took:?}, left {:?}",
-        left().await?
-    );
-    if took >= PRUNE_PASS_LIMIT {
-        return Err(format!("a sweep with the prune backlog took {took:?}").into());
+        // And its indexes as a vacuum of the emptied table left them.
+        db.execute(
+            "UPDATE pg_class SET reltuples = 0, relpages = 1
+             WHERE oid IN (SELECT indexrelid FROM pg_index
+                           WHERE indrelid = 'kafka.transactions'::regclass)",
+            &[],
+        )
+        .await
+        .map_err(boxed)?;
     }
-    for pass in 2..=60 {
-        if left().await? == (0, 0) {
-            println!(
-                "Step 2: every seeded id and transaction gone after {} sweep(s)",
-                pass - 1
-            );
-            println!("✅ the prune stayed bounded and drained");
-            return Ok(());
+    let mut slowest = Duration::ZERO;
+    let mut limit = first_limit;
+    let mut first = Duration::ZERO;
+    for pass in 1..=60 {
+        let counted = emptied_statistics && pass == 1;
+        if counted {
+            db.batch_execute("BEGIN").await.map_err(boxed)?;
         }
         let t = Instant::now();
-        db.query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
+        let swept = db
+            .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
             .await
-            .map_err(boxed)?;
+            .map_err(boxed);
         let took = t.elapsed();
-        if took >= PRUNE_PASS_LIMIT {
-            return Err(format!("sweep {pass} took {took:?}").into());
+        if counted {
+            // The scans this transaction started on the index: the sweep's only use of it
+            // here is the producer prune's check of its candidates (no producer is
+            // deleted in this sweep, every one still has its transaction).
+            let probes = db
+                .query_one(
+                    "SELECT pg_stat_get_xact_numscans('kafka.idx_transactions_producer'::regclass)",
+                    &[],
+                )
+                .await
+                .map(|r| r.get::<_, i64>(0))
+                .map_err(boxed);
+            let reltuples = db
+                .query_one(
+                    "SELECT reltuples FROM pg_class WHERE oid = 'kafka.transactions'::regclass",
+                    &[],
+                )
+                .await
+                .map(|r| r.get::<_, f32>(0))
+                .map_err(boxed);
+            db.batch_execute("COMMIT; ANALYZE kafka.transactions")
+                .await
+                .map_err(boxed)?;
+            let (probes, reltuples) = (probes?, reltuples?);
+            if reltuples != 0.0 {
+                return Err(format!(
+                    "kafka.transactions had reltuples = {reltuples} after the sweep: something \
+                     analyzed it, and the sweep did not run with the statistics under test"
+                )
+                .into());
+            }
+            println!(
+                "Round {round}: with reltuples = 0 over the pages of kafka.transactions the \
+                 first sweep started {probes} scans of idx_transactions_producer"
+            );
+            if probes < PRUNE_BATCH {
+                return Err(format!(
+                    "the producer prune checked a batch of {PRUNE_BATCH} producers against \
+                     kafka.transactions with {probes} scans of idx_transactions_producer: not \
+                     one probe for each"
+                )
+                .into());
+            }
+        }
+        swept?;
+        slowest = slowest.max(took);
+        let now = left().await?;
+        if took >= limit {
+            return Err(format!(
+                "round {round}: sweep {pass} with the prune backlog took {took:?} (limit \
+                 {limit:?}), left {now:?}"
+            )
+            .into());
+        }
+        if pass == 1 {
+            println!("Round {round}, step 1: first sweep took {took:?}, left {now:?}");
+            first = took;
+            limit = first_limit.max(first * PRUNE_PASS_FACTOR);
+        }
+        if now == (0, 0) {
+            println!(
+                "Round {round}, step 2: every seeded id and transaction gone after {pass} \
+                 sweep(s), the slowest {slowest:?} (limit {limit:?})"
+            );
+            return Ok(first);
         }
     }
-    Err(format!("seeded rows left after 60 sweeps: {:?}", left().await?).into())
+    Err(format!(
+        "round {round}: seeded rows left after 60 sweeps: {:?}",
+        left().await?
+    )
+    .into())
 }
 
 /// The server's pass budget setting, and its `postgresql.auto.conf` entry if any.
