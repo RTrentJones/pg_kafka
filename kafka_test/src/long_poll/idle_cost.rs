@@ -66,6 +66,78 @@ pub(super) async fn fetches_executed(ctx: &TestContext) -> Result<i64, Box<dyn s
         .map_or(0, |row| row.get(0)))
 }
 
+/// How long the broker's Fetch counter must stand still to be at rest: two of its
+/// publications (one a second) and a margin.
+const AT_REST: Duration = Duration::from_millis(2_500);
+/// How long a test waits for the counter to come to rest. The first reads of 64 long polls
+/// of 1,000 partitions take 20 to 35 s on a four-core machine.
+const REST_WITHIN: Duration = Duration::from_secs(180);
+
+/// Wait until the broker's Fetch counter is at least `at_least` and has stood still for
+/// [`AT_REST`], and return it.
+///
+/// The counter is the broker's, not the test's: a consumer an earlier test left closing
+/// still fetches, and the first reads of the test's own long polls run for many seconds
+/// after they are sent. A test that counts its long polls' Fetch attempts over a window
+/// starts the window from a counter at rest, so that everything it then counts is an
+/// attempt the window's own requests caused. A counter that never rests fails the test: no
+/// attempt can be attributed (another client keeps fetching), or the long polls are re-read
+/// while nothing changes, which is the defect these tests guard against.
+pub(super) async fn fetches_at_rest(
+    ctx: &TestContext,
+    at_least: i64,
+    what: &str,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let mut last = fetches_executed(ctx).await?;
+    let mut moved = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = fetches_executed(ctx).await?;
+        if now != last {
+            (last, moved) = (now, Instant::now());
+        } else if now >= at_least && moved.elapsed() >= AT_REST {
+            return Ok(now);
+        }
+        if started.elapsed() > REST_WITHIN {
+            return Err(format!(
+                "{what}: after {REST_WITHIN:?} the broker's Fetch counter is at {now} (at \
+                 least {at_least} expected) and last moved {:?} ago",
+                moved.elapsed()
+            )
+            .into());
+        }
+    }
+}
+
+/// Open [`LONG_POLLS`] long polls of every partition of `topic` at `isolation_level` on one
+/// connection, once the broker's Fetch counter is at rest, and wait until their first reads
+/// (one Fetch attempt each) have run and the counter is at rest again: the connection, and
+/// the counter from which the long polls' later attempts are counted.
+pub(super) async fn open_long_polls(
+    ctx: &TestContext,
+    topic: &str,
+    isolation_level: i8,
+) -> Result<(TcpStream, i64), Box<dyn std::error::Error>> {
+    let before = fetches_at_rest(ctx, 0, "before the long polls").await?;
+    let started = Instant::now();
+    let mut stream = TcpStream::connect(get_bootstrap_servers()).await?;
+    for i in 0..LONG_POLLS {
+        stream
+            .write_all(&long_poll_frame(i32::try_from(i)?, topic, isolation_level))
+            .await?;
+    }
+    stream.flush().await?;
+    let first_reads = before + i64::try_from(LONG_POLLS)?;
+    let at_rest = fetches_at_rest(ctx, first_reads, "the long polls' first reads").await?;
+    println!(
+        "   first reads done and the Fetch counter at rest after {:?} ({} attempts)",
+        started.elapsed(),
+        at_rest - before
+    );
+    Ok((stream, at_rest))
+}
+
 /// The median of `PRODUCES` sequential one-record Produce round trips to `topic`.
 pub(super) async fn median_produce_latency(
     producer: &rdkafka::producer::FutureProducer,
@@ -92,8 +164,10 @@ pub(super) async fn median_produce_latency(
 
 /// 64 idle long polls of 1,000 partitions run no Fetch attempt while they wait (after their
 /// first reads) and leave another client's Produce latency within a small factor of what it
-/// is without them. Sequential: it reads the broker's Fetch counter, and other tests' work
-/// would move it and the latencies.
+/// is without them. The attempts are counted from a Fetch counter at rest (see
+/// [`fetches_at_rest`]): long polls re-read while nothing changes never let it rest.
+/// Sequential: it reads the broker's Fetch counter, and other tests' work would move it and
+/// the latencies.
 pub async fn test_idle_long_polls_leave_the_db_thread_free() -> TestResult {
     println!("=== Test: Idle Long Polls Leave The DB Thread Free ===\n");
 
@@ -106,30 +180,9 @@ pub async fn test_idle_long_polls_leave_the_db_thread_free() -> TestResult {
     println!("Step 1: median Produce latency without long polls: {baseline:?}");
 
     println!("Step 2: {LONG_POLLS} long polls of {PARTITIONS} partitions on one connection...");
-    let before = fetches_executed(&ctx).await?;
-    let mut stream = TcpStream::connect(get_bootstrap_servers()).await?;
-    for i in 0..LONG_POLLS {
-        stream
-            .write_all(&long_poll_frame(i32::try_from(i)?, &watched, 0))
-            .await?;
-    }
-    stream.flush().await?;
-
-    // Their first reads: one Fetch attempt each, published within a second of running.
-    let started = Instant::now();
-    let expected = before + i64::try_from(LONG_POLLS)?;
-    while fetches_executed(&ctx).await? < expected {
-        if started.elapsed() > Duration::from_secs(60) {
-            return Err("the long polls' first reads did not run within 60 s".into());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // Let the last of them and the counter's publication settle.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    println!("   first reads done after {:?}", started.elapsed());
+    let (stream, watch_start) = open_long_polls(&ctx, &watched, 0).await?;
 
     println!("Step 3: watching the idle long polls for {WATCH:?}...");
-    let watch_start = fetches_executed(&ctx).await?;
     let watched_since = Instant::now();
     let during = median_produce_latency(&producer, &other).await?;
     let remaining = WATCH.saturating_sub(watched_since.elapsed());

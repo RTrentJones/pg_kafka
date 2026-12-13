@@ -210,7 +210,7 @@ pub async fn test_strings_longer_than_kafka_reads_close_the_connection() -> Test
 
 /// Kafka answers an ApiVersions request above the versions it serves without reading its
 /// body (`RequestContext.parseRequest`, KIP-511): UNSUPPORTED_VERSION in the v0 format with
-/// its key list, whatever the body holds. pg_kafka read the body first, so a v4 request with a
+/// ApiVersions' own range and no other API, whatever the body holds. pg_kafka read the body first, so a v4 request with a
 /// 40,000-byte `client_software_name` closed the connection. Now it is answered as Kafka
 /// answers it and the connection stays open, while a v3 request with that name still closes
 /// the connection, as Kafka's reader refuses the string.
@@ -236,13 +236,15 @@ pub async fn test_unsupported_api_versions_is_answered_without_reading_its_body(
     );
     assert_eq!(correlation_id, 7);
     assert_eq!(response.error_code, UNSUPPORTED_VERSION);
-    assert!(
-        response
-            .api_keys
-            .iter()
-            .any(|k| k.api_key == 18 && k.max_version == 3),
-        "the key list: {:?}",
-        response.api_keys
+    let listed: Vec<_> = response
+        .api_keys
+        .iter()
+        .map(|k| (k.api_key, k.min_version, k.max_version))
+        .collect();
+    assert_eq!(
+        listed,
+        [(18, 0, 3)],
+        "only ApiVersions' own range is listed"
     );
     // The connection stays open: the client retries with a version it lists.
     let mut wire_request = ApiVersionsRequest::default();

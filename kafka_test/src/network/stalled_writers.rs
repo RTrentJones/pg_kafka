@@ -27,7 +27,7 @@ const HOGS: u8 = 3;
 
 /// The Metadata version the requests use: v4 has `allow_auto_topic_creation`, so names
 /// that do not exist are answered UNKNOWN_TOPIC_OR_PARTITION and nothing is created.
-const METADATA_VERSION: i16 = 4;
+pub(super) const METADATA_VERSION: i16 = 4;
 
 /// Metadata v4 of `names`, without auto-creation.
 pub(super) fn metadata_of(names: impl IntoIterator<Item = String>) -> MetadataRequest {
@@ -114,6 +114,7 @@ pub async fn test_clients_that_stop_reading_do_not_lock_out_others() -> TestResu
 
     println!("Step 1: {HOGS} non-reading connections pipeline {IN_FLIGHT} requests each");
     let mut hogs = Vec::new();
+    let failed_writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for i in 0..HOGS {
         let mut s = non_reading(Ipv4Addr::new(127, 0, 0, 20 + i)).await?;
         let frames = stalling_frames(&format!("{prefix}{i}"), 3);
@@ -122,8 +123,11 @@ pub async fn test_clients_that_stop_reading_do_not_lock_out_others() -> TestResu
         // request found no room was closed after the 10 s decode wait and this write
         // failed: what counts is whether the fresh client below is served meanwhile.
         // Aborted when `hogs` drops, whichever way the test ends.
+        let failed = std::sync::Arc::clone(&failed_writes);
         hogs.push(AbortOnDrop(tokio::spawn(async move {
-            let _ = s.write_all(&frames).await;
+            if s.write_all(&frames).await.is_err() {
+                failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             // Kept open, reading nothing.
             tokio::time::sleep(Duration::from_secs(600)).await;
             drop(s);
@@ -142,6 +146,17 @@ pub async fn test_clients_that_stop_reading_do_not_lock_out_others() -> TestResu
     }
     rdkafka_roundtrip(client_config(port()), &ctx.unique_topic("net-nr").await, 10).await?;
     println!("✅ fresh clients served while the non-reading connections are open");
+    // A non-reading connection whose requests did not go out, or whose task died, held
+    // nothing: the fresh clients above would have been served by an idle broker.
+    let failed = failed_writes.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        failed, 0,
+        "{failed} non-reading connections failed to send their requests"
+    );
+    assert!(
+        hogs.iter().all(|hog| !hog.0.is_finished()),
+        "a non-reading connection's task ended while the fresh clients ran"
+    );
     drop(hogs);
     ctx.cleanup().await?;
     println!("✅ Test PASSED\n");

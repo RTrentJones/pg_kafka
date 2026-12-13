@@ -1,8 +1,8 @@
 //! What a Fetch counts against its byte limits and its `min_bytes`, and what the responses of
 //! pipelined requests on a connection that reads nothing may hold together.
 
-use super::fetch_limits::{restore_fetch_max_bytes, set_fetch_max_bytes, AbortOnDrop};
-use super::stalled_writers::{metadata_of, non_reading};
+use super::fetch_limits::{restore_fetch_max_bytes, set_fetch_max_bytes, AbortOnDrop, Helper};
+use super::stalled_writers::{metadata_of, non_reading, METADATA_VERSION};
 use crate::common::{DynResult, TestResult};
 use crate::setup::{GucError, SystemGucGuard, TestContext};
 use crate::wire::records::{batch, encode, plain_batch, plain_record};
@@ -13,6 +13,7 @@ use kafka_protocol::messages::{FetchRequest, FetchResponse, MetadataRequest, Pro
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -182,14 +183,71 @@ pub async fn test_fetch_limits_count_uncompressed_and_header_bytes() -> TestResu
 /// Sequential Fetches on one connection the regression test sends.
 const SEQUENTIAL_FETCHES: i32 = 20_000;
 
+/// Metadata requests the load connection must have had answered meanwhile for the Fetches
+/// to count as loaded: a tenth of the Fetches (the two connections take turns on the DB
+/// thread, so an unhindered load answers about as many requests as there are Fetches).
+const MIN_LOAD_REQUESTS: i32 = SEQUENTIAL_FETCHES / 10;
+
+/// Threads that keep every core busy until stopped (or dropped). The race
+/// [`test_sequential_fetches_always_return_the_first_record`] guards against is one of
+/// scheduling: the broker's writer must lose the CPU between handing a response to the socket
+/// and giving back its bytes, which a machine with idle cores next to never does (the client
+/// it wakes runs on another core) and one with every core busy does hundreds of times in
+/// 20,000 Fetches.
+struct CpuLoad {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl CpuLoad {
+    /// One spinning thread per core.
+    fn start() -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        let threads = (0..cores)
+            .map(|_| {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut n = 0_u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..10_000 {
+                            n = std::hint::black_box(n.wrapping_mul(31).wrapping_add(1));
+                        }
+                    }
+                })
+            })
+            .collect();
+        Self { stop, threads }
+    }
+
+    /// Stop the threads: how many spun until now, or an error when one had died.
+    fn stop(mut self) -> DynResult<usize> {
+        self.stop.store(true, Ordering::Relaxed);
+        let threads = std::mem::take(&mut self.threads);
+        let count = threads.len();
+        for thread in threads {
+            thread.join().map_err(|_| "a spinning thread panicked")?;
+        }
+        Ok(count)
+    }
+}
+
+impl Drop for CpuLoad {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A consumer that sends each Fetch once it has read the previous response gets the first
 /// record whole (KIP-74) every time: only a Fetch that reserves while its connection holds
 /// nothing else may return a first record past its limits, and the writer gave back the
 /// previous response's bytes only once its send returned, after the client could already
 /// have read them and sent its next Fetch. Such a Fetch saw them held and returned no record
-/// (some 4 in 20,000 on an idle broker, 13 under load). [`SEQUENTIAL_FETCHES`] Fetches of a
-/// record of 1,000 bytes with limits of 100, on one connection while another keeps the broker
-/// busy, each return it.
+/// (on four cores: 0 to 5 in 20,000 while the machine has idle cores, 400 to 2,300 while
+/// every core is busy). [`SEQUENTIAL_FETCHES`] Fetches of a record of 1,000 bytes with limits
+/// of 100, on one connection while another keeps the broker busy with Metadata requests and
+/// [`CpuLoad`] keeps the cores busy, each return it. The test fails when the Metadata
+/// connection dies or answers too few requests to have been a load.
 pub async fn test_sequential_fetches_always_return_the_first_record() -> TestResult {
     println!("=== Test: Sequential Fetches always return the first record ===\n");
     let ctx = TestContext::new().await?;
@@ -208,25 +266,37 @@ pub async fn test_sequential_fetches_always_return_the_first_record() -> TestRes
     println!("Step 1: one record of 1,000 bytes");
 
     // Load: another connection's Metadata requests, one after another.
-    let load = AbortOnDrop(tokio::spawn({
+    let load = Helper::spawn(|stop| {
         let topic = topic.clone();
         async move {
-            let Ok(mut s) = TcpStream::connect(("127.0.0.1", super::port())).await else {
-                return;
-            };
-            for corr in 0.. {
-                let req = metadata_of([topic.clone()]);
-                if s.write_all(&request_frame(3, corr, &req)).await.is_err()
-                    || !matches!(
-                        read_frame_within(&mut s, Duration::from_secs(30)).await,
-                        Ok(Some(_))
-                    )
-                {
-                    return;
+            let mut s = TcpStream::connect(("127.0.0.1", super::port()))
+                .await
+                .map_err(|e| format!("connect: {e}"))?;
+            let req = metadata_of([topic]);
+            let mut answered = 0_i32;
+            while !stop.load(Ordering::SeqCst) {
+                s.write_all(&request_frame(METADATA_VERSION, answered, &req))
+                    .await
+                    .map_err(|e| format!("request {answered}: {e}"))?;
+                let frame = read_frame_within(&mut s, Duration::from_secs(30))
+                    .await
+                    .map_err(|e| format!("response {answered}: {e}"))?
+                    .ok_or_else(|| format!("closed instead of response {answered}"))?;
+                let (corr, response) = decode_response::<MetadataRequest>(METADATA_VERSION, &frame)
+                    .map_err(|e| format!("response {answered}: {e}"))?;
+                if corr != answered || response.topics.len() != 1 {
+                    return Err(format!(
+                        "response {answered} has correlation id {corr} and {} topics",
+                        response.topics.len()
+                    ));
                 }
+                answered += 1;
             }
+            Ok(answered)
         }
-    }));
+    });
+    // And every core busy: the race is one of scheduling (see `CpuLoad`).
+    let busy = CpuLoad::start();
     let started = Instant::now();
     let req = fetch_with_limits(&topic, 0, 100, 100);
     let mut missed = Vec::new();
@@ -235,12 +305,24 @@ pub async fn test_sequential_fetches_always_return_the_first_record() -> TestRes
         if records.len() != 1 || records[0].1 != value.len() {
             missed.push((corr, records));
         }
+        if corr % 1000 == 0 && load.died() {
+            break; // `finish` reports why
+        }
     }
-    drop(load);
+    let took = started.elapsed();
+    let spinning = busy.stop()?;
+    let loaded = load.finish("the Metadata load").await?;
     println!(
-        "Step 2: {SEQUENTIAL_FETCHES} sequential Fetches in {:?}, {} without the first record",
-        started.elapsed(),
+        "Step 2: {SEQUENTIAL_FETCHES} sequential Fetches in {took:?} beside {loaded} Metadata \
+         requests and {spinning} spinning threads, {} without the first record",
         missed.len()
+    );
+    // The race needs the broker busy with other connections' requests while the Fetches
+    // run: a load that answered next to nothing measured an idle broker.
+    assert!(
+        loaded >= MIN_LOAD_REQUESTS,
+        "only {loaded} Metadata requests ran beside the {SEQUENTIAL_FETCHES} Fetches \
+         (at least {MIN_LOAD_REQUESTS} expected): the Fetches were not under load"
     );
     assert!(
         missed.is_empty(),
@@ -355,12 +437,17 @@ const STALL_GUC: &str = "pg_kafka.test_pre_commit_delay_ms";
 /// Hold the DB thread for `pg_kafka.test_pre_commit_delay_ms` (a Produce on a connection of
 /// its own whose commit that delays): the requests a client pipelines meanwhile are
 /// all read, as far as the broker reads, before any is answered.
-async fn stall_db_thread(topic: &str) -> DynResult<tokio::task::JoinHandle<()>> {
+///
+/// The task's result must be checked: a Produce that failed held nothing, and what the
+/// test then measures is an idle DB thread.
+async fn stall_db_thread(topic: &str) -> DynResult<tokio::task::JoinHandle<Result<(), String>>> {
     let mut s = TcpStream::connect(("127.0.0.1", super::port())).await?;
     let topic = topic.to_string();
     let task = tokio::spawn(async move {
         let batch = plain_batch(&[Bytes::from_static(b"stall")], Compression::None);
-        let _ = produce_batch(&mut s, 0, &topic, batch).await;
+        produce_batch(&mut s, 0, &topic, batch)
+            .await
+            .map_err(|e| format!("the Produce that holds the DB thread failed: {e}"))
     });
     // The Produce reaches the DB thread before the client's requests do.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -437,7 +524,7 @@ pub async fn test_pipelined_responses_stay_within_the_connection_budget() -> Tes
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             at += n;
-                            sent.store(at, std::sync::atomic::Ordering::SeqCst);
+                            sent.store(at, Ordering::SeqCst);
                         }
                     }
                 }
@@ -446,11 +533,16 @@ pub async fn test_pipelined_responses_stay_within_the_connection_budget() -> Tes
             }
         });
         let abort = AbortOnDrop(writer);
-        stalled.await?;
+        stalled.await??;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let (not_read, in_kernel) = socket_queues(client)?;
         let (not_read, in_kernel) = (usize::try_from(not_read)?, usize::try_from(in_kernel)?);
-        let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+        let sent = sent.load(Ordering::SeqCst);
+        // A writer that got nothing out pipelined nothing.
+        assert!(
+            sent >= request_len,
+            "the client sent {sent} bytes, not even one request of {request_len}"
+        );
         let read = sent.saturating_sub(not_read).div_ceil(request_len);
         // Answers the socket took, answers within the budget, at most 8 waiting for an
         // answer, the head and one partly read.
@@ -473,7 +565,7 @@ pub async fn test_pipelined_responses_stay_within_the_connection_budget() -> Tes
         }
         let stalled = stall_db_thread(&stall).await?;
         hog.write_all(&frames).await?;
-        stalled.await?;
+        stalled.await??;
         let mut holding = 0;
         for corr in 0..FETCHES {
             let frame = read_frame_within(&mut hog, Duration::from_secs(30))

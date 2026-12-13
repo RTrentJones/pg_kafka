@@ -342,7 +342,8 @@ jobs:
           scripts/ci-pg.sh stop "$RUNNER_TEMP/pg"
 
   # Security audit for known vulnerabilities.
-  # Blocking. Both lockfiles are scanned — the kafka_test crate has its own Cargo.lock.
+  # Blocking. All three lockfiles are scanned: the kafka_test and fuzz crates have their own
+  # Cargo.lock.
   # cargo-deny additionally enforces license policy and allows no git source (the patched
   # kafka-protocol is vendored; see deny.toml).
   security:
@@ -362,6 +363,8 @@ jobs:
         run: cargo audit
       - name: Run security audit (kafka_test)
         run: cd kafka_test && cargo audit
+      - name: Run security audit (fuzz)
+        run: cd fuzz && cargo audit
       - name: Run cargo-deny
         run: cargo deny check
       - name: Run cargo-deny (kafka_test)
@@ -382,3 +385,7 @@ jobs:
         run: cargo check --locked --features pg14
       - name: Check kafka_test Cargo.lock is up-to-date
         run: cd kafka_test && cargo check --locked
+      # Resolving is enough to tell whether the lockfile matches the manifests; the fuzz
+      # crate itself is built by fuzz.yml.
+      - name: Check fuzz Cargo.lock is up-to-date
+        run: cd fuzz && cargo metadata --locked --format-version 1 > /dev/null

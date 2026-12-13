@@ -324,10 +324,71 @@ pub async fn test_response_ordering_with_long_poll() -> TestResult {
     Ok(())
 }
 
+/// ApiVersions v3 names the client software (KIP-511), and Kafka 3.7 answers a name or
+/// version that is not letters, digits, `-` and `.` between a leading and a trailing letter
+/// or digit (`ApiVersionsRequest.isValid`) INVALID_REQUEST with no API listed; pg_kafka
+/// ignored both fields and answered the full list. Well-formed names (what librdkafka and
+/// the Java client send) are served, v0-v2 carry no such fields, and a refused connection
+/// stays open.
+pub async fn test_api_versions_v3_checks_the_client_software() -> TestResult {
+    use crate::error_codes::INVALID_REQUEST;
+    use crate::wire::roundtrip;
+    use kafka_protocol::messages::ApiVersionsRequest;
+    use kafka_protocol::protocol::StrBytes;
+    println!("=== Test: ApiVersions v3 checks the client software name and version ===\n");
+    let request = |name: &str, version: &str| {
+        ApiVersionsRequest::default()
+            .with_client_software_name(StrBytes::from_string(name.to_string()))
+            .with_client_software_version(StrBytes::from_string(version.to_string()))
+    };
+    let mut stream = TcpStream::connect(crate::common::broker_addr()).await?;
+    stream.set_nodelay(true)?;
+    let mut corr = 0;
+    for (name, version) in [
+        ("", ""),
+        ("!!!", "1.0"),
+        ("a", "-bad-"),
+        ("librdkafka", ""),
+        ("apache kafka", "3.7.0"),
+    ] {
+        corr += 1;
+        let r = roundtrip(&mut stream, 3, corr, &request(name, version)).await?;
+        println!(
+            "   {name:?} {version:?}: error {} with {} keys",
+            r.error_code,
+            r.api_keys.len()
+        );
+        assert_eq!(r.error_code, INVALID_REQUEST, "{name:?} {version:?}");
+        assert!(r.api_keys.is_empty(), "{name:?} {version:?}: no API listed");
+    }
+    for (name, version) in [
+        ("librdkafka", "2.3.0"),
+        ("apache-kafka-java", "3.7.0"),
+        ("a", "1.0.0-SNAPSHOT"),
+    ] {
+        corr += 1;
+        let r = roundtrip(&mut stream, 3, corr, &request(name, version)).await?;
+        assert_eq!(r.error_code, 0, "{name:?} {version:?}");
+        assert!(
+            r.api_keys.iter().any(|k| k.api_key == 18),
+            "the key list after {name:?} {version:?}"
+        );
+    }
+    for version in 0..3 {
+        corr += 1;
+        let r = roundtrip(&mut stream, version, corr, &request("!!!", "")).await?;
+        assert_eq!(r.error_code, 0, "v{version} carries no client software");
+        assert!(!r.api_keys.is_empty(), "v{version}: the key list");
+    }
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
 /// The `protocol` tests, in run order.
 pub fn tests() -> Vec<crate::registry::TestDef> {
     crate::test_defs!["protocol";
         test_api_versions_negotiation,
+        test_api_versions_v3_checks_the_client_software,
         test_correlation_id_preserved,
         test_unknown_api_key_handling,
         test_unserved_api_key_closes_connection,
