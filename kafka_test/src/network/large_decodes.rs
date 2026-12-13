@@ -54,11 +54,13 @@ pub(super) fn hex_value(seed: &mut u64, len: usize) -> Bytes {
 }
 
 /// Keep one hostile connection after another (from `src`) busy sending `frame` until
-/// `stop`, counting the connections the broker closed in `closed`.
+/// `stop`, counting the connections it opened in `connected` and those the broker closed
+/// in `closed`.
 async fn flood(
     src: Ipv4Addr,
     frame: Arc<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    connected: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -66,6 +68,7 @@ async fn flood(
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
         };
+        connected.fetch_add(1, Ordering::Relaxed);
         let (mut read, mut write) = stream.into_split();
         let gone = Arc::new(AtomicBool::new(false));
         let gone_r = Arc::clone(&gone);
@@ -86,6 +89,28 @@ async fn flood(
         }
         reader.abort();
     }
+}
+
+/// Wait for the flooding tasks (each ends within its write timeout of `stop`) and fail
+/// when one panicked or when none ever connected: the legitimate requests would have run
+/// beside no attack.
+async fn flooded(
+    flooders: Vec<tokio::task::JoinHandle<()>>,
+    connected: &AtomicUsize,
+) -> DynResult<()> {
+    for mut f in flooders {
+        match tokio::time::timeout(Duration::from_secs(5), &mut f).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("a flooding connection's task died: {e}").into()),
+            Err(_) => f.abort(),
+        }
+    }
+    let connected = connected.load(Ordering::Relaxed);
+    println!("  hostile connections opened: {connected}");
+    if connected == 0 {
+        return Err("no hostile connection was opened: nothing was under attack".into());
+    }
+    Ok(())
 }
 
 /// Send `frame` (a Produce v7 of one partition) on a fresh connection and return the
@@ -141,12 +166,14 @@ pub async fn test_saturated_large_decodes_wait_instead_of_closing() -> TestResul
     }
     let stop = Arc::new(AtomicBool::new(false));
     let closed = Arc::new(AtomicUsize::new(0));
+    let connected = Arc::new(AtomicUsize::new(0));
     let flooders: Vec<_> = (0..HOSTILE_CONNECTIONS)
         .map(|_| {
             tokio::spawn(flood(
                 Ipv4Addr::new(127, 0, 0, 2),
                 Arc::clone(&bomb_frame),
                 Arc::clone(&stop),
+                Arc::clone(&connected),
                 Arc::clone(&closed),
             ))
         })
@@ -209,9 +236,7 @@ pub async fn test_saturated_large_decodes_wait_instead_of_closing() -> TestResul
         .map_err(|e| e.to_string());
 
     stop.store(true, Ordering::Relaxed);
-    for f in flooders {
-        let _ = tokio::time::timeout(Duration::from_secs(5), f).await;
-    }
+    flooded(flooders, &connected).await?;
     let closed = closed.load(Ordering::Relaxed);
     println!("  hostile connections the broker closed: {closed}");
     outcome?;
@@ -271,12 +296,14 @@ pub async fn test_frames_waiting_to_decode_stay_within_the_frame_budget() -> Tes
     println!("  hostile frame: {} bytes", hog_frame.len());
     let stop = Arc::new(AtomicBool::new(false));
     let closed = Arc::new(AtomicUsize::new(0));
+    let connected = Arc::new(AtomicUsize::new(0));
     let flooders: Vec<_> = (0..SLOT_HOGS)
         .map(|_| {
             tokio::spawn(flood(
                 Ipv4Addr::new(127, 0, 0, 2),
                 Arc::clone(&hog_frame),
                 Arc::clone(&stop),
+                Arc::clone(&connected),
                 Arc::clone(&closed),
             ))
         })
@@ -324,9 +351,7 @@ pub async fn test_frames_waiting_to_decode_stay_within_the_frame_budget() -> Tes
         .await
         .map_err(|e| e.to_string());
     stop.store(true, Ordering::Relaxed);
-    for f in flooders {
-        let _ = tokio::time::timeout(Duration::from_secs(5), f).await;
-    }
+    flooded(flooders, &connected).await?;
     drop(waiting);
     roundtrip?;
     assert!(

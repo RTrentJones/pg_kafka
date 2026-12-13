@@ -248,3 +248,57 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+
+/// A task that works alongside what a test measures (load, a flood, a prober) until the test
+/// stops it. Its death must fail the test: a helper that panicked or gave up on its first
+/// request leaves the test measuring an idle broker and passing. [`Helper::finish`] stops
+/// the task and returns what it reports, or the error or panic that ended it; dropped
+/// unfinished (an early return of the test), it is aborted.
+pub(super) struct Helper<T> {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    task: Option<tokio::task::JoinHandle<Result<T, String>>>,
+}
+
+impl<T: Send + 'static> Helper<T> {
+    /// Spawn `work`, which gets the flag that tells it to stop and return its report.
+    pub(super) fn spawn<F, Fut>(work: F) -> Self
+    where
+        F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = Some(tokio::spawn(work(std::sync::Arc::clone(&stop))));
+        Self { stop, task }
+    }
+
+    /// Whether the task has ended although nothing stopped it.
+    pub(super) fn died(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// Stop the task and return its report; an `Err` when it failed, panicked or does not
+    /// stop within a minute.
+    pub(super) async fn finish(mut self, what: &str) -> DynResult<T> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut task = self.task.take().expect("finished once");
+        match tokio::time::timeout(Duration::from_secs(60), &mut task).await {
+            Ok(Ok(Ok(report))) => Ok(report),
+            Ok(Ok(Err(e))) => Err(format!("{what} failed: {e}").into()),
+            Ok(Err(e)) => Err(format!("{what} died: {e}").into()),
+            Err(_) => {
+                task.abort();
+                Err(format!("{what} did not stop within a minute").into())
+            }
+        }
+    }
+}
+
+impl<T> Drop for Helper<T> {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
