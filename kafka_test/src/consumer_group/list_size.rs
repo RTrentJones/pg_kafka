@@ -15,16 +15,19 @@ use kafka_protocol::messages::{GroupId, TopicName};
 use kafka_protocol::protocol::StrBytes;
 
 /// `pg_kafka.fetch_max_bytes` for the test, in bytes.
-const CAP: usize = 128 * 1024;
+const CAP: usize = 4 * 1024;
 
-/// How many groups the test commits offsets for, each with a 30 kB id: 600 kB of ids.
+/// The length of the test's group ids: the longest pg_kafka stores is 1,024 bytes.
+const ID_BYTES: usize = 1000;
+
+/// How many groups the test commits offsets for, each with a 1,000-byte id: 20 kB of ids.
 const GROUPS: usize = 20;
 
-/// The review's reproduction, scaled down: 20 groups with 30 kB ids, known by their committed
-/// offsets, listed by ListGroups. Kafka, and pg_kafka before, listed every group (300 such
-/// groups made a 9 MB response, and the groups known by their offsets are bounded only by the
-/// database). Now the groups are listed in id order within the 128 kB cap plus one group, and
-/// the rest are left out.
+/// The review's reproduction, scaled down: 20 groups with 1,000-byte ids, known by their
+/// committed offsets, listed by ListGroups. Kafka, and pg_kafka before, listed every group (300
+/// groups of 30 kB ids, which pg_kafka then stored, made a 9 MB response, and the groups known
+/// by their offsets are bounded only by the database). Now the groups are listed in id order
+/// within the 4 kB cap plus one group, and the rest are left out.
 pub async fn test_list_groups_is_bounded_by_fetch_max_bytes() -> TestResult {
     println!("=== Test: ListGroups is bounded by pg_kafka.fetch_max_bytes ===\n");
     let ctx = TestContext::new().await?;
@@ -50,7 +53,7 @@ pub async fn test_list_groups_is_bounded_by_fetch_max_bytes() -> TestResult {
 
 async fn run(ctx: &TestContext, base: &str) -> DynResult<()> {
     let t = topic(ctx, "list-size", 1).await?;
-    let pad = "x".repeat(30 * 1024);
+    let pad = "x".repeat(ID_BYTES - base.len() - 4);
     let groups: Vec<String> = (0..GROUPS)
         .map(|i| format!("{base}-{i:02}-{pad}"))
         .collect();

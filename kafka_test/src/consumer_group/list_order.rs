@@ -25,6 +25,10 @@ const MAX_READ: i64 = 20_000;
 /// `pg_kafka.fetch_max_bytes` for the ordering tests, in bytes.
 const CAP: usize = 128 * 1024;
 
+/// `pg_kafka.fetch_max_bytes` for the state-filter test, whose groups are held through
+/// JoinGroup and so have ids of about 1,000 bytes (the longest stored is 1,024).
+const FILTER_CAP: usize = 4 * 1024;
+
 /// The ListGroups offset-group read was a UNION of every row of kafka.consumer_offsets and
 /// kafka.txn_pending_offsets, sorted (504 ms for a million rows on the DB thread, on every
 /// ListGroups), whatever it then listed. Now it walks the distinct ids through the indexes,
@@ -273,16 +277,21 @@ async fn byte_order(ctx: &TestContext, prefix: &str) -> DynResult<()> {
 /// no cut logged.
 ///
 /// Asserts: with three held CompletingRebalance groups (with offsets), seven offset-only
-/// groups and one held Empty group after them, all of 30 kB ids, ListGroups filtered to Empty
+/// groups and one held Empty group after them, all of 1,000-byte ids under a 4 kB cap, ListGroups
+/// filtered to Empty
 /// lists a non-empty prefix (in byte order) of the eight Empty groups, and the server logs the
 /// cut when its log is readable.
 pub async fn test_list_groups_state_filter_lists_a_prefix() -> TestResult {
     println!("=== Test: ListGroups with a state filter lists a prefix ===\n");
     let ctx = TestContext::new().await?;
-    let cap = SystemGucGuard::set(ctx.db(), "pg_kafka.fetch_max_bytes", &CAP.to_string())
-        .await
-        .map_err(widen)?
-        .ok_or("the server refused pg_kafka.fetch_max_bytes")?;
+    let cap = SystemGucGuard::set(
+        ctx.db(),
+        "pg_kafka.fetch_max_bytes",
+        &FILTER_CAP.to_string(),
+    )
+    .await
+    .map_err(widen)?
+    .ok_or("the server refused pg_kafka.fetch_max_bytes")?;
     let prefix = format!("!{}", ctx.unique_group("list-filter").await);
     let mut held = Vec::new();
     let result = filtered(&ctx, &prefix, &mut held)
@@ -310,7 +319,8 @@ async fn filtered(
     held: &mut Vec<(TcpStream, String, String)>,
 ) -> DynResult<()> {
     let topic = crate::fixtures::topic_with_partitions(ctx, "list-filter", 1).await?;
-    let pad = "x".repeat(30 * 1024);
+    // JoinGroup stores no group id over 1,024 bytes.
+    let pad = "x".repeat(1000 - prefix.len());
     let id = |name: &str| format!("{prefix}-{name}-{pad}");
 
     println!("Step 1: three held groups in their sync phase, with offsets...");

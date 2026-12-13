@@ -3,7 +3,7 @@
 
 use super::{internal, PostgresStore};
 use crate::kafka::error::Result;
-use crate::kafka::storage::{CommittedOffset, GroupTopicOffsets, OffsetGroupPage};
+use crate::kafka::storage::{stored_ids, CommittedOffset, GroupTopicOffsets, OffsetGroupPage};
 use pgrx::prelude::*;
 use std::collections::HashSet;
 
@@ -15,6 +15,7 @@ impl PostgresStore {
         offset: i64,
         metadata: Option<&str>,
     ) -> Result<()> {
+        stored_ids::check_group_id(group_id)?;
         crate::pg_debug!(
             "PostgresStore::commit_offset: topic_id={}, partition_id={}, offset={}",
             topic_id,

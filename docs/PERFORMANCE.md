@@ -431,13 +431,31 @@ least-served first, so a backlog in one step takes what the others leave, never 
 drains over several passes, each step resuming where the last pass left it (ADR-001, "Cost",
 has the guarantees). The producer and transaction prunes are indexed too (idle producer ids
 through `(last_active_at, producer_id)`, terminal transactions through a partial index on
-`last_updated_at`, the producer ids a batch deletes and their transaction and sequence rows
-through their indexes, named by an array rather than a join, which let the planner hash the
-candidates and read `kafka.producer_ids` and `kafka.transactions` whole every batch: 115 ms a
-batch with 220,000 producer ids): 40,000 idle producer ids with their terminal transactions took
-one 18.6 s statement before (each deleted id's foreign-key check read the whole transactions table),
-and 2,000,000 now drain 10,000 producer ids and up to 190,000 transactions per 1.6-1.8 s pass;
-with 2,000,000 producer ids none of which is idle, a pass takes 2.5 ms (PG17). Measured on PG16 (3,000,000 committed rows
+`last_updated_at`, the rows below them through their primary keys) and bounded in the rows
+below what they delete, not only in the rows themselves: a statement takes at most 10,000
+producers or transactions and at most 10,000 rows of each table below them (a terminal
+transaction's registered partitions, groups and pending offsets; a producer's cached batches
+and sequence rows), deletes those by TID, and deletes a parent only once nothing is left below
+it, so no delete waits on or works through a per-row foreign-key cascade that finds rows. Before,
+a statement locked and compared every child row of its 10,000 parents and its deletes cascaded
+row by row: 10,000 idle producers that had each written 100 partitions held the DB thread for
+28 s in one statement (3,000 with 150 partitions each: 14.5 s on PG18), and 1,000 terminal
+transactions with 2,000 registered partitions each for 5.2 s. Now 450,000 sequence rows with
+450,000 cached batches under 3,000 producers go 10,000 of a table a statement, about 0.1 s
+a statement, and a Metadata request sent every 10 ms during the worker's sweep waited at most
+1.7 s (the 1.5 s pass budget plus one statement). The statements' plans do not depend on the tables' statistics: sequential and bitmap scans,
+hash and merge joins are disabled for their duration, and every check of a table below a
+candidate is a scalar subquery, one index probe a candidate. With `reltuples` 3 over 706
+pages on `kafka.producer_ids` and `kafka.transactions` (analyzed when nearly empty, then
+filled) and 40,000 rows in each, one statement of each prune took 27 s before and takes
+what it does with fresh statistics now. The settings also apply to the foreign keys' triggers,
+which run inside the statements: their index probes cost more than reading an empty child table
+(a bare DELETE of 10,000 transactions whose child tables are all empty: 1.9 s under the
+settings, 0.75 s without, three triggers a transaction) and the same once the tables hold rows. A sweep costs what it did:
+100,000 idle producer ids with their terminal transactions drain in 14 on-demand sweeps of 1.9
+to 3.4 s each, 32 to 33 s in all, against 14 to 16 sweeps of 2.1 to 4.2 s and 34 to 38 s before
+(PG18, two interleaved runs of each build on one host, each of two backlogs).
+With 2,000,000 producer ids none of which is idle, a pass takes 2.5 ms (PG17). Measured on PG16 (3,000,000 committed rows
 in one 521 MB leaf, 500,000 recent delivered outbox rows, retention off):
 
 | | before | after |

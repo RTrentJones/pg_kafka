@@ -4,10 +4,11 @@
 //! The sequence rules themselves are the pure [`validate_sequence`]; this module reads
 //! the state it needs and persists what it decides.
 
-use super::maintenance::PRODUCER_ID_RETENTION;
+use super::maintenance::PRODUCER_ACTIVITY_REFRESH;
 use super::{internal, internal_unless, select_cached, PostgresStore, INT4OID, INT8OID};
 use crate::kafka::constants::ERROR_INVALID_PRODUCER_EPOCH;
 use crate::kafka::error::{KafkaError, Result};
+use crate::kafka::storage::stored_ids;
 use crate::kafka::storage::{
     transactional_epoch_is_stale, validate_sequence, validate_unknown_producer, CachedBatch,
     PartitionSequence, ProducerBatch, SequenceCheck, SequenceValidation, TransactionalProducer,
@@ -15,7 +16,6 @@ use crate::kafka::storage::{
 };
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiError};
-use std::time::Duration;
 
 /// INVALID_PRODUCER_EPOCH: what Kafka 3.7 answers a Produce with a stale epoch, for
 /// idempotent and transactional producers alike.
@@ -218,22 +218,17 @@ struct PartitionSequenceState {
     cached: Vec<CachedBatch>,
 }
 
-/// How far a producer's `last_active_at` may fall behind its appends: half the
-/// expiration window. See [`read_producer_state`].
-const PRODUCER_ACTIVITY_REFRESH: Duration =
-    Duration::from_secs(PRODUCER_ID_RETENTION.as_secs() / 2);
-
 /// Read a producer's [`ProducerState`] for a batch it appends; None when the broker
 /// holds none.
 ///
 /// A producer whose `last_active_at` is more than [`PRODUCER_ACTIVITY_REFRESH`] old has
 /// it set to now, through an UPDATE whose RETURNING row is the state (the newest
 /// committed version, after any wait for the row). The sweep's producer prune
-/// (`maintenance::producer_prune_sql`) takes only producers idle past twice that, and an
-/// on-demand prune runs beside the worker: it re-checks `last_active_at` on the row it
-/// locks, but reads the sequence rows a Produce writes from its own snapshot. So a
+/// (`maintenance::producer_prune_sql`) takes only producers idle past three times that
+/// (`maintenance::PRODUCER_PRUNE_IDLE`), by `last_active_at` alone, and an on-demand
+/// prune runs beside the worker: it re-checks `last_active_at` on the row it locks. So a
 /// producer the prune can take is always one whose Produce writes its producer row
-/// first: a prune that reaches the row while that Produce is open skips it (`FOR UPDATE
+/// first, and whose sequence rows are all older than the retention window: a prune that reaches the row while that Produce is open skips it (`FOR UPDATE
 /// SKIP LOCKED`, never a wait) and keeps the producer; a Produce that reaches it after
 /// an uncommitted prune deleted it waits for the prune, finds no row (None), and the
 /// batch starts the producer afresh ([`adopt_unknown_producer`]), so what it acks is
@@ -584,6 +579,8 @@ impl PostgresStore {
     }
 
     pub(super) fn add_txn_group(transactional_id: &str, group_id: &str) -> Result<()> {
+        stored_ids::check_transactional_id(transactional_id)?;
+        stored_ids::check_group_id(group_id)?;
         Spi::connect_mut(|client| {
             client.update(
                 "INSERT INTO kafka.txn_groups (transactional_id, group_id) VALUES ($1, $2)

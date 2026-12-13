@@ -466,10 +466,10 @@ algorithm; see "Server-side sticky assignment" below)
 - ✅ ListGroups' `states_filter` (v4) matches state names case-sensitively, as Kafka 3.7
   does (`kafka-consumer-groups --state` sends the canonical names).
 - **Deviation:** a ListGroups response is bounded by `pg_kafka.fetch_max_bytes` (Kafka builds
-  the whole list). Group ids are client strings of up to 32,767 bytes (a longer string closes
-  the connection, see "Strings over 32,767 bytes"), and the groups known only by
-  their offsets are bounded only by the database, so 300 groups of 30 KB ids made a 9 MB
-  response and a few hundred thousand of them gigabytes. The groups are listed in the byte
+  the whole list). Group ids are client strings of up to 1,024 bytes (see "Group and
+  transactional ids over 1,024 bytes"; rows an earlier build stored hold up to 32,767), and
+  the groups known only by their offsets are bounded only by the database, so 300 groups of
+  30 KB ids made a 9 MB response and a few hundred thousand of them gigabytes. The groups are listed in the byte
   order of their ids, the first always, while their entries fit; the rest are left out and the
   server logs a WARNING. The list is always the first groups, in that order, of those the state
   filter selects. ListGroups has no per-group error code, and a top-level error makes the Java
@@ -896,6 +896,7 @@ As in Kafka 3.7 (checked against a 3.7 broker): a name Kafka does not accept (lo
 - **CreateTopics ignores topic configs.** Per-topic `configs` (e.g. `retention.ms`) and manual replica assignments are accepted but not applied. Set `retention.ms` afterwards with IncrementalAlterConfigs.
 - **CreateTopics validation follows Kafka 3.7** (checked against a real 3.7 broker): a name repeated in one request gets a single INVALID_REQUEST "Duplicate topic name." result and is not created; a name that collides with an existing topic once `.` and `_` are treated as equal (`a.b` vs `a_b`) gets INVALID_TOPIC_EXCEPTION "Topic 'a_b' collides with existing topic: a.b"; `replication_factor` must be 1 or -1 (the default): 0 or below -1 gets INVALID_REPLICATION_FACTOR "Replication factor must be larger than 0, or -1 to use the default value.", above 1 gets INVALID_REPLICATION_FACTOR (single broker), and the response reports 1. Remaining differences: two colliding names created in the *same* request are refused here (Kafka 3.7 creates both, checking collisions only against existing topics), and topics auto-created by Metadata/Produce are not collision-checked (that would cost a query per produce).
 - **CreateTopics default partition count.** `num_partitions = -1` ("broker default", what most admin clients send) creates a topic with `pg_kafka.default_partitions` partitions (capped at `pg_kafka.max_partitions_per_topic`), the same default auto-created topics get. Any other value below 1, such as `0`, is rejected with INVALID_PARTITIONS, as is any count above `pg_kafka.max_partitions_per_topic` (CreateTopics and CreatePartitions; Kafka has no such cap). A topic or growth that would take the partitions of all topics above `pg_kafka.max_total_partitions` is refused with POLICY_VIOLATION.
+- **DeleteTopics removes the topic's rows in the request, on the DB thread.** **Deviation:** Kafka marks a topic for deletion and removes its log asynchronously; pg_kafka deletes the topic's messages, committed offsets, outbox rows and producer state inside the request, so its time is linear in what the topic holds and every other client waits for it. The producer state is the costly part per row: each `kafka.producer_sequences` row of the topic (one per idempotent producer and partition it wrote) is deleted through the topic's foreign key and fires one more per-row cascade to its cached batches, about 26 µs a row (PG18: 200,000 sequence rows with a batch each, 5.2 s; a million, about 25 s). The retention sweep prunes producers idle for 7 to 10.5 days in bounded statements, so the state a topic carries is that of the producers of the last days. Delete a topic that many short-lived idempotent producers wrote in a quiet period, or let the sweep prune them first.
 - **DeleteGroups** deletes an Empty group's committed offsets (also a group known only by its offsets, see §5) and answers GROUP_ID_NOT_FOUND for a group that has neither members nor offsets, as Kafka does.
 - **CreatePartitions** does not itself trigger a rebalance; consumers pick up the new partitions on their next metadata refresh. Its refusals are worded as Kafka 3.7 words them in KRaft mode (checked against a 3.7 broker): a count below the current one is INVALID_PARTITIONS "The topic <name> currently has N partition(s); M would not be an increase.", the current count "Topic already has N partition(s).", and a topic that does not exist, whatever its name, UNKNOWN_TOPIC_OR_PARTITION with a null message.
 - **CreateTopics refuses an invalid name with Kafka's message** (`Topic.validate`'s, as DescribeConfigs and IncrementalAlterConfigs below): INVALID_TOPIC_EXCEPTION "Topic name is invalid: ...", quoting the name.
@@ -1003,6 +1004,7 @@ one and on every requested topic/partition/group/resource it echoes:
 | ApiVersions v3 whose `client_software_name` or `client_software_version` is not well-formed (KIP-511: letters, digits, `-` and `.`, starting and ending with a letter or digit; the empty string is not) | INVALID_REQUEST (42), in v3, with no API listed, as Kafka 3.7 answers it, before authentication too | none |
 | Body that does not decode (garbage, or truncated after the header) | INVALID_REQUEST (42) | none (nothing was decoded) |
 | A string field longer than 32,767 bytes | none: the connection closes, as in Kafka 3.7 | none |
+| A group id or transactional id longer than 1,024 bytes on a request that would store it | INVALID_GROUP_ID (24) / INVALID_REQUEST (42), see below | every requested entry |
 | Handler returns `Err`, or panics (a Postgres ERROR) | the error's code / UNKNOWN_SERVER_ERROR (-1) | every requested entry |
 | The batch's commit fails | UNKNOWN_SERVER_ERROR (-1) | every requested entry |
 
@@ -1025,6 +1027,36 @@ group and transactional ids (taken at flexible versions, whose compact strings h
 limit); such rows survive an upgrade, are refused by DeleteGroups like any over-long id, and
 make ListGroups v0-v2 close its connection and the Java admin client fail to list groups until
 they are removed with SQL (`docs/UPGRADING.md`).
+
+**Group and transactional ids over 1,024 bytes.** **Deviation:** Kafka accepts group ids
+and transactional ids of up to 32,767 bytes; pg_kafka stores at most 1,024 bytes of either.
+Both are leading columns of primary keys and indexes (`kafka.transactions`,
+`kafka.producer_ids`, `kafka.consumer_offsets`, `kafka.txn_groups`, `kafka.txn_partitions`,
+`kafka.txn_pending_offsets`), and a PostgreSQL btree refuses an index row over 2,704 bytes.
+PostgreSQL compresses a long key first, so what fit used to depend on what the id held: an
+id of repeated text was stored at 32,767 bytes, while one that does not compress failed its
+first INSERT from about 2,700 bytes (from about 1,350 where a key holds a transactional id
+and a group id), in the middle of the request, with UNKNOWN_SERVER_ERROR. Now a request
+that would store a longer id is refused by the id's length before any statement runs, the
+same way whatever the id holds, and nothing of the request is kept:
+
+| Request | With an id over 1,024 bytes |
+|---------|-----------------------------|
+| InitProducerId (transactional id) | INVALID_REQUEST (42), no producer id |
+| AddOffsetsToTxn (transactional id or group id) | INVALID_REQUEST (42) / INVALID_GROUP_ID (24); no transaction is begun |
+| OffsetCommit (group id) | INVALID_GROUP_ID (24) on every partition |
+| JoinGroup, SyncGroup, Heartbeat, LeaveGroup (group id) | INVALID_GROUP_ID (24), as for the empty group id: a group that could never commit an offset is not formed |
+| TxnOffsetCommit (group id) | INVALID_TXN_STATE (48): AddOffsetsToTxn never added the group |
+| AddPartitionsToTxn, EndTxn, transactional Produce (transactional id) | as for any transactional id InitProducerId never returned (INVALID_PRODUCER_ID_MAPPING and the like) |
+| OffsetFetch, DescribeGroups, DeleteGroups, ListGroups, FindCoordinator | unchanged: they store no id (no committed offsets, a Dead group, the coordinator) |
+
+Two ids of 1,024 bytes fit one index row uncompressed, so no key of an accepted request
+can overflow. Real ids are far shorter (the Java client's are application names). Kafka
+parity would need the six tables keyed by a hash of the id with the id rechecked, and
+ListGroups' byte-ordered walk of the offsets tables a second ordered structure; that
+schema change was not made. Rows an earlier build stored under longer ids stay readable
+and expire as any others (`docs/UPGRADING.md`, "Group ids and transactional ids over 1,024
+bytes").
 
 Remaining deviations: a body that does not decode has no entries to echo, so APIs without
 a top-level error code (Produce, ListOffsets, DescribeGroups, CreateTopics, ...) answer with

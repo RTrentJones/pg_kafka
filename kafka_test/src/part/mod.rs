@@ -11,6 +11,7 @@ mod sweep_cascades;
 mod sweep_concurrency;
 mod sweep_cost;
 mod sweep_datestyle;
+mod sweep_fanout;
 mod sweep_isolation;
 mod sweep_liveness;
 mod sweep_long_ids;
@@ -96,6 +97,9 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         sweep_budget::test_sweep_trims_reach_every_kept_leaf: sequential,
         sweep_budget::test_sweep_producer_prune_reads_through_indexes: sequential,
         sweep_long_ids::test_sweep_terminal_prune_does_not_scale_with_id_length: sequential,
+        sweep_fanout::test_sweep_prunes_keep_their_plans_under_stale_statistics: sequential,
+        sweep_fanout::test_sweep_terminal_prune_is_bounded_in_child_rows: sequential,
+        sweep_fanout::test_sweep_producer_prune_is_bounded_in_child_rows: sequential,
         sweep_budget::test_sweep_forgets_a_deferred_drop_when_retention_is_raised: sequential,
         sweep_datestyle::test_sweep_bounds_survive_the_session_datestyle: sequential,
         sweep_isolation::test_sweep_keeps_rows_committed_during_a_repeatable_read_drop: sequential,

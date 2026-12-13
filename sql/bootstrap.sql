@@ -834,10 +834,6 @@ CREATE TABLE kafka.producer_ids (
     last_active_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
--- Index for transactional ID lookup (InitProducerId with existing transactional_id)
-CREATE INDEX idx_producer_ids_txn_id
-ON kafka.producer_ids(transactional_id) WHERE transactional_id IS NOT NULL;
-
 -- Producer ids by idleness: the retention sweep prunes the ones idle past the
 -- expiration window through it, resuming at (last_active_at, producer_id) from pass to
 -- pass, so a pass with none idle costs one descent.
@@ -988,7 +984,10 @@ ON kafka.txn_pending_offsets(group_id, topic_id, partition_id);
 -- leading on topic_id reads the whole table once per deleted topic.
 CREATE INDEX idx_txn_pending_offsets_topic ON kafka.txn_pending_offsets(topic_id);
 
--- Unique index for transactional_id lookup (fencing - one producer per transactional_id)
+-- One producer per transactional id (fencing), and the index every lookup by
+-- transactional id uses (InitProducerId, the transaction checks). The 0.0.0 schema also
+-- had a non-unique idx_producer_ids_txn_id on the same column and predicate, which every
+-- InitProducerId maintained and nothing read.
 CREATE UNIQUE INDEX idx_producer_ids_txn_id_unique
 ON kafka.producer_ids(transactional_id)
 WHERE transactional_id IS NOT NULL;

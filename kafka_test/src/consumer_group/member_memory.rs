@@ -108,8 +108,9 @@ async fn run(ctx: &TestContext) -> DynResult<()> {
 }
 
 /// The review's reproduction, scaled to a small budget: every JoinGroup and LeaveGroup under a
-/// long group id leaves an Empty group (no members) that holds the id (then for 24 hours). With
+/// long group id leaves an Empty group (no members) that holds the id until it expires. With
 /// `pg_kafka.max_group_memory` = 4MB about 60 of them, with 30 000-byte ids, filled the budget
+/// (ids over 1,024 bytes are refused now, so the test uses 3,000 groups of 1,000-byte ids)
 /// and every JoinGroup that created a group got COORDINATOR_NOT_AVAILABLE from then on, though
 /// nothing else held the memory. The least recently active Empty groups are forgotten to make
 /// room (as at `pg_kafka.max_consumer_groups`), so all of them, and a new group after them,
@@ -126,12 +127,12 @@ pub async fn test_empty_groups_do_not_exhaust_the_memory_budget() -> TestResult 
 }
 
 async fn run_empty_groups(ctx: &TestContext) -> DynResult<()> {
-    const GROUPS: usize = 100;
+    const GROUPS: usize = 3000;
     let base = ctx.unique_group("mem-empty").await;
     let mut c = conn().await?;
-    println!("Step 1: {GROUPS} JoinGroup + LeaveGroup pairs under 30 000-byte group ids...");
+    println!("Step 1: {GROUPS} JoinGroup + LeaveGroup pairs under 1,000-byte group ids...");
     for i in 0..GROUPS {
-        let group = format!("{base}-{i}-{}", "x".repeat(30_000));
+        let group = format!("{base}-{i:04}-{}", "x".repeat(995 - base.len()));
         let (code, _, member, _) =
             join_now(&mut c, &join_req(&group, "", "consumer", &["range"])).await?;
         assert_eq!(code, error_codes::NONE, "JoinGroup {i} creating its group");
