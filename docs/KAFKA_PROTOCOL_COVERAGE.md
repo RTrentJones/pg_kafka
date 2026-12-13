@@ -26,7 +26,7 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 | API | Key | Versions | Status | Notes |
 |-----|-----|----------|--------|-------|
 | ApiVersions | 18 | <!--gen:api-vversions:ApiVersions-->v0-v3<!--/gen--> | ✅ Complete | Returns supported API versions |
-| Metadata | 3 | <!--gen:api-vversions:Metadata-->v0-v10<!--/gen--> | ✅ Complete | Topic and broker discovery; v4+ `allow_auto_topic_creation=false` is honored; v10 `topic_id` is left as the zero UUID |
+| Metadata | 3 | <!--gen:api-vversions:Metadata-->v0-v10<!--/gen--> | ✅ Complete | Topic and broker discovery; v4+ `allow_auto_topic_creation=false` is honored; v8+ authorized operations are reported when asked for (all of them: there are no ACLs); v10 `topic_id` is left as the zero UUID |
 
 ### 2. Producer (2 APIs) ✅ 100% Coverage
 | API | Key | Versions | Status | Notes |
@@ -69,7 +69,7 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 | Heartbeat | 12 | <!--gen:api-vversions:Heartbeat-->v0-v4<!--/gen--> | ✅ Complete | Maintain membership, returns REBALANCE_IN_PROGRESS |
 | LeaveGroup | 13 | <!--gen:api-vversions:LeaveGroup-->v0-v4<!--/gen--> | ✅ Complete | Graceful departure, triggers rebalance |
 | SyncGroup | 14 | <!--gen:api-vversions:SyncGroup-->v0-v4<!--/gen--> | ✅ Complete | Partition assignment sync |
-| DescribeGroups | 15 | <!--gen:api-vversions:DescribeGroups-->v0-v5<!--/gen--> | ✅ Complete | Get consumer group state and members |
+| DescribeGroups | 15 | <!--gen:api-vversions:DescribeGroups-->v0-v5<!--/gen--> | ✅ Complete | Get consumer group state and members; v3+ authorized operations when asked for |
 | ListGroups | 16 | <!--gen:api-vversions:ListGroups-->v0-v4<!--/gen--> | ✅ Complete | List all consumer groups |
 
 **Implementation Notes (Phase 5 Complete)**:
@@ -92,7 +92,7 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 - ✅ CreateTopics respects the partition count parameter (`num_partitions = -1` uses `pg_kafka.default_partitions`; `0` or other values below 1 return INVALID_PARTITIONS); per-topic `configs`, replica assignments, and `replication_factor` are ignored (the response always reports replication factor 1)
 - ✅ CreateTopics validates topic names (Kafka rules: length ≤ 249, `[a-zA-Z0-9._-]`, not `.`/`..`) and honors `validate_only`
 - ✅ DeleteTopics cascades to messages and consumer offsets
-- ✅ CreatePartitions adds partitions to existing topics (decreases rejected with INVALID_PARTITIONS)
+- ✅ CreatePartitions adds partitions to existing topics (a count that is not an increase is rejected with INVALID_PARTITIONS and Kafka's message; an unknown topic is UNKNOWN_TOPIC_OR_PARTITION with a null message)
 - ✅ DeleteGroups validates group is empty before deletion (NON_EMPTY_GROUP)
 
 ### 6. Transaction APIs (4 APIs) ✅ 100% Coverage
@@ -124,8 +124,8 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 | DeleteRecords | 21 | <!--gen:api-vversions:DeleteRecords-->v0-v2<!--/gen--> | ✅ Complete | Truncate a partition below an offset |
 
 **Implementation Notes:**
-- ✅ DescribeConfigs reports `retention.ms` with its real value and source (DYNAMIC_TOPIC when a per-topic override is set, otherwise DEFAULT derived from `pg_kafka.message_retention_hours`, `-1` = infinite); non-topic resources get INVALID_REQUEST and unknown topics UNKNOWN_TOPIC_OR_PARTITION. Min version is v1 because the kafka-protocol crate implements v1-v4 only
-- ✅ IncrementalAlterConfigs persists `retention.ms` to `kafka.topics.retention_ms`, which the retention sweep enforces; any other key or operation (APPEND/SUBTRACT) is rejected with INVALID_CONFIG, all-or-nothing per resource; `validate_only` runs the checks without applying
+- ✅ DescribeConfigs reports `retention.ms` with its real value and source (DYNAMIC_TOPIC when a per-topic override is set, otherwise DEFAULT derived from `pg_kafka.message_retention_hours`, `-1` = infinite); non-topic resources get INVALID_REQUEST, a topic name Kafka does not accept INVALID_TOPIC_EXCEPTION with `Topic.validate`'s message, and a valid name of no topic UNKNOWN_TOPIC_OR_PARTITION; a name so long that the message would not fit a protocol string (32,687 bytes or more) fails the whole request with UNKNOWN_SERVER_ERROR, as in Kafka 3.7. Min version is v1 because the kafka-protocol crate implements v1-v4 only
+- ✅ IncrementalAlterConfigs persists `retention.ms` to `kafka.topics.retention_ms`, which the retention sweep enforces; a SET, APPEND or SUBTRACT of any other config is rejected with INVALID_CONFIG and a DELETE of one accepted as a no-op, all-or-nothing per resource; a resource is checked in Kafka 3.7's (KRaft) order, with its codes and messages: malformed alterations, APPEND/SUBTRACT to a non-list key, the topic name, the config names and values, and only then whether the topic exists (see PROTOCOL_DEVIATIONS §13); `validate_only` runs the checks without applying
 - ✅ DeleteRecords treats offset `-1` as "truncate to the high watermark", returns OFFSET_OUT_OF_RANGE for offsets past the high watermark, and persists the new log start offset (`kafka.partition_offsets.log_start_offset`) so ListOffsets(EARLIEST) and Fetch `log_start_offset` do not regress
 
 ### 8. Security APIs (2 APIs) ✅
