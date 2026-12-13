@@ -1,7 +1,9 @@
-//! The sweep's prunes against client-chosen keys of the maximum length: a transactional
-//! id may be up to 32,767 bytes, and the terminal-transaction prune handles a batch of
-//! up to 10,000 of them in one statement on the DB thread.
+//! The sweep's prunes against keys of the maximum length. A transactional id from a client
+//! of this build is at most 1,024 bytes (`storage::stored_ids`), but rows an earlier build
+//! stored hold ids of up to 32,767 bytes, and the terminal-transaction prune handles a
+//! batch of up to 10,000 transactions in one statement on the DB thread.
 
+use super::sweep_budget::pass_budget;
 use super::sweep_races::{backend_pid, release, sweeper_session};
 use crate::common::TestResult;
 use crate::worker::{boxed, into_test_result, session, unique, SendResult};
@@ -13,21 +15,27 @@ const LONG_ID_TXNS: i64 = 10_000;
 /// Bytes of each id before its suffix: near the protocol's 32,767-byte string cap, and
 /// compressible, so each row stores small but every copy of the id is 32 KB.
 const LONG_ID_BYTES: i32 = 32_700;
+/// Ids of this length one statement of the prune takes: its batch stops once the ids
+/// before a candidate total 1 MiB (`TERMINAL_TXN_ID_BYTES_PER_BATCH`), so 33 of them.
+const LONG_IDS_PER_BATCH: i64 = 33;
 /// What one sweep may take: the 1.5 s pass budget, one more statement per step (a batch
-/// of the prune is capped at 1 MiB of ids, 32 of these ids) and room for a loaded host. On
-/// dcf034f one sweep took 5 to 14 s, in one statement.
+/// of 33 of these ids) and room for a loaded host. On dcf034f one sweep took 5 to 14 s,
+/// in one statement.
 const LONG_ID_SWEEP_LIMIT: Duration = Duration::from_secs(4);
-/// What pruning all of them may take, over as many sweeps as that needs: a progress
-/// bound, linear in the ids' bytes (about 330 MB of them as compared; about 16 s in 11
-/// sweeps here). The per-sweep limit above is what keeps the DB thread free.
-const LONG_ID_PRUNE_LIMIT: Duration = Duration::from_secs(45);
+/// What pruning all of them may take, over as many sweeps as that needs, as a multiple of
+/// what the first statements took (the control, measured in the same run at pass budget
+/// 0) times the statements needed: a progress bound, linear in the ids' bytes (about 330
+/// MB of them as compared). On PG18 the drain took 44 to 52 s in 28 to 33 sweeps on one
+/// host and 20 to 27 s in 14 to 18 on a faster one: an absolute limit held on one and
+/// not the other. The per-sweep limit above is what keeps the DB thread free.
+const LONG_ID_PRUNE_FACTOR: u32 = 3;
+/// Added to that bound: the sweeps' own overhead and scheduling noise.
+const LONG_ID_PRUNE_SLACK: Duration = Duration::from_secs(15);
 /// Open transactions with a kafka.txn_partitions row each, ids of the same length as the
 /// terminal ones': a child table of a page, which the planner may scan instead of
 /// probing its index, every row compared in full (ids of one length differ only at
 /// their end).
 const OPEN_LONG_ID_TXNS: i64 = 15;
-/// Sweeps the test runs at most.
-const MAX_SWEEPS: usize = 40;
 /// Growth of the sweeping backend's peak resident memory the sweeps may cause. The
 /// prune's own state is a batch's ids, at most 1 MiB, in a few copies (about +35 MB here);
 /// on dcf034f it copied 10,000 of these ids into seven arrays and hashed set operations:
@@ -63,8 +71,10 @@ async fn peak_rss_kb(db: &Client, pid: i32) -> SendResult<Option<i64>> {
 /// Asserts: 10,000 Empty transactions idle for 30 years with 32,7xx-byte ids, beside 15
 /// open ones with ids of the same length and a kafka.txn_partitions row each; on-demand
 /// sweeps (the worker's held off by the maintenance lock) prune every terminal one, each
-/// sweep within 4 s and all within 20 s, and the sweeping backend's peak resident memory
-/// grows by less than 256 MB (where the server's /proc is readable).
+/// sweep within 4 s and all within three times (plus 15 s) what the faster of the first two
+/// statements took, times the batches needed (the control, same run), and the sweeping
+/// backend's peak resident memory grows by less than 256 MB (where the server's /proc is
+/// readable).
 pub async fn test_sweep_terminal_prune_does_not_scale_with_id_length() -> TestResult {
     into_test_result(long_id_prune().await)
 }
@@ -166,11 +176,35 @@ async fn long_id_prune_of(
     let before = peak_rss_kb(db, pid).await?;
     let left_sql = "SELECT count(*) FROM kafka.transactions
          WHERE starts_with(transactional_id, $1) AND state <> 'Ongoing'";
+    // Control: one statement (a batch of 33 ids) per sweep at pass budget 0, the faster
+    // of two (the first reads the rows cold).
+    let one_turn = pass_budget(db, "0").await?;
+    let mut control = Duration::MAX;
+    for _ in 0..2 {
+        let t = Instant::now();
+        sweeper
+            .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
+            .await
+            .map_err(boxed)?;
+        control = control.min(t.elapsed());
+    }
+    one_turn.restore().await?;
+    let mut left: i64 = db
+        .query_one(left_sql, &[&prefix])
+        .await
+        .map_err(boxed)?
+        .get(0);
+    let batches = u32::try_from(left / LONG_IDS_PER_BATCH + 1).map_err(boxed)?;
+    let prune_limit = control * batches * LONG_ID_PRUNE_FACTOR + LONG_ID_PRUNE_SLACK;
+    println!(
+        "   one statement took {control:?} (the faster of two); {left} left, {batches} \
+         batches: limit {prune_limit:?}"
+    );
+
     let started = Instant::now();
     let mut slowest = Duration::ZERO;
     let mut sweeps = 0;
-    let mut left: i64 = LONG_ID_TXNS;
-    while left > 0 && sweeps < MAX_SWEEPS {
+    while left > 0 && started.elapsed() < prune_limit {
         let t = Instant::now();
         sweeper
             .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
@@ -191,19 +225,17 @@ async fn long_id_prune_of(
          peak RSS {before:?} -> {after:?} kB"
     );
     if left != 0 {
-        return Err(format!("{left} long-id transactions left after {sweeps} sweeps").into());
+        return Err(format!(
+            "{left} long-id transactions left after {sweeps} sweeps and {took:?} (limit \
+             {prune_limit:?}: {LONG_ID_PRUNE_FACTOR} times {batches} batches at the control's \
+             {control:?}, plus {LONG_ID_PRUNE_SLACK:?})"
+        )
+        .into());
     }
     if slowest >= LONG_ID_SWEEP_LIMIT {
         return Err(format!(
             "a sweep pruning the long-id transactions took {slowest:?} \
              (limit {LONG_ID_SWEEP_LIMIT:?})"
-        )
-        .into());
-    }
-    if took >= LONG_ID_PRUNE_LIMIT {
-        return Err(format!(
-            "pruning {LONG_ID_TXNS} long-id transactions took {took:?} in {sweeps} sweeps \
-             (limit {LONG_ID_PRUNE_LIMIT:?})"
         )
         .into());
     }

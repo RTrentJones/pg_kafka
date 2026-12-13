@@ -150,18 +150,39 @@ later pass.
    `created_at` order, so a dropped leaf is an offset prefix of each partition it held; the only
    transient exception is a topic whose older rows sit in a non-droppable leaf awaiting a Trim,
    and those rows are expired too (the log start stays at the oldest surviving row).
-5. **Auxiliary tables**, one 10,000-row batch a turn, each step until a batch comes back short:
-   terminal transactions (through a partial index on `last_updated_at` of the terminal rows;
-   their first turn comes before the producer prune's, whose candidates they reference; a
-   transactional id is client-chosen and up to 32,767 bytes, so a batch also stops at 1 MiB
-   of ids, counted from their stored lengths: its memory and time are
-   linear in that, whatever the ids' length. A probe per candidate and child table was
-   slower for short ids, the planner scanning a small child table once per candidate) and
-   stale producers (through an index on `(last_active_at, producer_id)`, resuming after the last
-   candidate the previous batch examined, since the ones it keeps stay idle by that column; the
-   batch names its rows by `= ANY (ARRAY(...))`, so each candidate costs index probes of
-   `kafka.producer_ids`, of `kafka.transactions` through an index on `producer_id` and of
-   `kafka.producer_sequences`, never a read of those tables); outbox rows delivered more than a
+5. **Auxiliary tables**, one bounded statement a turn, each step until a statement finds
+   nothing more to do: terminal transactions (through a partial index on `last_updated_at` of
+   the terminal rows; their first turn comes before the producer prune's, whose candidates they
+   reference) and stale producers (through an index on `(last_active_at, producer_id)`,
+   resuming after the last candidate the previous statement examined, since the ones it keeps
+   stay idle by that column). Both are bounded in the rows *below* what they delete as well as
+   in the rows themselves, because both fan-outs are client-driven: a terminal transaction
+   keeps the partitions and groups of its last transaction registered until its next one
+   begins, and a producer keeps a sequence row for every partition it wrote, with up to five
+   cached batches under each. A statement takes at most 10,000 parents and reads, locks and
+   deletes at most 10,000 rows of each child table (`kafka.txn_partitions`, `kafka.txn_groups`,
+   `kafka.txn_pending_offsets`; `kafka.producer_batches`, then the `kafka.producer_sequences`
+   rows with no batch left), each child row locked `FOR UPDATE SKIP LOCKED` and deleted by its
+   TID; a parent is deleted only when the statement's snapshot shows no child of it, so no
+   delete of a prune fires a foreign-key cascade that finds a row. A parent with children goes
+   over several statements (and passes, when the budget runs out), the step repeating its
+   candidates while a statement removed child rows. The earlier statements locked and compared
+   every child row of a 10,000-parent batch and left the deletes to per-row cascades: 10,000
+   idle producers that had written 100 partitions each held the DB thread for 28 s in one
+   statement, 1,000 terminal transactions with 2,000 partitions each for 5.2 s. A transactional
+   id is up to 1,024 bytes from clients of this build and up to 32,767 in rows an earlier build
+   stored, so a batch of terminal transactions also stops at 1 MiB of ids, counted from their
+   stored lengths: its memory and time are linear in that, whatever the ids' length. The rows
+   are named by arrays of keys and TIDs, and the statements run with the planner's sequential
+   scans, bitmap scans and hash and merge joins disabled for their duration (transaction-local
+   settings, put back after each statement): the plan is index probes and TID scans whatever
+   the statistics say. Left to the planner, statistics taken when a table was nearly empty
+   (`reltuples` 3 over 706 pages after a burst of producers) chose a sequential scan that
+   compared every row with every element of the 10,000-element array, 100 s for one sweep over
+   100,000 producers with their transactions. To know a producer idle from its own row, the
+   prune's window is the 7-day expiration plus the 3.5 days by which `last_active_at` may lag
+   the last Produce (a Produce refreshes it only when it is that old): a producer is pruned
+   between 7 and 10.5 days after its last Produce. Then outbox rows delivered more than a
    day ago (walked per partition in offset order through `idx_shadow_tracking_delivered`, one
    index step per due row; a partition with none due costs one descent); and shadow-outbox rows
    below their partition's log start (their message is gone: one primary-key range per
@@ -186,7 +207,13 @@ thousands of passes):
   `b * N`. A trim or drop in one of `P` probe candidates is found within `P` passes of becoming
   due (an empty leaf: the next pass), a found trim done within `b * E` more (`E` expiry items),
   a found drop within `D` more (`D` found drops; one more per lock timeout of that leaf). The
-  prunes and reapers take their due rows oldest first, one batch a turn.
+  reapers take their due rows in index order, one batch a turn. The prunes take theirs one
+  bounded statement a turn: the producer prune in `(last_active_at, producer_id)` order with
+  a cursor, the terminal-transaction prune whichever due rows its index scan meets that no
+  other transaction holds (not the oldest first: after a statement that kept transactions
+  whose children are not all gone, the next starts with those again). Every due row is still
+  reached: a statement either deletes parents, or deletes child rows of the parents it
+  keeps (at most the fan-out divided by 10,000 times per batch), or finds nothing to do.
 - **A pass costs at most the budget plus one turn per step** (in fact
   `max(budget + one turn, one turn per step)`), one of them a leaf drop that can wait 2 s for
   its lock, plus the fixed reads before the steps and the final log-start update; with nothing
@@ -350,16 +377,18 @@ and every worker transaction (whose extension lock queues behind the DROP) with 
   outbox reaper waited for an ack batch whose next ack was a row it had reaped. So every
   row delete and lock of a pass skips the rows others hold (`FOR UPDATE SKIP LOCKED`:
   message and outbox batches, the producer and transaction prunes), and those rows go to a
-  later pass. That includes the rows a prune's delete reaches without naming them: the
+  later pass. That includes the rows below what a prune deletes: the
   `ON DELETE CASCADE` children of a terminal transaction (`kafka.txn_partitions`,
   `kafka.txn_groups`, `kafka.txn_pending_offsets`) and a pruned producer's sequences with
   their cached batches. A worker batch's DeleteTopics deletes a topic's rows of those
   tables through their foreign keys on `kafka.topics` without touching the parent, and an
   operator can hold them too: a prune that waited for one in its cascade while holding the
   parent (and the rest of the pass) deadlocked with a batch whose next request wrote a row
-  of the pass. So each prune locks its candidates' children `FOR UPDATE SKIP LOCKED` too
-  and keeps, for a later pass, a candidate whose children it could not all lock
-  (`kafka_test/src/part/sweep_cascades.rs`). The offset counters cannot be skipped once a turn deleted rows of their
+  of the pass. So each prune deletes the children itself, a bounded number a statement, each
+  locked `FOR UPDATE SKIP LOCKED` first, and deletes a candidate only when its snapshot shows
+  no child left, so the cascade finds nothing to wait for; a candidate with a child the prune
+  could not lock stays for a later pass
+  (`kafka_test/src/part/sweep_cascades.rs`, `sweep_fanout.rs`). The offset counters cannot be skipped once a turn deleted rows of their
   partitions: each turn locks them right after its delete, in the same subtransaction, the
   free ones `SKIP LOCKED` and each held one by polling `FOR UPDATE NOWAIT` (every 20 ms, for
   at most 1 s), every attempt after checking that no session waits for the sweep (a sweep

@@ -30,7 +30,7 @@ const PASS_BUDGET_GUC: &str = "pg_kafka.test_retention_pass_budget_ms";
 
 /// Set the pass budget until the returned guard is restored (or dropped: after a
 /// failed assert or a timeout).
-async fn pass_budget(db: &Client, ms: &str) -> SendResult<SystemGucGuard> {
+pub(super) async fn pass_budget(db: &Client, ms: &str) -> SendResult<SystemGucGuard> {
     SystemGucGuard::set(db, PASS_BUDGET_GUC, ms)
         .await?
         .ok_or_else(|| format!("{PASS_BUDGET_GUC} is not known to the server").into())
@@ -678,6 +678,9 @@ const PROBED_TOPICS: i32 = 100_000;
 /// step checked each new trim against every item of its lap, the turn after the probe
 /// took about 5.7 s, which the budget does not see.
 const PROBE_PASS_LIMIT: Duration = Duration::from_millis(4_000);
+/// Passes that test runs at most: the one whose probe finds the trims, the next, whose
+/// expiry turn does the first of them, and one to spare.
+const PROBE_PASSES: usize = 3;
 
 /// A probe can find a trim for every topic of a kept leaf, and the expiry step adds them
 /// all to its lap in its next turn: that costs O(log n) per trim, not a comparison with
@@ -686,7 +689,9 @@ const PROBE_PASS_LIMIT: Duration = Duration::from_millis(4_000);
 ///
 /// Asserts: with a past leaf holding one row of each of 100,000 one-second retention
 /// topics and one row of an infinite topic (so the leaf is kept and every short topic is
-/// a trim), an on-demand sweep at the default budget returns within 4 s.
+/// a trim), each on-demand sweep at the default budget returns within 4 s, and rows of
+/// the topics are expired by the third at the latest (the first when budget is left after
+/// its probe).
 pub async fn test_sweep_probe_of_many_expired_topics_stays_within_its_budget() -> TestResult {
     into_test_result(probe_of_many_topics().await)
 }
@@ -713,8 +718,9 @@ async fn probe_of_many_topics() -> SendResult<()> {
     cleanup?;
     if took > PROBE_PASS_LIMIT || expired < 1 {
         return Err(format!(
-            "a pass whose probe found {PROBED_TOPICS} trims took {took:?} (limit \
-             {PROBE_PASS_LIMIT:?}) and expired {expired} of their rows"
+            "of up to {PROBE_PASSES} passes after a probe found {PROBED_TOPICS} trims the \
+             slowest took {took:?} (limit {PROBE_PASS_LIMIT:?}) and they expired {expired} \
+             of their rows"
         )
         .into());
     }
@@ -723,7 +729,8 @@ async fn probe_of_many_topics() -> SendResult<()> {
 }
 
 /// The fixture and the sweep of [`probe_of_many_topics`]; `leaf` is set as soon as the
-/// leaf exists. Returns the sweep's time and how many of the topics' rows it expired.
+/// leaf exists. Returns the slowest sweep's time and how many of the topics' rows the
+/// sweeps expired.
 async fn probe_of_many_topics_run(
     db: &Client,
     prefix: &str,
@@ -778,21 +785,35 @@ async fn probe_of_many_topics_run(
     .map_err(boxed)?;
     println!("Step 0: {name} holds {PROBED_TOPICS} expired topics and an infinite one");
 
-    let started = Instant::now();
-    db.query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
-        .await
-        .map_err(boxed)?;
-    let took = started.elapsed();
-    let expired: i64 = db
-        .query_one(
-            &format!("SELECT {PROBED_TOPICS} - count(*) FROM {name} WHERE topic_id <> $1"),
-            &[&forever],
-        )
-        .await
-        .map_err(boxed)?
-        .get(0);
-    println!("Step 1: the sweep took {took:?} and expired {expired} of the topics' rows");
-    Ok((took, expired))
+    // The pass that probes the leaf need not expire a row itself: its trims are found by
+    // the probe's turn and done by the expiry step's next one, which falls in the same
+    // pass only if budget is left after the probe (on a loaded host, or behind other
+    // steps' backlogs in a full run, it is not: the pass took its 1.5 s and expired
+    // nothing). The scheduling guarantee is a turn for the expiry step in every pass, so
+    // the pass after the probe's does a found trim.
+    let mut slowest = Duration::ZERO;
+    let mut expired = 0_i64;
+    for pass in 1..=PROBE_PASSES {
+        let started = Instant::now();
+        db.query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
+            .await
+            .map_err(boxed)?;
+        let took = started.elapsed();
+        slowest = slowest.max(took);
+        expired = db
+            .query_one(
+                &format!("SELECT {PROBED_TOPICS} - count(*) FROM {name} WHERE topic_id <> $1"),
+                &[&forever],
+            )
+            .await
+            .map_err(boxed)?
+            .get(0);
+        println!("Step {pass}: the sweep took {took:?}; {expired} of the topics' rows expired");
+        if expired > 0 {
+            break;
+        }
+    }
+    Ok((slowest, expired))
 }
 
 /// Drop what [`probe_of_many_topics_run`] created, however far it got: the leaf (when
@@ -912,7 +933,7 @@ const PRUNE_PASS_LIMIT: Duration = Duration::from_secs(5);
 /// kafka.transactions table for its foreign key, so the prune of N ids cost N full
 /// scans in one statement (40,000 ids: 18.6 s on the DB thread).
 ///
-/// Asserts: with 100,000 producer ids idle for 8 days, each with a CompleteCommit
+/// Asserts: with 100,000 producer ids idle for 11 days, each with a CompleteCommit
 /// transaction as old, one sweep returns within 5 s (statement_timeout 30 s), and
 /// repeated sweeps remove every seeded id and transaction.
 pub async fn test_sweep_prunes_producers_within_its_budget() -> TestResult {
@@ -926,28 +947,46 @@ async fn producer_prune() -> SendResult<()> {
         .await
         .map_err(boxed)?;
     let prefix = unique("prune");
+    // The worker's own sweep skips while this session holds the maintenance lock (it is
+    // released when the session ends): without it the worker pruned part of the seed
+    // between this test's sweeps, or held the lock when the first one started, and "the
+    // first sweep" measured either.
+    db.execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
+        .await
+        .map_err(boxed)?;
+    // The producers first, analyzed before the transactions that reference them arrive:
+    // the transactions' foreign-key check is planned at its first use, and planned
+    // against a kafka.producer_ids the statistics call empty it could read the whole
+    // table for each of the 100,000 rows (the seed once ran into its statement timeout).
     db.execute(
-        "WITH p AS (
-             INSERT INTO kafka.producer_ids (producer_id, transactional_id, created_at,
-                                             last_active_at)
-             SELECT base.id - g, $1 || '-' || g, now() - INTERVAL '8 days',
-                    now() - INTERVAL '8 days'
-             FROM generate_series(1, $2::bigint) AS g,
-                  -- Explicit negative ids, never issued by the sequence: drawing 100,000
-                  -- values from it would move the ids later tests are handed far past the
-                  -- creation-time range the idempotent tests check them against.
-                  (SELECT -(floor(random() * 1000000)::bigint + 1) * 1000000 AS id) AS base
-             RETURNING producer_id, transactional_id)
-         INSERT INTO kafka.transactions (transactional_id, producer_id, producer_epoch, state,
-                                         last_updated_at)
-         SELECT transactional_id, producer_id, 0, 'CompleteCommit', now() - INTERVAL '8 days'
-         FROM p",
+        "INSERT INTO kafka.producer_ids (producer_id, transactional_id, created_at,
+                                         last_active_at)
+         SELECT base.id - g, $1 || '-' || g, now() - INTERVAL '11 days',
+                now() - INTERVAL '11 days'
+         FROM generate_series(1, $2::bigint) AS g,
+              -- Explicit negative ids, never issued by the sequence: drawing 100,000
+              -- values from it would move the ids later tests are handed far past the
+              -- creation-time range the idempotent tests check them against.
+              (SELECT -(floor(random() * 1000000)::bigint + 1) * 1000000 AS id) AS base",
         &[&prefix, &EXPIRING_PRODUCERS],
     )
     .await
     .map_err(boxed)?;
+    db.batch_execute("ANALYZE kafka.producer_ids")
+        .await
+        .map_err(boxed)?;
+    db.execute(
+        "INSERT INTO kafka.transactions (transactional_id, producer_id, producer_epoch, state,
+                                         last_updated_at)
+         SELECT p.transactional_id, p.producer_id, 0, 'CompleteCommit',
+                now() - INTERVAL '11 days'
+         FROM kafka.producer_ids p WHERE p.transactional_id LIKE $1 || '-%'",
+        &[&prefix],
+    )
+    .await
+    .map_err(boxed)?;
     println!(
-        "Step 0: {EXPIRING_PRODUCERS} producer ids idle 8 days, each with a terminal transaction"
+        "Step 0: {EXPIRING_PRODUCERS} producer ids idle 11 days, each with a terminal transaction"
     );
     let left = || {
         let db = &db;
@@ -1245,7 +1284,7 @@ const MAX_SEQ_TUPLES: i64 = 20_000;
 /// read kafka.producer_ids and kafka.transactions whole for every batch (220,000 ids:
 /// 115 ms a batch), so a statement cost O(table), not O(batch).
 ///
-/// Asserts: with 220,000 producer ids idle for 8 days (no transaction or sequence rows)
+/// Asserts: with 220,000 producer ids idle for 11 days (no transaction or sequence rows)
 /// and 50,000 recent ids with a transaction row each, analyzed, one sweep (in a
 /// transaction, read through `pg_stat_xact_user_tables`) deletes idle ids and reads at
 /// most 20,000 tuples sequentially from each of kafka.producer_ids, kafka.transactions
@@ -1273,7 +1312,7 @@ async fn producer_prune_plan() -> SendResult<()> {
     let result: SendResult<()> = async {
         db.execute(
             "INSERT INTO kafka.producer_ids (producer_id, created_at, last_active_at)
-             SELECT $1::bigint - g, now() - INTERVAL '8 days', now() - INTERVAL '8 days'
+             SELECT $1::bigint - g, now() - INTERVAL '11 days', now() - INTERVAL '11 days'
              FROM generate_series(1, $2::bigint) AS g",
             &[&base, &IDLE_PRODUCERS],
         )

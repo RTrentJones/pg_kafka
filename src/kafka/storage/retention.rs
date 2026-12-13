@@ -64,10 +64,15 @@
 //!    row-level items per short-window topic and one per topic with a window in a
 //!    non-empty DEFAULT leaf, [`expiry_items`]), and a found drop within `D` more passes (`D` found
 //!    drops), one more for each drop of that leaf that ran out of its lock wait. The
-//!    prunes and reapers delete their due rows oldest first (or by key), one batch a
-//!    turn, so a due row goes within one pass per batch of due rows ahead of it, and the
-//!    producer prune's cursor examines every idle id within one pass per
-//!    [`RETENTION_DELETE_BATCH`] idle ids.
+//!    reapers delete their due rows in key order, one batch a turn, so a due row goes
+//!    within one pass per batch of due rows ahead of it. The prunes take their due
+//!    parents a batch a turn through an index on their age (the terminal transactions
+//!    whatever due rows the index hands out first, minus those other transactions hold;
+//!    the producers by a cursor that examines every idle id within one pass per
+//!    [`RETENTION_DELETE_BATCH`] idle ids) and delete a parent only once nothing is left
+//!    below it, a bounded number of child rows a turn: a parent with `c` child rows goes
+//!    within `c / RETENTION_DELETE_BATCH` more turns, each of which the step takes in the
+//!    same pass while the budget lasts.
 //! 2. **A pass costs at most the budget plus one turn per step.** Phase 1 is one turn per
 //!    step; phase 2 starts a turn only within the budget, so a pass ends by
 //!    `max(budget + one turn, one turn per step)` (with a lead, phase 0 takes at most its
@@ -154,22 +159,34 @@ pub fn batch_was_full(deleted: u64, batch_size: i64) -> bool {
 /// Bytes of transactional ids one terminal-transaction prune batch takes at most (beyond
 /// its first candidate): the ids are client-chosen and up to 32,767 bytes, and the batch
 /// reads and compares each, so its rows alone ([`RETENTION_DELETE_BATCH`]) do not bound
-/// the statement, which copies them into arrays and hashes them. 1 MiB holds a full
-/// batch of ids up to 104 bytes (Kafka clients use short ones), and 32 ids of the
-/// maximum length.
+/// the statement, which copies them into an array per child table. 1 MiB holds a full
+/// batch of ids up to 104 bytes (Kafka clients use short ones), and 33 ids of the
+/// maximum length (32 total under the cap, so the 33rd is still taken).
 pub const TERMINAL_TXN_ID_BYTES_PER_BATCH: i64 = 1024 * 1024;
 
-/// Whether a terminal-transaction prune batch leaves more due rows for the next batch of
-/// the pass: it read `examined` candidates (at most `batch_size`), took the first
-/// `picked` of them (those within [`TERMINAL_TXN_ID_BYTES_PER_BATCH`]) and deleted
-/// `deleted`. More remain when it stopped at a limit (the row cap, or the byte cap
-/// before the last candidate it read) and deleted everything it took; one that kept a
-/// candidate (held by another transaction, or with a held child) ends the step for this
-/// pass, as a short batch does, since the next batch would read that candidate first
-/// again.
-pub fn terminal_batch_has_more(examined: u64, picked: u64, deleted: u64, batch_size: i64) -> bool {
-    let at_limit = batch_was_full(examined, batch_size) || picked < examined;
-    at_limit && deleted >= picked
+/// What one terminal-transaction prune batch did: it read `examined` candidates, took
+/// the first `picked` of them (those within [`TERMINAL_TXN_ID_BYTES_PER_BATCH`]), deleted
+/// `deleted` of those and `trimmed` rows of their child tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalBatch {
+    pub examined: u64,
+    pub picked: u64,
+    pub deleted: u64,
+    pub trimmed: u64,
+}
+
+/// Whether a terminal-transaction prune batch leaves work for the next batch of the
+/// pass. It does when it deleted child rows (a transaction goes only once nothing is
+/// left below it, so the next batch deletes the transactions this one uncovered, and
+/// more of their children), and when it stopped at a limit (the row cap of
+/// `batch_size`, or the byte cap before the last candidate it read) and deleted
+/// everything it took. One that kept a candidate without deleting a child row (the
+/// candidate's children are held by another transaction) ends the step for this pass,
+/// as a short batch does, since the next batch would read that candidate first again
+/// and do no more.
+pub fn terminal_batch_has_more(batch: TerminalBatch, batch_size: i64) -> bool {
+    let at_limit = batch_was_full(batch.examined, batch_size) || batch.picked < batch.examined;
+    batch.trimmed > 0 || (at_limit && batch.deleted >= batch.picked)
 }
 
 /// The clock a pass is scheduled by: time since the pass started, and whether the pass
@@ -552,6 +569,39 @@ pub fn next_prune_cursor<K>(examined: u64, batch: i64, last: Option<K>) -> Optio
         last
     } else {
         None
+    }
+}
+
+/// Where the producer prune goes on after a statement: the cursor of its next statement
+/// and whether the step has more to do in this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneProgress<K> {
+    pub cursor: Option<K>,
+    pub more: bool,
+}
+
+/// The producer prune's [`PruneProgress`] after a statement that started at `cursor`,
+/// examined `examined` candidates (at most `batch`), the last one `last`, and deleted
+/// `trimmed` rows below them. A statement that deleted child rows uncovered rows the
+/// next one can delete (a row goes only once nothing is left below it), so the next
+/// statement examines the same candidates again, from the same `cursor`; every such
+/// repeat deletes at least one row, so the repeats end. Otherwise the cursor moves on
+/// ([`next_prune_cursor`]), and a short batch, which reached the end of the candidates,
+/// ends the step for this pass.
+pub fn prune_progress<K>(
+    examined: u64,
+    batch: i64,
+    last: Option<K>,
+    cursor: Option<K>,
+    trimmed: u64,
+) -> PruneProgress<K> {
+    if trimmed > 0 {
+        return PruneProgress { cursor, more: true };
+    }
+    let cursor = next_prune_cursor(examined, batch, last);
+    PruneProgress {
+        more: cursor.is_some(),
+        cursor,
     }
 }
 
@@ -948,42 +998,92 @@ mod scheduling_tests;
 #[cfg(test)]
 mod tests {
 
+    /// A batch that read `examined`, took `picked`, deleted `deleted` and no child row.
+    fn batch(examined: u64, picked: u64, deleted: u64) -> TerminalBatch {
+        TerminalBatch {
+            examined,
+            picked,
+            deleted,
+            trimmed: 0,
+        }
+    }
+
     #[test]
     fn terminal_batch_has_more_only_at_a_limit_with_everything_taken_deleted() {
         let full = RETENTION_DELETE_BATCH.unsigned_abs();
+        let more = |b| terminal_batch_has_more(b, RETENTION_DELETE_BATCH);
         // A short batch, all deleted: caught up.
-        assert!(!terminal_batch_has_more(10, 10, 10, RETENTION_DELETE_BATCH));
+        assert!(!more(batch(10, 10, 10)));
         // Nothing due.
-        assert!(!terminal_batch_has_more(0, 0, 0, RETENTION_DELETE_BATCH));
+        assert!(!more(batch(0, 0, 0)));
         // The row cap reached, all deleted: more.
-        assert!(terminal_batch_has_more(
-            full,
-            full,
-            full,
-            RETENTION_DELETE_BATCH
-        ));
+        assert!(more(batch(full, full, full)));
         // The byte cap cut the batch, all it took deleted: more.
-        assert!(terminal_batch_has_more(
-            500,
-            128,
-            128,
-            RETENTION_DELETE_BATCH
-        ));
-        // A kept candidate (held, or not locked): the step ends for this pass.
-        assert!(!terminal_batch_has_more(
-            full,
-            full,
-            full - 1,
-            RETENTION_DELETE_BATCH
-        ));
-        assert!(!terminal_batch_has_more(
-            500,
-            128,
-            127,
-            RETENTION_DELETE_BATCH
-        ));
+        assert!(more(batch(500, 128, 128)));
+        // A kept candidate (held, or its children held): the step ends for this pass.
+        assert!(!more(batch(full, full, full - 1)));
+        assert!(!more(batch(500, 128, 127)));
         // A non-positive batch size never counts as full.
-        assert!(!terminal_batch_has_more(5, 5, 5, 0));
+        assert!(!terminal_batch_has_more(batch(5, 5, 5), 0));
+    }
+
+    /// A batch that deleted child rows uncovered transactions for the next one, whatever
+    /// else it did: a short batch, one that deleted no transaction, one below every limit.
+    #[test]
+    fn terminal_batch_that_trimmed_children_has_more() {
+        let full = RETENTION_DELETE_BATCH.unsigned_abs();
+        for (examined, picked, deleted) in [(10, 10, 0), (10, 10, 4), (full, full, 0), (1, 1, 0)] {
+            let trimmed = TerminalBatch {
+                trimmed: 1,
+                ..batch(examined, picked, deleted)
+            };
+            assert!(terminal_batch_has_more(trimmed, RETENTION_DELETE_BATCH));
+            assert!(terminal_batch_has_more(trimmed, 0));
+        }
+    }
+
+    /// The producer prune repeats its candidates while a statement deleted child rows,
+    /// and otherwise moves on or wraps as [`next_prune_cursor`] says.
+    #[test]
+    fn prune_progress_repeats_the_candidates_after_a_trim() {
+        // Children deleted: the same cursor again (also the start, `None`), more to do.
+        assert_eq!(
+            prune_progress(10, 10, Some((9, 9)), Some((5, 7)), 3),
+            PruneProgress {
+                cursor: Some((5, 7)),
+                more: true
+            }
+        );
+        assert_eq!(
+            prune_progress(4, 10, Some((9, 9)), None, 1),
+            PruneProgress {
+                cursor: None,
+                more: true
+            }
+        );
+        // None deleted, a full batch: on to the last candidate examined.
+        assert_eq!(
+            prune_progress(10, 10, Some((9, 9)), Some((5, 7)), 0),
+            PruneProgress {
+                cursor: Some((9, 9)),
+                more: true
+            }
+        );
+        // None deleted, a short batch: the end of the candidates.
+        assert_eq!(
+            prune_progress(9, 10, Some((9, 9)), Some((5, 7)), 0),
+            PruneProgress {
+                cursor: None,
+                more: false
+            }
+        );
+        assert_eq!(
+            prune_progress::<(i64, i64)>(0, 10, None, None, 0),
+            PruneProgress {
+                cursor: None,
+                more: false
+            }
+        );
     }
 
     use super::*;
