@@ -80,6 +80,10 @@ pub struct MetadataRequestData {
     /// v4+ `allow_auto_topic_creation` (true for older versions). When false, a
     /// missing requested topic is reported as UNKNOWN_TOPIC_OR_PARTITION, not created.
     pub allow_auto_topic_creation: bool,
+    /// v8-v10 `include_cluster_authorized_operations`.
+    pub include_cluster_authorized_operations: bool,
+    /// v8+ `include_topic_authorized_operations`.
+    pub include_topic_authorized_operations: bool,
 }
 
 impl ApiSchema for MetadataApi {
@@ -176,6 +180,8 @@ impl KafkaApi for MetadataApi {
         Ok(MetadataRequestData {
             topics,
             allow_auto_topic_creation: wire.allow_auto_topic_creation,
+            include_cluster_authorized_operations: wire.include_cluster_authorized_operations,
+            include_topic_authorized_operations: wire.include_topic_authorized_operations,
         })
     }
 
@@ -190,7 +196,14 @@ impl KafkaApi for MetadataApi {
 
     fn handle(request: Self::Request, call: Call<Self>, env: &ApiEnv<'_>) -> RequestOutcome {
         call.run(request, |r, _| {
-            handlers::handle_metadata(&env.ctx, r.topics, r.allow_auto_topic_creation)
+            let mut response =
+                handlers::handle_metadata(&env.ctx, r.topics, r.allow_auto_topic_creation)?;
+            handlers::report_metadata_authorized_operations(
+                &mut response,
+                r.include_cluster_authorized_operations,
+                r.include_topic_authorized_operations,
+            );
+            Ok(response)
         })
     }
 }

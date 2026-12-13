@@ -31,14 +31,14 @@ pub use consumer::{handle_offset_commit, handle_offset_fetch};
 pub use coordinator::{
     handle_describe_groups, handle_find_coordinator, handle_heartbeat, handle_join_group,
     handle_leave_group, handle_list_groups, handle_sync_group, normalize_join_group_response,
-    JoinGroupReply, JoinGroupRequestData, SyncGroupReply,
+    report_group_authorized_operations, JoinGroupReply, JoinGroupRequestData, SyncGroupReply,
 };
 pub use fetch::{handle_fetch, handle_fetch_with_max_bytes, handle_list_offsets};
 pub use helpers::{
     merge_by_partition, resolve_topic_id, topic_resolution_error_code, TopicResolution,
 };
 pub use init_producer_id::{handle_init_producer_id, init_producer, TRANSACTION_MAX_TIMEOUT_MS};
-pub use metadata::{handle_api_versions, handle_metadata};
+pub use metadata::{handle_api_versions, handle_metadata, report_metadata_authorized_operations};
 pub use produce::{answer_refused_partitions, handle_produce};
 pub use transaction::{
     end_txn, handle_add_offsets_to_txn, handle_add_partitions_to_txn, handle_end_txn,

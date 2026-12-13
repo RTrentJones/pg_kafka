@@ -707,6 +707,19 @@ pub fn handle_leave_group(
     Ok(response)
 }
 
+/// Report the operations a group supports on every group of `response` described without an
+/// error (a group that does not exist, described as Dead, included), as Kafka 3.7 without an
+/// authorizer answers a DescribeGroups v3+ that sets `include_authorized_operations`. The
+/// other entries, and every entry of a request that does not set it, keep the field's
+/// default.
+pub fn report_group_authorized_operations(response: &mut DescribeGroupsResponse) {
+    for group in &mut response.groups {
+        if group.error_code == ERROR_NONE {
+            group.authorized_operations = crate::kafka::constants::GROUP_AUTHORIZED_OPERATIONS;
+        }
+    }
+}
+
 /// Handle DescribeGroups request
 ///
 /// Returns detailed information about consumer groups including members and state, within
@@ -1133,6 +1146,28 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     type ResponseSlot = Arc<Mutex<Option<JoinGroupResponse>>>;
+
+    /// The operations are reported on the groups described without an error only.
+    #[test]
+    fn test_report_group_authorized_operations() {
+        let group = |error_code: i16| {
+            let mut g = DescribedGroup::default();
+            g.error_code = error_code;
+            g
+        };
+        let mut response = DescribeGroupsResponse::default();
+        response.groups = vec![
+            group(ERROR_NONE),
+            group(crate::kafka::constants::ERROR_COORDINATOR_NOT_AVAILABLE),
+            group(ERROR_NONE),
+        ];
+        let reported = |r: &DescribeGroupsResponse| -> Vec<i32> {
+            r.groups.iter().map(|g| g.authorized_operations).collect()
+        };
+        assert_eq!(reported(&response), [i32::MIN; 3]);
+        report_group_authorized_operations(&mut response);
+        assert_eq!(reported(&response), [328, i32::MIN, 328]);
+    }
 
     struct Fixture {
         store: MockKafkaStore,

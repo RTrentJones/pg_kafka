@@ -446,7 +446,11 @@ impl KafkaApi for DescribeGroupsApi {
 
     fn handle(request: Self::Request, call: Call<Self>, env: &ApiEnv<'_>) -> RequestOutcome {
         call.run(request, |r, _| {
-            handlers::handle_describe_groups(&env.ctx, r.groups)
+            let mut response = handlers::handle_describe_groups(&env.ctx, r.groups)?;
+            if r.include_authorized_operations {
+                handlers::report_group_authorized_operations(&mut response);
+            }
+            Ok(response)
         })
     }
 }

@@ -7,6 +7,7 @@
 //! - Rebalancing edge cases
 //! - Coordinator state machine transitions
 
+mod authorized_operations;
 mod coordinator_state;
 mod describe_size;
 mod group_cap;
@@ -45,6 +46,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         protocol_rules::test_leave_group_v3_with_no_members_is_none,
         member_id_length::test_member_id_longer_than_a_string_is_refused,
         member_id_length::test_overlong_client_id_is_checked_after_the_protocol_rules,
+        authorized_operations::test_describe_groups_reports_authorized_operations_when_asked,
         protocol_rules::test_offsets_only_group_is_listed_after_restart: sequential, // restarts the listener worker
         sync_liveness::test_slow_leader_sync_keeps_silent_follower: sequential, // Has sleep delays
         group_cap::test_lowered_group_cap_still_admits_new_groups: sequential, // changes a GUC

@@ -228,6 +228,21 @@ pub fn parse_compression_type(s: &str) -> Compression {
 pub const ERROR_NONE: i16 = 0;
 /// UNKNOWN_SERVER_ERROR: an unexpected broker-side failure.
 pub const ERROR_UNKNOWN_SERVER_ERROR: i16 = -1;
+/// `authorized_operations` bit fields (KIP-430), one bit per `AclOperation` code. pg_kafka has
+/// no ACLs, so, like a Kafka 3.7 broker without an authorizer, it reports every operation the
+/// resource type supports (`AclEntry.supportedOperations`) when a request asks for them.
+///
+/// A group: READ (3), DELETE (6), DESCRIBE (8).
+pub const GROUP_AUTHORIZED_OPERATIONS: i32 = (1 << 3) | (1 << 6) | (1 << 8);
+/// A topic: READ (3), WRITE (4), CREATE (5), DELETE (6), ALTER (7), DESCRIBE (8),
+/// DESCRIBE_CONFIGS (10), ALTER_CONFIGS (11).
+pub const TOPIC_AUTHORIZED_OPERATIONS: i32 =
+    (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 11);
+/// The cluster: CREATE (5), ALTER (7), DESCRIBE (8), CLUSTER_ACTION (9), DESCRIBE_CONFIGS
+/// (10), ALTER_CONFIGS (11), IDEMPOTENT_WRITE (12).
+pub const CLUSTER_AUTHORIZED_OPERATIONS: i32 =
+    (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+
 /// OFFSET_OUT_OF_RANGE: the requested offset is outside the partition's log range.
 pub const ERROR_OFFSET_OUT_OF_RANGE: i16 = 1;
 /// CORRUPT_MESSAGE: a request or record batch that does not decode.
@@ -459,6 +474,10 @@ mod tests {
         // Verify against Kafka protocol error codes
         assert_eq!(ERROR_NONE, 0);
         assert_eq!(ERROR_UNKNOWN_SERVER_ERROR, -1);
+        // The bit fields a Kafka 3.7 broker without an authorizer reports.
+        assert_eq!(GROUP_AUTHORIZED_OPERATIONS, 328);
+        assert_eq!(TOPIC_AUTHORIZED_OPERATIONS, 3576);
+        assert_eq!(CLUSTER_AUTHORIZED_OPERATIONS, 8096);
         assert_eq!(ERROR_CORRUPT_MESSAGE, 2);
         assert_eq!(ERROR_UNKNOWN_TOPIC_OR_PARTITION, 3);
         assert_eq!(ERROR_INVALID_GROUP_ID, 24);
