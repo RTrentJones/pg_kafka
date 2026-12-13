@@ -329,7 +329,7 @@ fn unsupported_version_echoes_the_decoded_request() {
 }
 
 /// KIP-511: ApiVersions above the versions served is answered UNSUPPORTED_VERSION in v0 with
-/// the key list without reading its body, as Kafka answers it: a v4 body holding a
+/// ApiVersions' own range (and no other API) without reading its body, as Kafka answers it: a v4 body holding a
 /// `client_software_name` longer than Kafka reads (which closes the connection at v3) or one
 /// that does not decode is answered all the same.
 #[test]
@@ -352,13 +352,92 @@ fn unsupported_api_versions_is_answered_without_reading_its_body() {
         match response.body {
             ResponseBody::ApiVersions(r) => {
                 assert_eq!(r.error_code, ERROR_UNSUPPORTED_VERSION, "{what}");
-                assert!(!r.api_keys.is_empty(), "{what}: the key list");
+                let listed: Vec<_> = r
+                    .api_keys
+                    .iter()
+                    .map(|k| (k.api_key, k.min_version, k.max_version))
+                    .collect();
+                assert_eq!(listed, [(API_KEY_API_VERSIONS, 0, 3)], "{what}");
             }
             other => panic!("expected ApiVersions, got {other:?}"),
         }
     }
     // At a version served, the string is refused as Kafka's reader refuses it.
     assert!(parse(frame(&request, 3, 5)).0.is_err());
+}
+
+/// KIP-511: ApiVersions v3 with a client software name or version Kafka does not accept is
+/// answered INVALID_REQUEST at v3 with no API listed; a well-formed pair is served, and
+/// v0-v2, which carry neither, are served whatever their (ignored) fields hold.
+#[test]
+fn api_versions_v3_checks_the_client_software_name_and_version() {
+    use kafka_protocol::messages::ApiVersionsRequest;
+    let request = |name: &str, version: &str| {
+        let mut request = ApiVersionsRequest::default();
+        request.client_software_name = name.to_string().into();
+        request.client_software_version = version.to_string().into();
+        request
+    };
+    for (name, version) in [
+        ("", ""),
+        ("librdkafka", ""),
+        ("", "2.3.0"),
+        ("!!!", "1.0"),
+        ("a", "-bad-"),
+        ("apache kafka", "3.7.0"),
+        ("librdkafka", "2.3.0\u{e9}"),
+    ] {
+        let (parsed, response) = parse(frame(&request(name, version), 3, 6));
+        assert!(parsed.unwrap().is_none(), "{name:?} {version:?}: answered");
+        let response = response.expect("an INVALID_REQUEST response");
+        assert_eq!((response.correlation_id, response.api_version), (6, 3));
+        match response.body {
+            ResponseBody::ApiVersions(r) => {
+                assert_eq!(r.error_code, ERROR_INVALID_REQUEST, "{name:?} {version:?}");
+                assert!(r.api_keys.is_empty(), "{name:?} {version:?}: no API listed");
+            }
+            other => panic!("expected ApiVersions, got {other:?}"),
+        }
+    }
+    for (name, version) in [
+        ("librdkafka", "2.3.0"),
+        ("apache-kafka-java", "3.7.0"),
+        ("confluent-kafka-python", "2.3.0-rdkafka-2.3.0"),
+        ("a", "1"),
+    ] {
+        let (parsed, response) = parse(frame(&request(name, version), 3, 6));
+        assert!(response.is_none(), "{name:?} {version:?}: not refused");
+        let parsed = parsed.unwrap().expect("a request for the handler");
+        assert!(matches!(parsed.body, RequestBody::ApiVersions(_)));
+    }
+    for version in 0..3 {
+        let (parsed, response) = parse(frame(&request("!!!", ""), version, 6));
+        assert!(response.is_none(), "v{version} carries no client software");
+        assert!(parsed.unwrap().is_some());
+    }
+}
+
+#[test]
+fn client_software_names_follow_kafkas_pattern() {
+    use super::metadata::is_valid_client_software as valid;
+    for ok in [
+        "a",
+        "Z9",
+        "librdkafka",
+        "2.3.0",
+        "a-b.c",
+        "1.0.0-SNAPSHOT",
+        "a..b",
+        "a--b",
+    ] {
+        assert!(valid(ok), "{ok:?}");
+    }
+    for bad in [
+        "", "-", ".", "-a", "a-", ".a", "a.", "a b", "a_b", "a/b", "a\u{e9}", "\u{e9}", "a\0b",
+        " a",
+    ] {
+        assert!(!valid(bad), "{bad:?}");
+    }
 }
 
 #[test]

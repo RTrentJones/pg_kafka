@@ -308,7 +308,7 @@ pub enum Decoded {
 ///
 /// - a version outside `MIN_VERSION..=MAX_VERSION` gets UNSUPPORTED_VERSION in the
 ///   requested version, echoing whatever the body told us when kafka-protocol can decode it
-///   at that version (ApiVersions: in v0 with the key list, its body not read, as Kafka's
+///   at that version (ApiVersions: in v0 with its own range, its body not read, as Kafka's
 ///   `RequestContext.parseRequest` answers it); a version kafka-protocol
 ///   cannot encode a response in closes the connection (there is no format to answer in);
 /// - a body that does not decode (an error, or a decoder panic on a truncated body) gets

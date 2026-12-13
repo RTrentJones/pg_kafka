@@ -525,7 +525,7 @@ fn test_parse_config_log_apis_malformed_body() {
 #[test]
 fn test_correlation_id_preserved() {
     for correlation_id in [0i32, 1, -1, i32::MAX, i32::MIN] {
-        let request = ApiVersionsRequest::default();
+        let request = named_api_versions();
         let parsed = parse_to_request(frame(&request, 3, correlation_id));
         assert_eq!(
             parsed.header.correlation_id, correlation_id,
@@ -533,6 +533,13 @@ fn test_correlation_id_preserved() {
         );
         expect_body!(parsed.body, ApiVersions);
     }
+}
+
+/// An ApiVersions request naming its client software, as v3 requires (KIP-511).
+fn named_api_versions() -> ApiVersionsRequest {
+    ApiVersionsRequest::default()
+        .with_client_software_name(str("pg-kafka-test"))
+        .with_client_software_version(str("1.0"))
 }
 
 fn api_versions_frame(client_id: Option<&'static str>) -> BytesMut {
@@ -543,7 +550,7 @@ fn api_versions_frame(client_id: Option<&'static str>) -> BytesMut {
         .with_client_id(client_id.map(str));
     let mut buf = BytesMut::new();
     header.encode(&mut buf, 2).unwrap();
-    ApiVersionsRequest::default().encode(&mut buf, 3).unwrap();
+    named_api_versions().encode(&mut buf, 3).unwrap();
     buf
 }
 
@@ -647,7 +654,7 @@ fn test_parse_add_partitions_to_txn_request_v4() {
 
 #[test]
 fn test_parse_api_versions_request() {
-    let request = ApiVersionsRequest::default();
+    let request = named_api_versions();
     expect_body!(decode(&request, 3), ApiVersions);
 }
 
