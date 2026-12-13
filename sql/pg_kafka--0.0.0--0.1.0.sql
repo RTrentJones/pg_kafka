@@ -47,6 +47,8 @@ ON kafka.producer_ids(last_active_at, producer_id);
 -- commit_timestamp through an index.
 DROP INDEX IF EXISTS kafka.idx_consumer_offsets_group;
 DROP INDEX IF EXISTS kafka.idx_consumer_offsets_timestamp;
+-- A duplicate of idx_producer_ids_txn_id_unique (same column, same predicate).
+DROP INDEX IF EXISTS kafka.idx_producer_ids_txn_id;
 
 -- Rows by topic, for the foreign keys on kafka.topics, whose ON DELETE CASCADE
 -- (DeleteTopics) would otherwise read each table whole once per deleted topic (see
