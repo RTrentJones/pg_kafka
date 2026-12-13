@@ -3,8 +3,8 @@
 //!
 //! DescribeConfigs reports the configs pg_kafka
 //! actually honors (with real values and correct sources); IncrementalAlterConfigs
-//! accepts only the keys it can enforce (`retention.ms`) and rejects everything
-//! else with INVALID_CONFIG rather than silently accepting; DeleteRecords
+//! alters only the key it can enforce (`retention.ms`) and rejects a change to any
+//! other with INVALID_CONFIG rather than silently accepting; DeleteRecords
 //! truncates partitions below an offset and reports the new low watermark.
 //!
 //! None of the three handlers returns `Err`: their responses have no top-level
@@ -25,13 +25,17 @@ use kafka_protocol::messages::incremental_alter_configs_response::{
 use kafka_protocol::messages::TopicName;
 use kafka_protocol::protocol::StrBytes;
 
-use super::helpers::{merge_by_partition, resolve_topics};
+use super::helpers::{
+    bounded_message, fits_protocol_string, invalid_topic_message, merge_by_partition,
+    resolve_topics,
+};
 use crate::kafka::constants::{
-    ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_OFFSET_OUT_OF_RANGE,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE,
+    ERROR_OFFSET_OUT_OF_RANGE, ERROR_UNKNOWN_SERVER_ERROR, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
 };
 use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::handler_context::HandlerContext;
+use crate::kafka::storage::DeletedRecords;
 use std::collections::{HashMap, HashSet};
 
 /// Kafka resource type for topics (DescribeConfigs/IncrementalAlterConfigs).
@@ -42,13 +46,20 @@ const CONFIG_SOURCE_DYNAMIC_TOPIC: i8 = 1;
 /// Kafka `ConfigSource`: static default.
 const CONFIG_SOURCE_DEFAULT: i8 = 5;
 
+/// The message of a request Kafka answers UNKNOWN_SERVER_ERROR as a whole
+/// (`Errors.UNKNOWN_SERVER_ERROR.message()`).
+const UNKNOWN_SERVER_ERROR_MESSAGE: &str =
+    "The server experienced an unexpected error when processing the request.";
+
 /// Kafka `ConfigType` ordinals (subset used here).
-const CONFIG_TYPE_STRING: i8 = 2;
 const CONFIG_TYPE_LONG: i8 = 5;
+const CONFIG_TYPE_LIST: i8 = 7;
 
 /// `AlterConfigOpType` wire values.
 const OP_SET: i8 = 0;
 const OP_DELETE: i8 = 1;
+const OP_APPEND: i8 = 2;
+const OP_SUBTRACT: i8 = 3;
 
 /// One reportable topic config: (name, value, source, type).
 #[derive(Clone)]
@@ -66,11 +77,9 @@ struct TopicConfigEntry {
 /// -1 = infinite, matching Kafka's convention). `cleanup.policy` is always
 /// "delete" — pg_kafka has no compaction.
 fn effective_topic_configs(
-    ctx: &HandlerContext,
-    topic_id: i32,
+    override_ms: Option<i64>,
     global_retention_hours: i32,
-) -> Result<Vec<TopicConfigEntry>> {
-    let override_ms = ctx.store.get_topic_retention_ms(topic_id)?;
+) -> Vec<TopicConfigEntry> {
     let (retention_value, retention_source) = match override_ms {
         Some(ms) if ms >= 0 => (ms.to_string(), CONFIG_SOURCE_DYNAMIC_TOPIC),
         Some(_) => ("-1".to_string(), CONFIG_SOURCE_DYNAMIC_TOPIC),
@@ -84,7 +93,7 @@ fn effective_topic_configs(
         }
     };
 
-    Ok(vec![
+    vec![
         TopicConfigEntry {
             name: "retention.ms",
             value: retention_value,
@@ -95,17 +104,27 @@ fn effective_topic_configs(
             name: "cleanup.policy",
             value: "delete".to_string(),
             source: CONFIG_SOURCE_DEFAULT,
-            config_type: CONFIG_TYPE_STRING,
+            // A list-valued config (Kafka 3.7 reports LIST).
+            config_type: CONFIG_TYPE_LIST,
         },
-    ])
+    ]
 }
 
 /// Handle DescribeConfigs (API 32).
 ///
 /// TOPIC resources report the configs above (filtered to `configuration_keys`
-/// when the request names specific keys); unknown topics get a per-resource
-/// UNKNOWN_TOPIC_OR_PARTITION; non-topic resource types get INVALID_REQUEST
-/// (pg_kafka has no broker/broker-logger config store).
+/// when the request names specific keys); as in Kafka 3.7 (`ConfigHelper`), a name Kafka does
+/// not accept gets INVALID_TOPIC_EXCEPTION with `Topic.validate`'s message
+/// ([`invalid_topic_message`]) and a valid name of no topic UNKNOWN_TOPIC_OR_PARTITION with the
+/// message ""; non-topic resource types get INVALID_REQUEST
+/// (pg_kafka has no broker/broker-logger config store). A topic stored under a name Kafka does
+/// not accept (created before the name rules were enforced) is still described, as Metadata
+/// and Produce still serve it.
+///
+/// `Topic.validate`'s message quotes the name: for a name of 32,687 bytes or more it is
+/// longer than a protocol string (32,767 bytes), which Kafka 3.7 cannot send at any version.
+/// It then answers the request as a whole, every resource UNKNOWN_SERVER_ERROR with that
+/// error's own message and no configs, and so does pg_kafka.
 pub fn handle_describe_configs(
     ctx: &HandlerContext,
     resources: Vec<(i8, String, Option<Vec<String>>)>,
@@ -121,9 +140,21 @@ pub fn handle_describe_configs(
             .filter(|(resource_type, _, _)| *resource_type == RESOURCE_TYPE_TOPIC)
             .map(|(_, name, _)| name.as_str()),
     );
-    let mut configs_of: HashMap<i32, std::result::Result<Vec<TopicConfigEntry>, (i16, String)>> =
-        HashMap::new();
+    // Every named topic's retention override in one statement, so the cost is one lookup
+    // however many topics the request names (each named topic costs O(1) after it).
+    let retention = match &topics {
+        Ok(found) if !found.is_empty() => {
+            let ids: Vec<i32> = found.values().map(|&(id, _)| id).collect();
+            ctx.store.get_topics_retention_ms(&ids).map_err(|e| {
+                warn_if_server_error("describe configs for", "the requested topics", &e);
+                (e.to_kafka_error_code(), e.to_string())
+            })
+        }
+        _ => Ok(HashMap::new()),
+    };
 
+    // Whether a resource's error message is longer than a protocol string.
+    let mut request_failed = false;
     for (resource_type, resource_name, requested_keys) in resources {
         let mut result = DescribeConfigsResult::default()
             .with_resource_type(resource_type)
@@ -139,24 +170,31 @@ pub fn handle_describe_configs(
         }
 
         // A storage failure is reported on this resource only (error_code + message);
-        // a handler `Err` would reach the client as an empty, error-free response.
+        // a handler `Err` would reach the client as an empty, error-free response. A topic
+        // deleted between the two lookups is unknown.
         let lookup = match &topics {
-            Ok(found) => match found.get(&resource_name) {
-                Some(&(topic_id, _)) => configs_of
-                    .entry(topic_id)
-                    .or_insert_with(|| {
-                        effective_topic_configs(ctx, topic_id, global_retention_hours).map_err(
-                            |e| {
-                                warn_if_server_error("describe configs for", &resource_name, &e);
-                                (e.to_kafka_error_code(), e.to_string())
-                            },
-                        )
-                    })
-                    .clone()
-                    .map(Some),
-                None => Ok(None),
+            Ok(found) => match (found.get(&resource_name), &retention) {
+                (Some((topic_id, _)), Ok(retention)) => {
+                    Ok(retention.get(topic_id).map(|&override_ms| {
+                        effective_topic_configs(override_ms, global_retention_hours)
+                    }))
+                }
+                (Some(_), Err(e)) => Err(e.clone()),
+                (None, _) => Ok(None),
             },
             Err(code) => Err((*code, format!("Failed to look up topic '{resource_name}'"))),
+        };
+        // A name of no topic: refused for the name first, as Kafka validates it before the
+        // lookup.
+        let lookup = match lookup {
+            Ok(None) => match invalid_topic_message(&resource_name) {
+                Some(message) => {
+                    request_failed |= !fits_protocol_string(&message);
+                    Err((ERROR_INVALID_TOPIC_EXCEPTION, message))
+                }
+                None => Ok(None),
+            },
+            other => other,
         };
         match lookup {
             Ok(Some(configs)) => {
@@ -180,44 +218,130 @@ pub fn handle_describe_configs(
                 result.error_code = ERROR_NONE;
             }
             Ok(None) => {
+                // Kafka 3.7 sets no message: the field's default, "".
                 result.error_code = ERROR_UNKNOWN_TOPIC_OR_PARTITION;
-                result.error_message = Some(StrBytes::from_string(format!(
-                    "Unknown topic '{resource_name}'"
-                )));
+                result.error_message = Some(StrBytes::default());
             }
             Err((error_code, message)) => {
                 result.error_code = error_code;
-                result.error_message = Some(StrBytes::from_string(message));
+                result.error_message = Some(bounded_message(message));
             }
         }
         results.push(result);
     }
 
+    if request_failed {
+        for result in &mut results {
+            result.error_code = ERROR_UNKNOWN_SERVER_ERROR;
+            result.error_message = Some(StrBytes::from_static_str(UNKNOWN_SERVER_ERROR_MESSAGE));
+            result.configs.clear();
+        }
+    }
+
     Ok(DescribeConfigsResponse::default().with_results(results))
 }
 
-/// Parse and validate a `retention.ms` SET value.
-fn parse_retention_ms(value: Option<&str>) -> std::result::Result<i64, &'static str> {
-    let raw = value.ok_or("retention.ms requires a value")?;
-    let ms: i64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| "retention.ms must be an integer")?;
+/// Kafka 3.7's topic config names (`TopicConfig`), sorted. A SET, APPEND or SUBTRACT of any
+/// other name is "Unknown topic config name"; pg_kafka enforces only `retention.ms` of these
+/// and refuses to alter the others.
+const KAFKA_TOPIC_CONFIGS: [&str; 31] = [
+    "cleanup.policy",
+    "compression.type",
+    "delete.retention.ms",
+    "file.delete.delay.ms",
+    "flush.messages",
+    "flush.ms",
+    "follower.replication.throttled.replicas",
+    "index.interval.bytes",
+    "leader.replication.throttled.replicas",
+    "local.retention.bytes",
+    "local.retention.ms",
+    "max.compaction.lag.ms",
+    "max.message.bytes",
+    "message.downconversion.enable",
+    "message.format.version",
+    "message.timestamp.after.max.ms",
+    "message.timestamp.before.max.ms",
+    "message.timestamp.difference.max.ms",
+    "message.timestamp.type",
+    "min.cleanable.dirty.ratio",
+    "min.compaction.lag.ms",
+    "min.insync.replicas",
+    "preallocate",
+    "remote.storage.enable",
+    "retention.bytes",
+    "retention.ms",
+    "segment.bytes",
+    "segment.index.bytes",
+    "segment.jitter.ms",
+    "segment.ms",
+    "unclean.leader.election.enable",
+];
+
+/// The topic configs of Kafka 3.7 whose type is LIST: the only ones an APPEND or SUBTRACT
+/// may name.
+const KAFKA_LIST_TOPIC_CONFIGS: [&str; 3] = [
+    "cleanup.policy",
+    "follower.replication.throttled.replicas",
+    "leader.replication.throttled.replicas",
+];
+
+/// The one topic config pg_kafka stores and enforces.
+const RETENTION_MS: &str = "retention.ms";
+
+/// Parse and validate a `retention.ms` SET value as Kafka 3.7 does (`ConfigDef.parseType`
+/// for a LONG, then the config's `atLeast(-1)` validator), with its messages: the value is
+/// trimmed as Java's `String.trim` trims it and read by `Long.parseLong` (an optional sign
+/// and digits).
+fn parse_retention_ms(raw: &str) -> std::result::Result<i64, String> {
+    let ms: i64 = raw.trim_matches(|c: char| c <= ' ').parse().map_err(|_| {
+        format!("Invalid value {raw} for configuration {RETENTION_MS}: Not a number of type LONG")
+    })?;
     if ms < -1 {
-        return Err("retention.ms must be >= -1");
+        return Err(format!(
+            "Invalid value {ms} for configuration {RETENTION_MS}: Value must be at least -1"
+        ));
     }
     Ok(ms)
+}
+
+/// Why IncrementalAlterConfigs does not act on a resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refusal {
+    /// The resource is answered with this error code and message.
+    Resource(i16, String),
+    /// Kafka 3.7 fails the request as a whole: every resource is answered
+    /// UNKNOWN_SERVER_ERROR with a null message and nothing is applied.
+    Request,
+}
+
+impl Refusal {
+    fn invalid_config(message: String) -> Self {
+        Self::Resource(ERROR_INVALID_CONFIG, message)
+    }
+
+    fn invalid_request(message: impl Into<String>) -> Self {
+        Self::Resource(ERROR_INVALID_REQUEST, message.into())
+    }
 }
 
 /// Handle IncrementalAlterConfigs (API 44).
 ///
 /// Supports SET/DELETE of `retention.ms` on TOPIC resources (persisted to
-/// `kafka.topics.retention_ms`, enforced by the retention sweep). Every other
-/// key or operation is rejected per-resource with INVALID_CONFIG — accepting a
-/// config we do not enforce would be a silent lie to admin tooling. All of a
-/// resource's alterations are validated before any is applied, so a resource
-/// is applied all-or-nothing; `validate_only` runs the same checks without
-/// applying.
+/// `kafka.topics.retention_ms`, enforced by the retention sweep). A SET, APPEND or SUBTRACT
+/// of any other config Kafka has is rejected per-resource with INVALID_CONFIG — accepting a
+/// config we do not enforce would be a silent lie to admin tooling; a DELETE of one is
+/// accepted, since it has no override to remove. Every resource is validated
+/// ([`plan_alterations`]) before any is applied, so a resource is applied all-or-nothing;
+/// `validate_only` runs the same checks without applying.
+///
+/// As Kafka 3.7 does, the request fails as a whole, every resource answered
+/// UNKNOWN_SERVER_ERROR with a null message, when a resource names an operation that is
+/// none of SET, DELETE, APPEND and SUBTRACT, or when a resource's error message would be
+/// longer than a protocol string (32,767 bytes; the messages quote the client's topic name,
+/// config names and values). Kafka cannot encode such a response at any version. Nothing of
+/// a failed request is applied (Kafka applies the resources it accepted and still reports
+/// them failed).
 pub fn handle_incremental_alter_configs(
     ctx: &HandlerContext,
     resources: crate::kafka::messages::AlterConfigsResources,
@@ -241,34 +365,67 @@ pub fn handle_incremental_alter_configs(
             .filter(|(resource_type, _, _)| *resource_type == RESOURCE_TYPE_TOPIC)
             .map(|(_, name, _)| name.as_str()),
     );
+    // Validate every resource before any is applied: a request that fails as a whole
+    // applies nothing.
+    let planned: Vec<std::result::Result<Option<PlannedChange>, Refusal>> = resources
+        .iter()
+        .map(|(resource_type, resource_name, configs)| {
+            if repeated.contains(&(*resource_type, resource_name.clone())) {
+                return Err(Refusal::invalid_request(
+                    "Each resource must appear at most once.",
+                ));
+            }
+            let resource = Resource {
+                kind: *resource_type,
+                name: resource_name,
+                topic: topics
+                    .as_ref()
+                    .map(|found| found.get(resource_name).map(|&(id, _)| id))
+                    .map_err(|&code| code),
+            };
+            plan_alterations(resource, configs)
+        })
+        .collect();
+    let request_failed = planned.iter().any(|plan| match plan {
+        Err(Refusal::Request) => true,
+        Err(Refusal::Resource(_, message)) => !fits_protocol_string(message),
+        Ok(_) => false,
+    });
+
     let responses = resources
         .into_iter()
-        .map(|(resource_type, resource_name, configs)| {
+        .zip(planned)
+        .map(|((resource_type, resource_name, _), plan)| {
             let mut resp = AlterConfigsResourceResponse::default()
                 .with_resource_type(resource_type)
                 .with_resource_name(StrBytes::from_string(resource_name.clone()));
-            let resource = Resource {
-                kind: resource_type,
-                name: &resource_name,
-                topic: topics
-                    .as_ref()
-                    .map(|found| found.get(&resource_name).map(|&(id, _)| id))
-                    .map_err(|&code| code),
-            };
-            let outcome = if repeated.contains(&(resource_type, resource_name.clone())) {
-                Err((
-                    ERROR_INVALID_REQUEST,
-                    "Each resource must appear at most once.".to_string(),
-                ))
-            } else {
-                alter_topic_configs(ctx, resource, &configs, validate_only)
-            };
+            if request_failed {
+                resp.error_code = ERROR_UNKNOWN_SERVER_ERROR;
+                resp.error_message = None;
+                return resp;
+            }
+            let outcome = plan.and_then(|change| match (validate_only, change) {
+                (false, Some(change)) => ctx
+                    .store
+                    .set_topic_retention_ms(change.topic_id, change.retention_ms)
+                    .map_err(|e| {
+                        warn_if_server_error("alter configs for", &resource_name, &e);
+                        Refusal::Resource(e.to_kafka_error_code(), e.to_string())
+                    }),
+                _ => Ok(()),
+            });
             match outcome {
-                Ok(()) => resp.error_code = ERROR_NONE,
-                Err((error_code, message)) => {
-                    resp.error_code = error_code;
-                    resp.error_message = Some(StrBytes::from_string(message));
+                Ok(()) => {
+                    // Kafka 3.7 sends a null message (the generated default is "").
+                    resp.error_code = ERROR_NONE;
+                    resp.error_message = None;
                 }
+                Err(Refusal::Resource(error_code, message)) => {
+                    resp.error_code = error_code;
+                    resp.error_message = Some(bounded_message(message));
+                }
+                // Unreachable: a request failure was answered above.
+                Err(Refusal::Request) => resp.error_code = ERROR_UNKNOWN_SERVER_ERROR,
             }
             resp
         })
@@ -277,48 +434,142 @@ pub fn handle_incremental_alter_configs(
     Ok(IncrementalAlterConfigsResponse::default().with_responses(responses))
 }
 
-/// Validate one resource's alterations and, unless `validate_only`, apply them: the
-/// resource's error code and message if it is refused.
-fn alter_topic_configs(
-    ctx: &HandlerContext,
+/// What an accepted resource changes: its topic's `retention.ms` override (`None` removes
+/// it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedChange {
+    topic_id: i32,
+    retention_ms: Option<i64>,
+}
+
+/// Validate one resource's alterations, without applying them: the change to apply (`None`
+/// when the resource is accepted and changes nothing), or why it is refused.
+///
+/// The checks run in the order Kafka 3.7 runs them in KRaft mode (checked against a 3.7.0
+/// broker; `ConfigAdminManager.preprocess`, then the controller's
+/// `ConfigurationControlManager.incrementalAlterConfigResource` and
+/// `ControllerConfigurationValidator`), with its messages:
+///
+/// 1. a key named twice, then a SET, APPEND or SUBTRACT without a value: INVALID_REQUEST
+///    ([`malformed_alterations`]);
+/// 2. a resource that is not a TOPIC: INVALID_REQUEST (pg_kafka has no other config store);
+/// 3. an operation that is none of the four: the whole request fails ([`Refusal::Request`]);
+/// 4. an APPEND or SUBTRACT to a key that is not a LIST config: INVALID_CONFIG;
+/// 5. the topic name: the empty name INVALID_REQUEST "Default topic resources are not
+///    allowed.", a name `Topic.validate` refuses INVALID_TOPIC_EXCEPTION. A topic stored
+///    under such a name (created before the name rules were enforced) can still be altered;
+/// 6. a SET, APPEND or SUBTRACT of a name that is not a topic config (the first in sort
+///    order, as the broker reported it), then a `retention.ms` value that is not a number
+///    of at least -1: INVALID_CONFIG;
+/// 7. a topic that does not exist: UNKNOWN_TOPIC_OR_PARTITION;
+/// 8. pg_kafka's own refusal: a SET, APPEND or SUBTRACT of a config Kafka has and pg_kafka
+///    does not enforce, INVALID_CONFIG (Kafka validates the value and stores it).
+///
+/// A DELETE of any key but `retention.ms` changes nothing and is accepted, as Kafka accepts
+/// the DELETE of a key that has no override.
+fn plan_alterations(
     resource: Resource<'_>,
     configs: &[(String, i8, Option<String>)],
-    validate_only: bool,
-) -> std::result::Result<(), (i16, String)> {
-    let Resource {
-        kind: resource_type,
-        name: resource_name,
-        topic,
-    } = resource;
-    if resource_type != RESOURCE_TYPE_TOPIC {
-        return Err((
-            ERROR_INVALID_REQUEST,
-            "pg_kafka only supports TOPIC resources".to_string(),
+) -> std::result::Result<Option<PlannedChange>, Refusal> {
+    let Resource { kind, name, topic } = resource;
+    if let Some(message) = malformed_alterations(configs) {
+        return Err(Refusal::invalid_request(message));
+    }
+    if kind != RESOURCE_TYPE_TOPIC {
+        return Err(Refusal::invalid_request(
+            "pg_kafka only supports TOPIC resources",
         ));
     }
-    let storage_error = |e: KafkaError| {
-        warn_if_server_error("alter configs for", resource_name, &e);
-        (e.to_kafka_error_code(), e.to_string())
-    };
+    if configs
+        .iter()
+        .any(|(_, op, _)| !(OP_SET..=OP_SUBTRACT).contains(op))
+    {
+        return Err(Refusal::Request);
+    }
+    if let Some((key, op, _)) = configs.iter().find(|(key, op, _)| {
+        matches!(*op, OP_APPEND | OP_SUBTRACT) && !KAFKA_LIST_TOPIC_CONFIGS.contains(&key.as_str())
+    }) {
+        let op = if *op == OP_APPEND {
+            "APPEND"
+        } else {
+            "SUBTRACT"
+        };
+        return Err(Refusal::invalid_config(format!(
+            "Can't {op} to key {key} because its type is not LIST."
+        )));
+    }
+    if matches!(topic, Ok(None)) {
+        if name.is_empty() {
+            return Err(Refusal::invalid_request(
+                "Default topic resources are not allowed.",
+            ));
+        }
+        if let Some(message) = invalid_topic_message(name) {
+            return Err(Refusal::Resource(ERROR_INVALID_TOPIC_EXCEPTION, message));
+        }
+    }
+    // A DELETE takes the key out of the configs Kafka validates, whatever its name.
+    let altered = || configs.iter().filter(|(_, op, _)| *op != OP_DELETE);
+    if let Some(unknown) = altered()
+        .map(|(key, _, _)| key.as_str())
+        .filter(|key| !KAFKA_TOPIC_CONFIGS.contains(key))
+        .min()
+    {
+        return Err(Refusal::invalid_config(format!(
+            "Unknown topic config name: {unknown}"
+        )));
+    }
+    // A resource names each key at most once, so it has at most one `retention.ms` change.
+    let mut retention_ms = None;
+    for (key, op, value) in configs {
+        if key != RETENTION_MS {
+            continue;
+        }
+        retention_ms = Some(match (*op, value) {
+            (OP_SET, Some(value)) => {
+                Some(parse_retention_ms(value).map_err(Refusal::invalid_config)?)
+            }
+            _ => None,
+        });
+    }
     let topic_id = topic
-        .map_err(|code| (code, format!("Failed to look up topic '{resource_name}'")))?
+        .map_err(|code| Refusal::Resource(code, "Failed to look up the topic".to_string()))?
         .ok_or_else(|| {
-            (
+            Refusal::Resource(
                 ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-                format!("Unknown topic '{resource_name}'"),
+                format!("The topic '{name}' does not exist."),
             )
         })?;
-    let planned = plan_retention_change(configs).map_err(|msg| (ERROR_INVALID_CONFIG, msg))?;
-    if let (false, Some(change)) = (validate_only, planned) {
-        let retention_ms = match change {
-            RetentionChange::Set(ms) => Some(ms),
-            RetentionChange::Delete => None,
-        };
-        ctx.store
-            .set_topic_retention_ms(topic_id, retention_ms)
-            .map_err(storage_error)?;
+    if let Some((key, _, _)) = altered().find(|(key, _, _)| key != RETENTION_MS) {
+        return Err(Refusal::invalid_config(format!(
+            "Unsupported config '{key}' (pg_kafka honors: {RETENTION_MS})"
+        )));
     }
-    Ok(())
+    Ok(retention_ms.map(|retention_ms| PlannedChange {
+        topic_id,
+        retention_ms,
+    }))
+}
+
+/// Why a resource's alterations are a malformed request, if they are. Kafka 3.7
+/// (`ConfigAdminManager.preprocess`) refuses, before it looks at the resource type or the
+/// topic and before it validates any config, a resource that names one key twice and then
+/// a SET, APPEND or SUBTRACT without a value, whatever the key, each INVALID_REQUEST.
+fn malformed_alterations(configs: &[(String, i8, Option<String>)]) -> Option<String> {
+    let mut names = HashSet::with_capacity(configs.len());
+    if !configs
+        .iter()
+        .all(|(name, _, _)| names.insert(name.as_str()))
+    {
+        return Some("Error due to duplicate config keys".to_string());
+    }
+    let null_updates: Vec<&str> = configs
+        .iter()
+        .filter(|(_, op, value)| *op != OP_DELETE && value.is_none())
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    (!null_updates.is_empty())
+        .then(|| format!("Null value not supported for : {}", null_updates.join(", ")))
 }
 
 /// An IncrementalAlterConfigs resource: its type, its name and, for a topic, the topic's
@@ -330,47 +581,22 @@ struct Resource<'a> {
     topic: std::result::Result<Option<i32>, i16>,
 }
 
-/// A topic's `retention.ms` alteration.
-#[derive(Clone, Copy)]
-enum RetentionChange {
-    Set(i64),
-    Delete,
-}
-
-/// Validate a resource's alterations before any is applied (all-or-nothing per resource):
-/// the `retention.ms` change (`None` for no change), or why they are refused. Every supported alteration targets the same column, so applying them in
-/// order is the same as applying the last one, and the resource is applied with one write.
-fn plan_retention_change(
-    configs: &[(String, i8, Option<String>)],
-) -> std::result::Result<Option<RetentionChange>, String> {
-    let mut planned = None;
-    for (name, op, value) in configs {
-        if name != "retention.ms" {
-            return Err(format!(
-                "Unsupported config '{name}' (pg_kafka honors: retention.ms)"
-            ));
-        }
-        planned = match *op {
-            OP_SET => Some(RetentionChange::Set(
-                parse_retention_ms(value.as_deref()).map_err(str::to_string)?,
-            )),
-            OP_DELETE => Some(RetentionChange::Delete),
-            _ => return Err("Unsupported operation (only SET and DELETE)".to_string()),
-        };
-    }
-    Ok(planned)
-}
+/// The partitions whose durable log start a DeleteRecords moved, by topic name and partition:
+/// the long polls to wake ([`handle_delete_records`]).
+pub type LogStartsMoved = Vec<(String, i32)>;
 
 /// Handle DeleteRecords (API 21).
 ///
 /// Per partition: `offset == -1` truncates to the high watermark; an offset
 /// past the high watermark is OFFSET_OUT_OF_RANGE; otherwise rows below the
 /// offset are deleted and the new low watermark reported. Unknown topics get
-/// per-partition UNKNOWN_TOPIC_OR_PARTITION.
+/// per-partition UNKNOWN_TOPIC_OR_PARTITION. Also returns the partitions whose log start
+/// moved, at most one entry per distinct partition of the request: one whose start stayed
+/// (an offset at or below it) changes nothing a Fetch reads, so its long polls are not woken.
 pub fn handle_delete_records(
     ctx: &HandlerContext,
     topics: Vec<(String, Vec<(i32, i64)>)>,
-) -> Result<DeleteRecordsResponse> {
+) -> Result<(DeleteRecordsResponse, LogStartsMoved)> {
     // Kafka 3.7 collects the partitions into a map: a repeated partition is truncated
     // once, to its last entry's offset, and answered once.
     let topics = merge_by_partition(topics, |&(partition, _)| partition);
@@ -378,6 +604,7 @@ pub fn handle_delete_records(
     // every requested partition of the topic (`Err` holds the error code).
     let found = resolve_topics(ctx.store, topics.iter().map(|(name, _)| name.as_str()));
     let mut topic_results = Vec::with_capacity(topics.len());
+    let mut moved = LogStartsMoved::new();
 
     for (topic_name, partitions) in topics {
         let resolved: std::result::Result<(i32, i32), i16> = match &found {
@@ -402,8 +629,11 @@ pub fn handle_delete_records(
                         partition_id,
                         requested_offset,
                     ) {
-                        Ok(low_watermark) => {
-                            pr.low_watermark = low_watermark;
+                        Ok(deleted) => {
+                            pr.low_watermark = deleted.low_watermark;
+                            if deleted.log_start_moved {
+                                moved.push((topic_name.clone(), partition_id));
+                            }
                             ERROR_NONE
                         }
                         Err(code) => code,
@@ -421,7 +651,10 @@ pub fn handle_delete_records(
         );
     }
 
-    Ok(DeleteRecordsResponse::default().with_topics(topic_results))
+    Ok((
+        DeleteRecordsResponse::default().with_topics(topic_results),
+        moved,
+    ))
 }
 
 /// DeleteRecords for one partition of a resolved topic: the new low watermark, or
@@ -432,7 +665,7 @@ fn delete_partition_records(
     partition_count: i32,
     partition_id: i32,
     requested_offset: i64,
-) -> std::result::Result<i64, i16> {
+) -> std::result::Result<DeletedRecords, i16> {
     if partition_id < 0 || partition_id >= partition_count {
         return Err(ERROR_UNKNOWN_TOPIC_OR_PARTITION);
     }

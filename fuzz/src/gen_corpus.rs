@@ -241,6 +241,10 @@ fn main() {
     ] {
         write(&root.join("record_batch"), name, &batch(c, 4));
     }
-    write(&root.join("record_batch"), "varint-shift", &shifted_varint_batch(4, 64));
+    write(
+        &root.join("record_batch"),
+        "varint-shift",
+        &shifted_varint_batch(4, 64),
+    );
     println!("wrote {} request seeds", frames.len());
 }

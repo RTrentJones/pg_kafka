@@ -46,6 +46,8 @@ pub struct FakeMetrics {
     pub messages_failed: i64,
     pub messages_skipped: i64,
     pub last_forwarded_offset: Option<i64>,
+    /// Microseconds since the Unix epoch.
+    pub last_forwarded_at: Option<i64>,
 }
 
 #[derive(Default)]
@@ -66,12 +68,8 @@ pub struct State {
     pub metrics: HashMap<(i32, i32), FakeMetrics>,
     /// `None` makes `load_topic_configs` fail.
     pub configs: Option<Vec<TopicShadowConfig>>,
-    /// Make `pending_txn_records` fail (None).
-    pub fail_pending_txn_lookup: bool,
-    /// `(producer_id, producer_epoch)` of the Ongoing transactions.
-    pub ongoing_txns: std::collections::HashSet<(i64, i16)>,
-    /// Make `ongoing_transactions` fail (None).
-    pub fail_ongoing_lookup: bool,
+    /// Make `enqueue_pending_txn_records` fail (`Err`).
+    pub fail_txn_enqueue: bool,
     /// Make `apply_delivered` fail (`Err`).
     pub fail_apply_delivered: bool,
     /// Make `apply_delivered` raise (panic, as a Postgres ERROR unwinds).
@@ -81,10 +79,45 @@ pub struct State {
     /// The cap of every claim that ran the full dead-flag sync, in order. (The fake
     /// does not model the `dead` column: its claim filters on `retry_count`.)
     pub dead_flag_syncs: Vec<i64>,
+    /// Outbox rows another transaction holds (`kafka.replay_shadow_messages` open):
+    /// the claim and the acks skip them, as `FOR UPDATE SKIP LOCKED` does.
+    pub held: std::collections::HashSet<RowKey>,
+    /// `kafka.shadow_metrics` rows another transaction holds: `add_metrics` and
+    /// `delete_orphan_metrics` skip them.
+    pub held_metrics: std::collections::HashSet<(i32, i32)>,
+    /// `kafka.shadow_metrics` rows another transaction inserted and has not committed:
+    /// invisible to `add_metrics` (it reports them missing), and `insert_metrics` fails
+    /// on one (its wait for that transaction runs out).
+    pub uncommitted_metrics: std::collections::HashSet<(i32, i32)>,
+    /// Another session holds a lock on `kafka.shadow_metrics` itself: every metrics
+    /// statement fails (its lock wait runs out).
+    pub metrics_table_locked: bool,
+    /// How many times each metrics statement ran (`add`, `insert`, `delete`).
+    pub metrics_calls: (usize, usize, usize),
     /// What `current_transaction_id` returns.
     pub current_xid: u32,
     /// Xids `transaction_committed` reports as committed.
     pub committed_xids: std::collections::HashSet<u32>,
+}
+
+/// The error of a statement whose lock wait ran out.
+fn lock_not_available() -> KafkaError {
+    KafkaError::Internal("canceling statement due to lock timeout".to_string())
+}
+
+/// Add `d` to a metrics row, as the metrics statements do.
+fn apply_delta(m: &mut FakeMetrics, d: &MetricsDelta) {
+    m.messages_forwarded += d.forwarded;
+    m.messages_skipped += d.skipped;
+    m.messages_failed += d.failed;
+    if d.last_forwarded_offset >= 0 {
+        m.last_forwarded_offset = Some(
+            m.last_forwarded_offset
+                .unwrap_or(i64::MIN)
+                .max(d.last_forwarded_offset),
+        );
+    }
+    m.last_forwarded_at = m.last_forwarded_at.max(d.last_forwarded_at);
 }
 
 /// A claimable outbox row: pending, under the retry cap, its message still present.
@@ -306,47 +339,113 @@ impl ShadowDb for InMemoryShadowDb {
         Ok(())
     }
 
-    fn record_skipped(&self, topic_id: i32, partition_id: i32, n: i64) -> Result<()> {
-        self.state()
-            .metrics
-            .entry((topic_id, partition_id))
-            .or_default()
-            .messages_skipped += n;
-        Ok(())
+    fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<MetricsAdded> {
+        let mut s = self.state();
+        s.metrics_calls.0 += 1;
+        if s.metrics_table_locked {
+            return Err(lock_not_available());
+        }
+        let mut added = MetricsAdded::default();
+        for (partition, d) in deltas {
+            if s.held_metrics.contains(partition) {
+                continue;
+            }
+            let Some(m) = s.metrics.get_mut(partition) else {
+                added.missing.push(*partition);
+                continue;
+            };
+            apply_delta(m, d);
+            added.written.push(*partition);
+        }
+        Ok(added)
     }
 
-    fn pending_txn_records(
+    fn insert_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
+        let mut s = self.state();
+        s.metrics_calls.1 += 1;
+        if s.metrics_table_locked
+            || deltas
+                .iter()
+                .any(|(partition, _)| s.uncommitted_metrics.contains(partition))
+        {
+            return Err(lock_not_available());
+        }
+        let mut settled = Vec::new();
+        for (partition, d) in deltas {
+            if !s.topics.contains_key(&partition.0) {
+                // The topic was deleted: nothing is inserted, the counts are dropped.
+                settled.push(*partition);
+            } else if !s.metrics.contains_key(partition) {
+                apply_delta(s.metrics.entry(*partition).or_default(), d);
+                settled.push(*partition);
+            }
+        }
+        Ok(settled)
+    }
+
+    fn delete_orphan_metrics(&self) -> Result<OrphansDeleted> {
+        let mut s = self.state();
+        s.metrics_calls.2 += 1;
+        if s.metrics_table_locked {
+            return Err(lock_not_available());
+        }
+        let batch = usize::try_from(ORPHAN_METRICS_BATCH).unwrap_or(usize::MAX);
+        let orphans: Vec<(i32, i32)> = s
+            .metrics
+            .keys()
+            .filter(|(t, _)| !s.topics.contains_key(t))
+            .copied()
+            .collect();
+        let victims: Vec<(i32, i32)> = orphans
+            .iter()
+            .filter(|k| !s.held_metrics.contains(k))
+            .take(batch)
+            .copied()
+            .collect();
+        for key in &victims {
+            s.metrics.remove(key);
+        }
+        Ok(OrphansDeleted {
+            found: orphans.len().min(batch + 1) as u64,
+            deleted: victims.len() as u64,
+        })
+    }
+
+    fn enqueue_pending_txn_records(
         &self,
         producer_id: i64,
         producer_epoch: i16,
-    ) -> Option<Vec<PendingForwardRecord>> {
-        let s = self.state();
-        if s.fail_pending_txn_lookup {
-            return None;
+        forward_all: &[i32],
+        sampled: &[(i32, u8)],
+    ) -> Result<HashMap<(i32, i32), u64>> {
+        use crate::kafka::shadow::routing::{make_forward_decision, ForwardDecision};
+        let mut s = self.state();
+        if s.fail_txn_enqueue {
+            return Err(KafkaError::Internal("txn enqueue failed".to_string()));
         }
-        Some(
-            s.messages
-                .iter()
-                .filter(|(_, m)| m.txn == Some((producer_id, producer_epoch)) && m.txn_pending)
-                .map(|(&row, m)| PendingForwardRecord {
-                    row,
-                    key: m.key.clone(),
-                })
-                .collect(),
-        )
-    }
-
-    fn ongoing_transactions(&self, keys: &[(i64, i16)]) -> Option<Vec<(i64, i16)>> {
-        let s = self.state();
-        if s.fail_ongoing_lookup {
-            return None;
+        let pending: Vec<(RowKey, Option<Vec<u8>>)> = s
+            .messages
+            .iter()
+            .filter(|(_, m)| m.txn == Some((producer_id, producer_epoch)) && m.txn_pending)
+            .map(|(&row, m)| (row, m.key.clone()))
+            .collect();
+        let mut skipped: HashMap<(i32, i32), u64> = HashMap::new();
+        for (row, key) in pending {
+            let forward = if forward_all.contains(&row.topic_id) {
+                true
+            } else if let Some(&(_, pct)) = sampled.iter().find(|(t, _)| *t == row.topic_id) {
+                make_forward_decision(key.as_deref(), row.local_offset, pct)
+                    == ForwardDecision::Forward
+            } else {
+                continue;
+            };
+            if forward {
+                s.tracking.entry(row).or_default();
+            } else {
+                *skipped.entry(row.partition()).or_default() += 1;
+            }
         }
-        Some(
-            keys.iter()
-                .copied()
-                .filter(|k| s.ongoing_txns.contains(k))
-                .collect(),
-        )
+        Ok(skipped)
     }
 
     fn claim_due_outbox_rows(&self, claim: &OutboxClaim) -> Result<ClaimedRows> {
@@ -358,10 +457,33 @@ impl ShadowDb for InMemoryShadowDb {
         let mut out = ClaimedRows::default();
         if claim.sync_dead_flags {
             s.dead_flag_syncs.push(claim.max_retries);
-            out.dead_flags_synced = true;
+            // A sync that skipped a held pending row is not done (the fake does not
+            // model `dead`, so any held pending row counts).
+            out.dead_flags_synced = !s.held.iter().any(|k| {
+                s.tracking
+                    .get(k)
+                    .is_some_and(|r| r.external_offset.is_none())
+            });
         }
         let candidates = s.claim_candidates(claim, now);
         let (due, share) = due_rows(&candidates, claim.batch_limit);
+        // Each partition is cut at its first held due row.
+        let mut first_held: HashMap<(i32, i32), i64> = HashMap::new();
+        for &(key, _) in &due {
+            if s.held.contains(&key) {
+                first_held
+                    .entry(key.partition())
+                    .or_insert(key.local_offset);
+            }
+        }
+        let due: Vec<(RowKey, bool)> = due
+            .into_iter()
+            .filter(|(key, _)| {
+                first_held
+                    .get(&key.partition())
+                    .is_none_or(|&h| key.local_offset < h)
+            })
+            .collect();
         for (key, restart) in due {
             s.open_attempt(key, now);
             // The JOIN with kafka.topics drops a row whose topic is gone.
@@ -373,7 +495,7 @@ impl ShadowDb for InMemoryShadowDb {
         Ok(out)
     }
 
-    fn apply_delivered(&self, rows: &[(RowKey, i64)], metrics: bool) -> Result<usize> {
+    fn apply_delivered(&self, rows: &[(RowKey, i64)]) -> Result<AcksApplied> {
         let mut s = self.state();
         if s.fail_apply_delivered {
             return Err(KafkaError::Internal("apply_delivered failed".to_string()));
@@ -383,46 +505,47 @@ impl ShadowDb for InMemoryShadowDb {
             panic!("ERROR: apply_delivered raised");
         }
         let now = s.now_ms;
-        let mut n = 0;
+        let mut done = Vec::new();
+        let mut held = Vec::new();
         for &(key, external_offset) in rows {
+            let is_held = s.held.contains(&key);
             let Some(row) = s.tracking.get_mut(&key) else {
                 continue;
             };
             if row.external_offset.is_some() {
                 continue;
             }
+            if is_held {
+                held.push(key);
+                continue;
+            }
             row.external_offset = Some(external_offset);
             row.forwarded_at = Some(now);
             row.error_message = None;
             row.attempt_open = false;
-            n += 1;
-            if metrics {
-                let m = s.metrics.entry(key.partition()).or_default();
-                m.messages_forwarded += 1;
-                m.last_forwarded_offset = Some(
-                    m.last_forwarded_offset
-                        .unwrap_or(i64::MIN)
-                        .max(key.local_offset),
-                );
-            }
+            done.push(key);
         }
-        Ok(n)
+        Ok(AcksApplied {
+            transitioned: done.len(),
+            rows: done,
+            held,
+        })
     }
 
-    fn apply_failed(
-        &self,
-        rows: &[(RowKey, String)],
-        max_retries: i64,
-        metrics: bool,
-    ) -> Result<FailedApplied> {
+    fn apply_failed(&self, rows: &[(RowKey, String)], max_retries: i64) -> Result<FailedApplied> {
         let mut s = self.state();
         let now = s.now_ms;
         let mut out = FailedApplied::default();
         for (key, error) in rows {
+            let is_held = s.held.contains(key);
             let Some(row) = s.tracking.get_mut(key) else {
                 continue;
             };
             if row.external_offset.is_some() {
+                continue;
+            }
+            if is_held {
+                out.held.push(*key);
                 continue;
             }
             row.retry_count += 1;
@@ -430,29 +553,31 @@ impl ShadowDb for InMemoryShadowDb {
             row.forwarded_at = Some(now);
             row.attempt_open = false;
             out.transitioned += 1;
+            out.rows.push(*key);
             if row.retry_count >= max_retries {
                 out.dead_lettered.push((*key, error.clone()));
-            }
-            if metrics {
-                s.metrics
-                    .entry(key.partition())
-                    .or_default()
-                    .messages_failed += 1;
             }
         }
         Ok(out)
     }
 
-    fn apply_not_attempted(&self, rows: &[RowKey]) -> Result<()> {
+    fn apply_not_attempted(&self, rows: &[RowKey]) -> Result<AcksApplied> {
         let mut s = self.state();
+        let mut out = AcksApplied::default();
         for key in rows {
+            let is_held = s.held.contains(key);
             if let Some(row) = s.tracking.get_mut(key) {
                 if row.external_offset.is_none() {
-                    row.attempt_open = false;
+                    if is_held {
+                        out.held.push(*key);
+                    } else {
+                        row.attempt_open = false;
+                        out.transitioned += 1;
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     fn load_topic_configs(&self) -> Option<Vec<TopicShadowConfig>> {

@@ -1,7 +1,7 @@
 # cargo-deny configuration for the kafka_test E2E crate (DR-16).
 # Mirrors the root deny.toml minus the pg16 feature graph (this crate has no
-# pg features) and the kafka-protocol git-source allowance (kafka_test uses
-# the crates.io release, not the patched fork).
+# pg features). Like the root crate it uses the vendored kafka-protocol
+# (../vendor/kafka-protocol), a path dependency, so no git source is allowed.
 
 [advisories]
 version = 2
@@ -42,8 +42,5 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# The ONLY permitted git dependency: the same patched kafka-protocol fork the root crate uses
-# (see ../Cargo.toml [patch.crates-io] and ../deny.toml).
-allow-git = [
-    "https://github.com/RTrentJones/kafka-protocol-rs",
-]
+# No git dependency is permitted (see ../Cargo.toml [patch.crates-io] and ../deny.toml).
+allow-git = []

@@ -52,6 +52,12 @@ jobs:
         if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-fuzz
 
+      # cargo fuzz has no --locked: a lockfile behind the manifests would be rewritten and
+      # the run would fuzz dependencies nobody reviewed. Fail instead.
+      - name: Check fuzz/Cargo.lock is up-to-date
+        working-directory: fuzz
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       - name: Fuzz ${{ matrix.target }}
         working-directory: fuzz
         env:

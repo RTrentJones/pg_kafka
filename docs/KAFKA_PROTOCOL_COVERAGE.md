@@ -20,13 +20,13 @@
 
 ## Implemented APIs (<!--gen:api-count-->28<!--/gen--> total)
 
-Version ranges below are the ones advertised in the ApiVersions response and enforced on inbound requests (each API's `MIN_VERSION`/`MAX_VERSION` in `src/kafka/api/`). A request above its range is answered with UNSUPPORTED_VERSION in the requested version (echoing the requested topics/partitions/groups where the response has no top-level error code); a request below it closes the connection, as Kafka does (the minimums are the lowest versions the kafka-protocol crate can decode and encode). A body that does not decode gets INVALID_REQUEST; see PROTOCOL_DEVIATIONS.md, "Error responses". ApiVersions outside v0-v3 is answered in the v0 format with UNSUPPORTED_VERSION and the full key list (KIP-511).
+Version ranges below are the ones advertised in the ApiVersions response and enforced on inbound requests (each API's `MIN_VERSION`/`MAX_VERSION` in `src/kafka/api/`). A request above its range is answered with UNSUPPORTED_VERSION in the requested version (echoing the requested topics/partitions/groups where the response has no top-level error code); a request below it closes the connection, as Kafka does (the minimums are the lowest versions the kafka-protocol crate can decode and encode). A body that does not decode gets INVALID_REQUEST; see PROTOCOL_DEVIATIONS.md, "Error responses". ApiVersions above v3 is answered in the v0 format with UNSUPPORTED_VERSION and ApiVersions' own range only, and ApiVersions v3 with a malformed client software name or version with INVALID_REQUEST and no API listed, both as Kafka 3.7 does (KIP-511).
 
 ### 1. Core Metadata (2 APIs) ✅ 100% Coverage
 | API | Key | Versions | Status | Notes |
 |-----|-----|----------|--------|-------|
 | ApiVersions | 18 | <!--gen:api-vversions:ApiVersions-->v0-v3<!--/gen--> | ✅ Complete | Returns supported API versions |
-| Metadata | 3 | <!--gen:api-vversions:Metadata-->v0-v10<!--/gen--> | ✅ Complete | Topic and broker discovery; v4+ `allow_auto_topic_creation=false` is honored; v10 `topic_id` is left as the zero UUID |
+| Metadata | 3 | <!--gen:api-vversions:Metadata-->v0-v10<!--/gen--> | ✅ Complete | Topic and broker discovery; v4+ `allow_auto_topic_creation=false` is honored; v8+ authorized operations are reported when asked for (all of them: there are no ACLs); v10 `topic_id` is left as the zero UUID |
 
 ### 2. Producer (2 APIs) ✅ 100% Coverage
 | API | Key | Versions | Status | Notes |
@@ -55,6 +55,7 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 **Implementation Notes:**
 - ✅ ListOffsets supports special timestamps (-2 = earliest, -1 = latest: the LSO for read_committed, -3 = max timestamp, KIP-734) and arbitrary timestamp lookup (earliest offset whose record timestamp ≥ target), bounded by the readable end like Kafka; an unknown partition is UNKNOWN_TOPIC_OR_PARTITION
 - ✅ OffsetFetch v7 `require_stable` (KIP-447): UNSTABLE_OFFSET_COMMIT for partitions with a pending transactional offset commit
+- ✅ A Fetch from before the log start or past the high watermark answers OFFSET_OUT_OF_RANGE with Kafka 3.7's partition entry (high watermark, last stable offset and log start offset -1, null aborted transactions, an empty records field, never a null one), so the consumer applies `auto.offset.reset`
 - ✅ Fetch returns records grouped into one RecordBatch per run of a producer's consecutive offsets, and a control batch over offsets a consumer cannot see (aborted, cleaned up) so its position reaches the end (see PROTOCOL_DEVIATIONS.md §7)
 - ✅ OffsetFetch limited to <!--gen:api-vversions:OffsetFetch-->v1-v7<!--/gen--> (v8+ requires different response format)
 - ✅ All consumer data access APIs fully functional
@@ -68,7 +69,7 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 | Heartbeat | 12 | <!--gen:api-vversions:Heartbeat-->v0-v4<!--/gen--> | ✅ Complete | Maintain membership, returns REBALANCE_IN_PROGRESS |
 | LeaveGroup | 13 | <!--gen:api-vversions:LeaveGroup-->v0-v4<!--/gen--> | ✅ Complete | Graceful departure, triggers rebalance |
 | SyncGroup | 14 | <!--gen:api-vversions:SyncGroup-->v0-v4<!--/gen--> | ✅ Complete | Partition assignment sync |
-| DescribeGroups | 15 | <!--gen:api-vversions:DescribeGroups-->v0-v5<!--/gen--> | ✅ Complete | Get consumer group state and members |
+| DescribeGroups | 15 | <!--gen:api-vversions:DescribeGroups-->v0-v5<!--/gen--> | ✅ Complete | Get consumer group state and members; v3+ authorized operations when asked for |
 | ListGroups | 16 | <!--gen:api-vversions:ListGroups-->v0-v4<!--/gen--> | ✅ Complete | List all consumer groups |
 
 **Implementation Notes (Phase 5 Complete)**:
@@ -91,7 +92,7 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 - ✅ CreateTopics respects the partition count parameter (`num_partitions = -1` uses `pg_kafka.default_partitions`; `0` or other values below 1 return INVALID_PARTITIONS); per-topic `configs`, replica assignments, and `replication_factor` are ignored (the response always reports replication factor 1)
 - ✅ CreateTopics validates topic names (Kafka rules: length ≤ 249, `[a-zA-Z0-9._-]`, not `.`/`..`) and honors `validate_only`
 - ✅ DeleteTopics cascades to messages and consumer offsets
-- ✅ CreatePartitions adds partitions to existing topics (decreases rejected with INVALID_PARTITIONS)
+- ✅ CreatePartitions adds partitions to existing topics (a count that is not an increase is rejected with INVALID_PARTITIONS and Kafka's message; an unknown topic is UNKNOWN_TOPIC_OR_PARTITION with a null message)
 - ✅ DeleteGroups validates group is empty before deletion (NON_EMPTY_GROUP)
 
 ### 6. Transaction APIs (4 APIs) ✅ 100% Coverage
@@ -123,8 +124,8 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 | DeleteRecords | 21 | <!--gen:api-vversions:DeleteRecords-->v0-v2<!--/gen--> | ✅ Complete | Truncate a partition below an offset |
 
 **Implementation Notes:**
-- ✅ DescribeConfigs reports `retention.ms` with its real value and source (DYNAMIC_TOPIC when a per-topic override is set, otherwise DEFAULT derived from `pg_kafka.message_retention_hours`, `-1` = infinite); non-topic resources get INVALID_REQUEST and unknown topics UNKNOWN_TOPIC_OR_PARTITION. Min version is v1 because the kafka-protocol crate implements v1-v4 only
-- ✅ IncrementalAlterConfigs persists `retention.ms` to `kafka.topics.retention_ms`, which the retention sweep enforces; any other key or operation (APPEND/SUBTRACT) is rejected with INVALID_CONFIG, all-or-nothing per resource; `validate_only` runs the checks without applying
+- ✅ DescribeConfigs reports `retention.ms` with its real value and source (DYNAMIC_TOPIC when a per-topic override is set, otherwise DEFAULT derived from `pg_kafka.message_retention_hours`, `-1` = infinite); non-topic resources get INVALID_REQUEST, a topic name Kafka does not accept INVALID_TOPIC_EXCEPTION with `Topic.validate`'s message, and a valid name of no topic UNKNOWN_TOPIC_OR_PARTITION; a name so long that the message would not fit a protocol string (32,687 bytes or more) fails the whole request with UNKNOWN_SERVER_ERROR, as in Kafka 3.7. Min version is v1 because the kafka-protocol crate implements v1-v4 only
+- ✅ IncrementalAlterConfigs persists `retention.ms` to `kafka.topics.retention_ms`, which the retention sweep enforces; a SET, APPEND or SUBTRACT of any other config is rejected with INVALID_CONFIG and a DELETE of one accepted as a no-op, all-or-nothing per resource; a resource is checked in Kafka 3.7's (KRaft) order, with its codes and messages: malformed alterations, APPEND/SUBTRACT to a non-list key, the topic name, the config names and values, and only then whether the topic exists (see PROTOCOL_DEVIATIONS §13); `validate_only` runs the checks without applying
 - ✅ DeleteRecords treats offset `-1` as "truncate to the high watermark", returns OFFSET_OUT_OF_RANGE for offsets past the high watermark, and persists the new log start offset (`kafka.partition_offsets.log_start_offset`) so ListOffsets(EARLIEST) and Fetch `log_start_offset` do not regress
 
 ### 8. Security APIs (2 APIs) ✅
@@ -433,7 +434,10 @@ Consumer Flow (Current):
 ```
 
 **Implemented Features (Phase 4-5):**
-- ✅ **Automatic Partition Assignment**: Range, RoundRobin, Sticky (KIP-54) strategies
+- ✅ **Automatic Partition Assignment**: Range, RoundRobin, Sticky (KIP-54) strategies; the
+  server-side Sticky assignor can choose differently from Kafka's StickyAssignor
+  ([PROTOCOL_DEVIATIONS.md §5](PROTOCOL_DEVIATIONS.md#5-consumer-groups--fully-implemented),
+  "Deviation: server-side sticky assignment")
 - ✅ **Automatic Rebalancing**: Trigger on member join/leave
 - ✅ **Member Timeout Detection**: Background scanner removes dead members
 - ✅ **REBALANCE_IN_PROGRESS**: Error code 27 forces client rejoin
@@ -478,7 +482,6 @@ Consumer Flow (Current):
 
 - **Cooperative Rebalancing** (KIP-429)
 - **Static Group Membership** (KIP-345)
-- Table partitioning (time-based retention is already implemented)
 
 ---
 
@@ -501,7 +504,7 @@ Consumer Flow (Current):
 | Member tracking | Yes | Yes | ✅ In-memory |
 | Generation IDs | Yes | Yes | ✅ Implemented |
 | Heartbeats | Yes | Yes | ✅ Implemented |
-| Assignment strategies | Range, RR, Sticky | Range, RR, Sticky | ✅ Phase 4 |
+| Assignment strategies | Range, RR, Sticky | Range, RR, Sticky | ✅ Phase 4; ⚠️ server-side Sticky deviates ([PROTOCOL_DEVIATIONS.md §5](PROTOCOL_DEVIATIONS.md#5-consumer-groups--fully-implemented)) |
 | Auto-rebalance | Yes | Yes | ✅ Phase 5 |
 | Timeout detection | Yes | Yes | ✅ Phase 5 |
 | Group visibility | DescribeGroups, ListGroups | DescribeGroups, ListGroups | ✅ Phase 5 |
@@ -559,7 +562,6 @@ one place: [TEST_STRATEGY.md](TEST_STRATEGY.md#test-summary).
 **Future Phases**:
 1. Cooperative rebalancing (KIP-429)
 2. Static group membership (KIP-345)
-3. Table partitioning
 
 ---
 

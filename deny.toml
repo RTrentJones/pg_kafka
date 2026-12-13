@@ -2,9 +2,9 @@
 #
 # Complements the cargo-audit gate: audit checks the advisory DB; deny also
 # enforces license policy and — most importantly for this project — pins the
-# allowed *sources* of dependencies, so the patched kafka-protocol fork (which
-# carries the decoder allocation caps) cannot silently be joined by other
-# unvetted git dependencies.
+# allowed *sources* of dependencies: no git dependency at all (the patched
+# kafka-protocol, which carries the decoder caps, is vendored in
+# vendor/kafka-protocol), so none can join silently.
 #
 # Run locally:  cargo deny check           (root crate)
 #               cd kafka_test && cargo deny check
@@ -56,8 +56,6 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# The ONLY permitted git dependency: the patched kafka-protocol fork carrying
-# the decoder allocation caps (see Cargo.toml [patch.crates-io]).
-allow-git = [
-    "https://github.com/RTrentJones/kafka-protocol-rs",
-]
+# No git dependency is permitted: the patched kafka-protocol is a path
+# dependency (vendor/kafka-protocol; see Cargo.toml [patch.crates-io]).
+allow-git = []
