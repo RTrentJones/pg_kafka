@@ -59,6 +59,10 @@ const STALL_REQUESTS: u32 = 150;
 /// Ordinary requests timed to learn what one costs the DB thread.
 const CALIBRATION_REQUESTS: usize = 512;
 
+/// The connections [`ordinary_request_cost`] spreads them over: with at most 8 unanswered
+/// on each, 128 wait at once, twice what one group-commit batch takes.
+const CALIBRATION_CONNECTIONS: usize = 16;
+
 /// The pause between two probes on the probe connection.
 const PROBE_GAP: Duration = Duration::from_millis(10);
 
@@ -170,10 +174,17 @@ async fn measure_each<R: Request>(
 }
 
 /// What one ordinary request costs the DB thread right now: [`CALIBRATION_REQUESTS`] reads
-/// of the log end of partition 0 of `probe_topic` (ListOffsets v1, one partition) pipelined
-/// on a connection of their own, timed from the first byte sent to the last answer read,
-/// divided by their number. Pipelined, they queue on the DB thread, so the time is what it
-/// spends on them, not the round trips.
+/// of the log end of partition 0 of `probe_topic` (ListOffsets v1, one partition), pipelined
+/// on [`CALIBRATION_CONNECTIONS`] connections at once, timed from the first byte sent to the
+/// last answer read, divided by their number.
+///
+/// One connection would not measure that: its reader holds at most 8 requests other than
+/// Fetch unanswered (`MAX_UNANSWERED` in `listener/response_budget.rs`), so each group of 8
+/// waits a round trip between the network thread and the DB thread, and the figure is half
+/// round trips (0.7 ms a request sequentially, 0.3 ms pipelined on one connection, on a
+/// four-core machine). Spread over enough connections that more requests wait than one
+/// group-commit batch takes (64), the DB thread always has the next batch queued, so the
+/// time is what it spends on them; each request's share of its batch's commit included.
 async fn ordinary_request_cost(probe_topic: &str) -> DynResult<Duration> {
     let mut p = ListOffsetsPartition::default();
     p.partition_index = 0;
@@ -184,25 +195,45 @@ async fn ordinary_request_cost(probe_topic: &str) -> DynResult<Duration> {
     let mut req = ListOffsetsRequest::default();
     req.replica_id = BrokerId(-1);
     req.topics = vec![t];
+    let per_connection = CALIBRATION_REQUESTS / CALIBRATION_CONNECTIONS;
     let mut frames = Vec::new();
-    for corr in 0..CALIBRATION_REQUESTS {
+    for corr in 0..per_connection {
         frames.extend(request_frame(1, i32::try_from(corr)?, &req));
     }
-    let mut stream = TcpStream::connect(crate::common::broker_addr()).await?;
-    stream.set_nodelay(true)?;
-    let started = Instant::now();
-    // Some 20 KB of requests and 25 KB of answers: both fit the socket buffers.
-    stream.write_all(&frames).await?;
-    for corr in 0..CALIBRATION_REQUESTS {
-        let frame = read_frame_within(&mut stream, Duration::from_secs(60))
-            .await?
-            .ok_or("connection closed during the calibration")?;
-        let (got, response) = decode_response::<ListOffsetsRequest>(1, &frame)?;
-        if got != i32::try_from(corr)? || response.topics[0].partitions[0].error_code != 0 {
-            return Err(format!("calibration request {corr} answered {response:?}").into());
-        }
+    let mut streams = Vec::with_capacity(CALIBRATION_CONNECTIONS);
+    for _ in 0..CALIBRATION_CONNECTIONS {
+        let stream = TcpStream::connect(crate::common::broker_addr()).await?;
+        stream.set_nodelay(true)?;
+        streams.push(stream);
     }
-    Ok(started.elapsed() / u32::try_from(CALIBRATION_REQUESTS)?)
+    let started = Instant::now();
+    let mut connections = tokio::task::JoinSet::new();
+    for mut stream in streams {
+        let frames = frames.clone();
+        connections.spawn(async move {
+            // Some 1.3 KB of requests and 1.6 KB of answers a connection: both fit the
+            // socket buffers.
+            stream.write_all(&frames).await.map_err(|e| e.to_string())?;
+            for corr in 0..per_connection {
+                let frame = read_frame_within(&mut stream, Duration::from_secs(60))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or("connection closed during the calibration")?;
+                let (got, response) =
+                    decode_response::<ListOffsetsRequest>(1, &frame).map_err(|e| e.to_string())?;
+                if i32::try_from(corr).ok() != Some(got)
+                    || response.topics[0].partitions[0].error_code != 0
+                {
+                    return Err(format!("calibration request {corr} answered {response:?}"));
+                }
+            }
+            Ok::<(), String>(())
+        });
+    }
+    while let Some(done) = connections.join_next().await {
+        done??;
+    }
+    Ok(started.elapsed() / u32::try_from(per_connection * CALIBRATION_CONNECTIONS)?)
 }
 
 /// One attempt of [`measure_each`].
