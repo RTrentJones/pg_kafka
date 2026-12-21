@@ -1769,16 +1769,24 @@ const PROBE_SETTINGS: [(&str, &str); 8] = [
 /// The settings stay in force while the statement runs, so they also apply to the
 /// queries of the foreign keys' triggers, which run inside it and are planned at their
 /// first use (the cascade of each deleted kafka.transactions row to its three child
-/// tables, of each deleted sequence row to its cached batches, the check of each
-/// deleted producer id against kafka.transactions): those read through their indexes
-/// too. For an empty child table that costs more than reading its empty heap (about 60
-/// against 25 µs a trigger call on PG18: a bare DELETE of 10,000 transactions whose
-/// child tables are all empty takes 1.9 s under the settings and 0.75 s without) and
-/// the same once the table holds rows, when the planner chooses the index anyway. A
-/// build that planned the statement under the settings and ran it without them
-/// (prepared, run once with a row cap of 0, then for real) drained a backlog of
-/// 100,000 producers with their transactions no faster, sweep for sweep, than this
-/// one or than the statements before round 16, so the simpler form stays.
+/// tables, of each deleted sequence row to its cached batches, and for each deleted
+/// producer id both the check against kafka.transactions and the NO ACTION re-check
+/// that no other producer_ids row holds the key, a query of kafka.producer_ids itself).
+/// That is what they are kept for: the statements' own plans no longer depend on them
+/// (rows deleted by TID, each check below a candidate a scalar subquery), but a trigger
+/// query does. Without the settings, with the statistics of kafka.producer_ids at
+/// reltuples 3 over 706 pages and 40,000 idle producers without transactions, that
+/// re-check read the whole table once for each producer deleted: one statement of the
+/// prune made 10,002 sequential scans of kafka.producer_ids and took 20 to 29 s, against
+/// 1.3 to 1.8 s under the settings (PG18, interleaved), and the cost grows with the
+/// table. What they cost: for an empty child table an index probe costs more than
+/// reading its empty heap (about 60 against 25 µs a trigger call on PG18: a bare DELETE
+/// of 10,000 transactions whose child tables are all empty takes 1.9 s under the
+/// settings and 0.75 s without), and the round-17 review measured one statement of each
+/// prune over 40,000 producers with their terminal transactions (empty child tables) at
+/// about twice the time without them (493 against 922 ms with stale statistics, 380
+/// against 843 ms with fresh ones). They are kept for the whole statement because a
+/// trigger's query cannot be given settings of its own.
 fn with_probe_settings<T>(
     client: &mut SpiClient<'_>,
     f: impl FnOnce(&mut SpiClient<'_>) -> Result<T>,
