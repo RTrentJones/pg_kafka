@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pg_kafka pre-commit hook: the fast checks only (formatting of both crates, seconds).
+# pg_kafka pre-commit hook: the fast checks only (formatting of the three crates, seconds).
 # Clippy takes minutes, so it runs in pre-push: a slow pre-commit hook trains contributors to
 # reach for --no-verify, which skips everything.
 #
@@ -7,13 +7,17 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-echo "🔍 cargo fmt --check (root, kafka_test)..."
+echo "🔍 cargo fmt --check (root, kafka_test, fuzz)..."
 if ! cargo fmt --check; then
   echo "❌ Formatting check failed: run 'cargo fmt'." >&2
   exit 1
 fi
 if ! (cd kafka_test && cargo fmt --check); then
   echo "❌ kafka_test formatting check failed: run 'cd kafka_test && cargo fmt'." >&2
+  exit 1
+fi
+if ! (cd fuzz && cargo fmt --check); then
+  echo "❌ fuzz formatting check failed: run 'cd fuzz && cargo fmt'." >&2
   exit 1
 fi
 echo "✅ Formatting checks passed (clippy runs on pre-push)"

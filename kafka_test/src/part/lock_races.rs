@@ -1,5 +1,6 @@
 //! Partition maintenance against concurrent transactions and lock holders.
 
+use super::leaves::{past_leaf, MaintenanceHold};
 use crate::common::create_transactional_producer;
 use crate::common::TestResult;
 use crate::worker::{
@@ -195,23 +196,13 @@ async fn maintenance_lock_waits() -> SendResult<()> {
     db.batch_execute("SET statement_timeout = '20s'")
         .await
         .map_err(boxed)?;
+    // `other` holds the maintenance lock from before the leaf exists until its own drop
+    // of it (step 3): the worker's sweep skips meanwhile, so it neither drops the empty
+    // leaf the drop paths need nor holds kafka.messages beside them. Its transactions in
+    // steps 1 to 3 re-enter it.
+    let mut hold = MaintenanceHold::take(&other).await?;
     // An empty, long-past leaf for the drop paths.
-    let leaf: String = {
-        db.query_one(
-            "SELECT kafka.create_message_partition('2001-01-01 00:00+00', '2001-01-02 00:00+00')",
-            &[],
-        )
-        .await
-        .map_err(boxed)?;
-        db.query_one(
-            "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-             WHERE lower_bound = '2001-01-01 00:00+00'",
-            &[],
-        )
-        .await
-        .map_err(boxed)?
-        .get(0)
-    };
+    let leaf = past_leaf(&db, &hold, "2001-01-01 00:00+00", 0, 24).await?;
     println!("Step 0: test leaf {leaf}");
 
     other.batch_execute("BEGIN").await.map_err(boxed)?;
@@ -278,6 +269,8 @@ async fn maintenance_lock_waits() -> SendResult<()> {
         .map_err(boxed)?
         .get(0);
     assert!(first, "the first session drops the empty leaf");
+    // Its transaction keeps the lock until the COMMIT below.
+    hold.release(&other).await?;
     let oid: i64 = db
         .query_one("SELECT $1::text::regclass::oid::bigint", &[&leaf])
         .await

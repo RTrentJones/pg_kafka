@@ -32,8 +32,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           components: rustfmt, clippy
 
@@ -42,6 +42,9 @@ jobs:
 
       - name: Check formatting (kafka_test)
         run: cd kafka_test && cargo fmt -- --check
+
+      - name: Check formatting (fuzz)
+        run: cd fuzz && cargo fmt -- --check
 
       - name: QA-1 coverage policy (codecov.yml lists every SPI file; the guard fires for each)
         run: bash .github/scripts/check-coverage-policy.sh
@@ -63,9 +66,9 @@ jobs:
     needs: lint
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           components: llvm-tools-preview
 
@@ -75,7 +78,7 @@ jobs:
           cache-prefix: v3-cov
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@5b998cbb89ec98c8b452ad57cba5db9c368e4f55 # cargo-llvm-cov
 
       - name: Run unit tests and generate coverage
         # pg_kafka uses PGC_POSTMASTER GUCs, which `cargo pgrx test` cannot load (it creates
@@ -95,9 +98,11 @@ jobs:
           RUSTFLAGS: ""
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           files: lcov.info
+          # The `unit` flag codecov.yml configures.
+          flags: unit
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: true
 
@@ -108,20 +113,24 @@ jobs:
     needs: lint
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
       - name: Install librdkafka build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev libsasl2-dev libzstd-dev zlib1g-dev
+          .github/scripts/apt-update.sh
+          sudo apt-get -o Acquire::Retries=3 install -y libssl-dev libsasl2-dev libzstd-dev zlib1g-dev
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: v3-kt
           workspaces: kafka_test -> kafka_test/target
       - name: Build
         run: cd kafka_test && cargo build --release --locked
-      - uses: actions/upload-artifact@v4
+      # The runner's own unit tests (registry, timeouts, guards); the ones that need a
+      # database are #[ignore]d.
+      - name: Unit tests (kafka_test)
+        run: cd kafka_test && cargo test --release --locked --lib --bin kafka_test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: kafka_test
           path: kafka_test/target/release/kafka_test
@@ -135,9 +144,10 @@ jobs:
     name: E2E pg${{ matrix.pg }}
     runs-on: ubuntu-24.04
     needs: [lint, kafka-test-build]
-    # Cold build ~20 min + suite (~5 min measured on 4 cores, 223 functional tests including
-    # listener restarts) + shadow (~13 min locally) and performance on pg14.
-    timeout-minutes: 100
+    # Cold build ~20 min, the functional suite (about 17 min on a hosted runner) and, on
+    # pg14, the shadow (about 19 min) and performance categories; the step limits below
+    # are the hang guards, this one their sum with the build.
+    timeout-minutes: 140
     strategy:
       fail-fast: false
       matrix:
@@ -145,11 +155,11 @@ jobs:
     env:
       FEATURES: --no-default-features --features pg${{ matrix.pg }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: ./.github/actions/free-disk-space
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           components: clippy
 
@@ -175,7 +185,7 @@ jobs:
       - name: Install the extension into PostgreSQL ${{ matrix.pg }}
         run: cargo pgrx install --release --pg-config "$PG_CONFIG"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: kafka_test
           path: ${{ runner.temp }}/kt
@@ -189,8 +199,9 @@ jobs:
         run: scripts/ci-pg.sh start "$RUNNER_TEMP/pg"
 
       - name: Functional E2E tests
-        # Measured 4.5 min on PG18 in a 4-core sandbox; the margin covers slow runners.
-        timeout-minutes: 25
+        # About 17 min on a hosted runner, and growing with the suite: twice that before
+        # it counts as hung. Each test has its own 300 s limit (--timeout-secs).
+        timeout-minutes: 40
         working-directory: kafka_test
         run: '"$KAFKA_TEST_BIN" --exclude performance --exclude shadow --timeout-secs 300'
 
@@ -209,10 +220,14 @@ jobs:
 
       - name: Generated test counts are current (docs/TEST_STRATEGY.md)
         if: matrix.pg == 14
-        timeout-minutes: 20
-        run: python3 scripts/gen-docs.py --check --only tests
+        # Lists the unit and property test binaries the steps above built (--build: through
+        # cargo, with the same features and the same empty RUSTFLAGS, so nothing is rebuilt)
+        # and the kafka_test artifact ($KAFKA_TEST_BIN).
+        timeout-minutes: 5
+        run: python3 scripts/gen-docs.py --check --only tests --build
         env:
           GEN_DOCS_FEATURES: ${{ env.FEATURES }}
+          RUSTFLAGS: ""
 
       - name: Start external Kafka (shadow tests)
         if: matrix.pg == 14
@@ -220,19 +235,22 @@ jobs:
 
       - name: Shadow mode E2E tests
         if: matrix.pg == 14
-        # The category takes ~16 min locally (its slowest tests wait out delivery
-        # timeouts and measure idle CPU); 25 leaves room for a slower runner.
-        timeout-minutes: 25
+        # About 19 min on a hosted runner (its slowest tests wait out delivery timeouts,
+        # measure idle CPU, and hold kafka.shadow_metrics against a control): twice that
+        # before it counts as hung. The per-test limit is stated, not left to the runner's
+        # default, since the slowest shadow tests come closest to it.
+        timeout-minutes: 40
         working-directory: kafka_test
-        run: '"$KAFKA_TEST_BIN" --category shadow'
+        run: '"$KAFKA_TEST_BIN" --category shadow --timeout-secs 300'
 
       - name: Stop external Kafka
         if: always() && matrix.pg == 14
         run: docker compose down -v || true
 
       - name: Performance E2E tests
-        # Blocking. The thresholds are conservative floors (~5-10x below dev-machine
-        # measurements), so this fails only on order-of-magnitude regressions.
+        # Blocking. Every test in the category gates on a throughput floor or a latency, time
+        # or CPU ceiling 5-100x from dev-machine measurements, so this fails only on
+        # order-of-magnitude regressions.
         if: matrix.pg == 14
         timeout-minutes: 10
         working-directory: kafka_test
@@ -245,7 +263,7 @@ jobs:
         if: matrix.pg == 18
         timeout-minutes: 3
         run: |
-          command -v bc >/dev/null || sudo apt-get install -y bc
+          command -v bc >/dev/null || sudo apt-get -o Acquire::Retries=3 install -y bc
           PATH="$(dirname "$PG_CONFIG"):$PATH" \
           PGDATA="$RUNNER_TEMP/pg/data" PGLOG="$RUNNER_TEMP/pg/server.log" \
           PG_CTL="$(dirname "$PG_CONFIG")/pg_ctl" \
@@ -264,7 +282,9 @@ jobs:
   # Real Kafka clients against pg_kafka: the Apache Kafka 3.7 Java tools (interop/run-java-checks.sh)
   # and the differential harness that replays the same raw requests against pg_kafka and a real
   # Kafka broker (interop/diff/). Known failures are listed in the scripts (XFAIL in
-  # java_checks.py, KNOWN in diff/run.py); one that passes is reported as XPASS and fails the job.
+  # java_checks.py, KNOWN in diff/run.py); one that passes is reported as XPASS (DEV-GONE for a
+  # deviation that went away) without failing the job, so its entry can be removed. An
+  # unlisted failure or difference fails the job.
   interop:
     name: Interop (Java clients, differential vs Kafka)
     runs-on: ubuntu-24.04
@@ -272,29 +292,36 @@ jobs:
     timeout-minutes: 75
     env:
       KAFKA_VERSION: "3.7.0"
+      KAFKA_SHA512: b8679283a2d8dab86e7c636b2c688fe9d9e64ac437241f65ef7a1733f4d26a2bd415eefa04f09f1911373bcd2a5dbc3838c76347f68656425c09202cd290ce91
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
       - uses: ./.github/actions/setup-pg
         with:
           pg: 18
           owned: 'true'
           cache-prefix: v3-interop
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '21'
       - name: Cache the Kafka distribution
         id: cache-kafka
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kafka_2.13-${{ env.KAFKA_VERSION }}
           key: kafka-2.13-${{ env.KAFKA_VERSION }}
       - name: Download Kafka ${{ env.KAFKA_VERSION }}
         if: steps.cache-kafka.outputs.cache-hit != 'true'
+        # Checked against the SHA-512 Apache publishes beside the release
+        # (kafka_2.13-3.7.0.tgz.sha512); a change of KAFKA_VERSION needs its digest.
         run: |
-          curl -fsSL "https://archive.apache.org/dist/kafka/$KAFKA_VERSION/kafka_2.13-$KAFKA_VERSION.tgz" \
-            | tar -xz -C "$RUNNER_TEMP"
+          tgz="$RUNNER_TEMP/kafka_2.13-$KAFKA_VERSION.tgz"
+          curl -fsSL --retry 3 -o "$tgz" \
+            "https://archive.apache.org/dist/kafka/$KAFKA_VERSION/kafka_2.13-$KAFKA_VERSION.tgz"
+          echo "$KAFKA_SHA512  $tgz" | sha512sum -c -
+          tar -xzf "$tgz" -C "$RUNNER_TEMP"
+          rm "$tgz"
       - name: Install the extension
         run: cargo pgrx install --release --pg-config "$PG_CONFIG"
       - name: Start PostgreSQL with pg_kafka preloaded
@@ -325,30 +352,35 @@ jobs:
           scripts/ci-pg.sh stop "$RUNNER_TEMP/pg"
 
   # Security audit for known vulnerabilities.
-  # Blocking. Both lockfiles are scanned — the kafka_test crate has its own Cargo.lock.
-  # cargo-deny additionally enforces license policy and pins the allowed git sources to the
-  # patched kafka-protocol fork (see deny.toml).
+  # Blocking. All three lockfiles are scanned: the kafka_test and fuzz crates have their own
+  # Cargo.lock.
+  # cargo-deny additionally enforces license policy and allows no git source (the patched
+  # kafka-protocol is vendored; see deny.toml), in all three crates (each has a deny.toml).
   security:
     name: Security Audit
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           toolchain: stable
       - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+        uses: taiki-e/install-action@50d3d29c8b374d5d180bd644101150fe238f168a # cargo-audit
       - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
+        uses: taiki-e/install-action@9f05aa077ab051af13edafafebe4f67edf00549b # cargo-deny
       - name: Run security audit
         run: cargo audit
       - name: Run security audit (kafka_test)
         run: cd kafka_test && cargo audit
+      - name: Run security audit (fuzz)
+        run: cd fuzz && cargo audit
       - name: Run cargo-deny
         run: cargo deny check
       - name: Run cargo-deny (kafka_test)
         run: cd kafka_test && cargo deny check
+      - name: Run cargo-deny (fuzz)
+        run: cd fuzz && cargo deny check
 
   # Verify Cargo.lock is up-to-date
   lockfile:
@@ -356,8 +388,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
       - uses: ./.github/actions/setup-pg
         with:
           pg: 14
@@ -365,3 +397,7 @@ jobs:
         run: cargo check --locked --features pg14
       - name: Check kafka_test Cargo.lock is up-to-date
         run: cd kafka_test && cargo check --locked
+      # Resolving is enough to tell whether the lockfile matches the manifests; the fuzz
+      # crate itself is built by fuzz.yml.
+      - name: Check fuzz Cargo.lock is up-to-date
+        run: cd fuzz && cargo metadata --locked --format-version 1 > /dev/null

@@ -17,7 +17,12 @@ This document outlines performance benchmarks, tuning recommendations, and archi
 For current figures, see `bench.json` on the `evidence` branch (produce/consume
 throughput, latency percentiles, raw-INSERT floor, shadow-forwarding rates).
 The E2E performance suite (`kafka_test --category performance`) enforces
-regression floors in CI.
+regression bounds in CI, every test of it, each 5-100x from dev-machine measurements so that
+only order-of-magnitude regressions fail: produce and consume throughput floors
+(`throughput.rs`: awaited single sends, consume; `regression.rs`: 1000 concurrent sends and
+their consume), concurrent sends no slower than half the sequential ones, P50/P99 ceilings of
+an awaited produce, a time ceiling for ten producers' first sends, and a ceiling on the
+listener's CPU time while a consumer long-polls an empty topic.
 
 ### Architecture ceiling
 
@@ -321,9 +326,24 @@ layout, uniqueness, least-privilege DDL and upgrade. Costs to keep in mind:
 
 - Fetch/ListOffsets/HWM lookups do not name `created_at`, so they probe every leaf's
   `(topic_id, partition_id, partition_offset)` btree: one descent per leaf. Keep the leaf count
-  modest (retention / width + 4); do not combine a tiny width with a long retention. Planning such a
+  modest (retention / width + 4); do not combine a tiny width with a long retention. Only a
+  retention window bounds it: with the defaults (`pg_kafka.message_retention_hours = 0`, no
+  `retention.ms`) a leaf with rows is never dropped and the count grows by one per width, so
+  set `pg_kafka.message_retention_hours` (or `retention.ms` on every topic) on a long-lived
+  broker. Planning such a
   statement expands every leaf, so the hot read statements run through kept prepared plans
   (`select_cached` in `storage/postgres.rs`).
+- ListOffsets by timestamp and MAX_TIMESTAMP (-3) read through `idx_messages_timestamp`
+  (`topic_id, partition_id, timestamp_ms, partition_offset`, partial on non-aborted rows with a
+  timestamp), so MAX_TIMESTAMP and a lookup past the last timestamp (offsetsForTimes(now)) are
+  one descent per leaf. Timestamps need not grow with offsets, so a lookup that matches then
+  checks the rows below its candidate for an earlier match: it reads the smaller side, as the
+  planner estimates it, of the rows before the answer (through the offset key) and the index
+  entries at or after the timestamp (index-only). That is still linear in the partition for a
+  timestamp in its middle (2M rows: about 30-45 ms around the middle, under 1 ms near either
+  end, against 136-360 ms for each of them without the index); Kafka's per-segment time index
+  answers in O(log n). The index costs every Produce one btree entry per record (about 40
+  bytes; a bulk insert measured about 15% slower).
 - Retention of a leaf is a `DROP TABLE`. On 1M expired rows (PG15 sandbox): 0.35 s and 0.16 MB of WAL
   with 0 dead tuples, versus 2.9 s, 240 MB of WAL and 1M dead tuples (plus a 0.37 s VACUUM) for the
   row-delete sweep, and the table shrinks to the retained data instead of keeping its size.
@@ -371,7 +391,9 @@ CREATE TABLE kafka.consumer_offsets (
 ```sql
 -- Time-based retention for kafka.messages, enforced by the worker's periodic
 -- retention sweep (60s cadence, at most 10,000 rows per DELETE). 0 (default)
--- keeps forever. Range 0-87600; reloadable with SIGHUP (pg_reload_conf()).
+-- keeps forever (a topic's retention.ms still applies). The sweep runs either way:
+-- it also cleans up aborted rows and the shadow outbox (see "The sweep's cost"
+-- below). Range 0-87600; reloadable with SIGHUP (pg_reload_conf()).
 pg_kafka.message_retention_hours = 168   -- e.g. 7 days
 
 -- Width of one time partition of kafka.messages (minutes, default 1440 = one day,
@@ -385,12 +407,79 @@ pg_kafka.message_partition_minutes = 1440
 SELECT pg_kafka_run_partition_maintenance();
 
 -- On-demand sweep + report (also reclaims aborted transactional rows and prunes
--- stale producers, terminal transactions, and delivered shadow-outbox rows).
+-- stale producers, terminal transactions, delivered shadow-outbox rows and
+-- outbox rows whose message retention or DeleteRecords removed).
 -- Arguments: message_retention_hours (NULL = use the GUC), aborted_grace_seconds
 -- (default 60). Returns one (category, deleted) row per category, including
 -- dropped_partitions (whole leaves dropped).
 SELECT * FROM pg_kafka_run_retention_sweep();
 ```
+
+### The sweep's cost
+
+The sweep runs on the worker's single DB thread every 60 s, so while it runs no request is
+served (Produce, Fetch, Heartbeats). Its cost therefore follows the work it does, not the
+data stored: the aborted-row cleanup goes through the partial index
+`idx_messages_txn_aborted` leaf by leaf, delivered outbox rows are walked per partition through
+`idx_shadow_tracking_delivered` (only rows a day old are visited), orphaned outbox rows through
+the primary key below each partition's log start, and a past leaf gets the full contents
+probe (one descent per (topic, partition)) only where some topic's window can have expired it
+(at most 64 per pass); other past leaves get one emptiness check. Every step runs bounded
+statements (10,000 rows, one leaf, one probe, one drop): each step with work runs one per pass
+whatever the budget, then the rest of the 1.5 s goes to the steps that still have work,
+least-served first, so a backlog in one step takes what the others leave, never all of it, and
+drains over several passes, each step resuming where the last pass left it (ADR-001, "Cost",
+has the guarantees). The producer and transaction prunes are indexed too (idle producer ids
+through `(last_active_at, producer_id)`, terminal transactions through a partial index on
+`last_updated_at`, the rows below them through their primary keys) and bounded in the rows
+below what they delete, not only in the rows themselves: a statement takes at most 10,000
+producers or transactions and at most 10,000 rows of each table below them (a terminal
+transaction's registered partitions, groups and pending offsets; a producer's cached batches
+and sequence rows), deletes those by TID, and deletes a parent only once nothing is left below
+it, so no delete waits on or works through a per-row foreign-key cascade that finds rows. Before,
+a statement locked and compared every child row of its 10,000 parents and its deletes cascaded
+row by row: 10,000 idle producers that had each written 100 partitions held the DB thread for
+28 s in one statement (3,000 with 150 partitions each: 14.5 s on PG18), and 1,000 terminal
+transactions with 2,000 registered partitions each for 5.2 s. Now 450,000 sequence rows with
+450,000 cached batches under 3,000 producers go 10,000 of a table a statement, in 46
+statements: the first deletes only cached batches and takes 0.1 to 0.35 s, each later one
+deletes 10,000 batches and the 10,000 sequence rows the one before uncovered and takes 0.47
+to 0.58 s (0.85 to 1.3 s on a host shared with other builds; PG18, one statement a sweep at
+pass budget 0), and a Metadata request sent every 10 ms during the worker's sweep waited at
+most 1.7 to 2.1 s (the 1.5 s pass budget plus one statement). The statements' plans do not depend on the tables' statistics: sequential and bitmap scans,
+hash and merge joins are disabled for their duration, and every check of a table below a
+candidate is a scalar subquery, one index probe a candidate. With `reltuples` 3 over 706
+pages on `kafka.producer_ids` and `kafka.transactions` (analyzed when nearly empty, then
+filled) and 40,000 rows in each, one statement of each prune took 27 s before and takes
+what it does with fresh statistics now. The settings also apply to the foreign keys' triggers,
+which run inside the statements, and that is what they are kept for: without them, with those
+statistics on `kafka.producer_ids`, the foreign key's re-check of each deleted producer id
+against `kafka.producer_ids` itself read the whole table, 10,002 sequential scans in one
+statement over 40,000 idle producers without transactions, 20 to 29 s against 1.3 to 1.8 s
+under the settings (PG18). Their index probes cost more than reading an empty child table
+(a bare DELETE of 10,000 transactions whose child tables are all empty: 1.9 s under the
+settings, 0.75 s without, three triggers a transaction; one statement of each prune over
+40,000 producers with terminal transactions and empty child tables about twice as long as
+without them) and the same once the tables hold rows. A sweep costs what it did:
+100,000 idle producer ids with their terminal transactions drain in 14 on-demand sweeps of 1.9
+to 3.4 s each, 32 to 33 s in all, against 14 to 16 sweeps of 2.1 to 4.2 s and 34 to 38 s before
+(PG18, two interleaved runs of each build on one host, each of two backlogs).
+With 2,000,000 producer ids none of which is idle, a pass takes 2.5 ms (PG17). Measured on PG16 (3,000,000 committed rows
+in one 521 MB leaf, 500,000 recent delivered outbox rows, retention off):
+
+| | before | after |
+|---|---|---|
+| aborted-row cleanup (EXPLAIN ANALYZE) | Seq Scan, 66,667 blocks, 231 ms | partial index, 1 block, 0.15 ms |
+| delivered-outbox reaping | Seq Scan, 4,673 blocks, 58 ms | index walk, 11 blocks, 0.2 ms |
+| whole sweep (`pg_kafka_run_retention_sweep(0, 60)`) | 262 ms | 2.1 ms |
+| worst Metadata round trip, 20 ms probe | 217-308 ms each minute | 24 ms |
+| sweep with 20 past daily leaves of 2,000 partitions each, too | 539 ms | 32-52 ms |
+
+The delivered-row index costs the outbox one btree entry per ack and nothing per claim: its
+key columns never change and its predicate column (`external_offset`) already keys the pending
+indexes, so a claim stays a HOT update. Bulk UPDATEs of 200,000 rows as the outbox issues them
+(PG16, three runs): claims 273-332 ms before, 296-339 ms after, with the same HOT count; acks
+710-779 ms before, 853-989 ms after (about 0.5-1 us per acked row).
 
 Per-topic overrides use Kafka's own config key. `retention.ms` set through
 IncrementalAlterConfigs (API 44) is stored in `kafka.topics.retention_ms` and

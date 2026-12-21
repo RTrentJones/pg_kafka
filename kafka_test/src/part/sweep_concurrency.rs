@@ -1,5 +1,6 @@
 //! Concurrent retention sweeps and partition maintenance against each other.
 
+use super::leaves::{past_leaf, MaintenanceHold};
 use crate::common::{create_producer, TestResult};
 use crate::worker::{
     boxed, deadlocks, into_test_result, send, session, unique, wait_for_serving_listener,
@@ -37,6 +38,7 @@ pub async fn test_concurrent_sweeps_and_maintenance_do_not_deadlock() -> TestRes
 async fn concurrent_sweeps() -> SendResult<()> {
     println!("=== Test: concurrent retention sweeps and maintenance do not deadlock ===\n");
     let db = session().await?;
+    super::drain_droppable_leaves(&db).await?;
     let topic = unique("sweep-race");
     let topic_id: i32 = db
         .query_one(
@@ -47,7 +49,7 @@ async fn concurrent_sweeps() -> SendResult<()> {
         .await
         .map_err(boxed)?
         .get(0);
-    // A random hour range in 2001-2010 that no other test's leaf covers.
+    // A random hour range in 2003-2012, years no other test's leaves or rows use.
     let base_hour: i32 = db
         .query_one("SELECT (random() * 80000)::int", &[])
         .await
@@ -89,24 +91,13 @@ async fn concurrent_sweeps() -> SendResult<()> {
     let mut failures = Vec::new();
     let started = Instant::now();
     for round in 0..ROUNDS {
+        // While the round's leaves are made and filled: a worker pass would drop them
+        // empty (the rows would then land in the DEFAULT leaf) and hold kafka.messages
+        // against their creation. Released before the sweepers, which wait for it.
+        let mut hold = MaintenanceHold::take(&db).await?;
         for k in 0..LEAVES_PER_ROUND {
             let hour = base_hour + round * LEAVES_PER_ROUND + k;
-            db.query_one(
-                "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
-                 FROM (SELECT timestamptz '2001-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
-                &[&hour],
-            )
-            .await
-            .map_err(boxed)?;
-            let leaf: String = db
-                .query_one(
-                    "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-                     WHERE lower_bound = timestamptz '2001-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
-                    &[&hour],
-                )
-                .await
-                .map_err(boxed)?
-                .get(0);
+            let leaf = past_leaf(&db, &hold, "2003-01-01 00:00+00", hour, 1).await?;
             // Expired committed rows (the leaf is dropped whole) and aborted rows older
             // than the sweep's grace (the aborted-row cleanup deletes them first).
             let first_offset = i64::from(hour) * ROWS_PER_LEAF * 2;
@@ -114,7 +105,7 @@ async fn concurrent_sweeps() -> SendResult<()> {
                 "INSERT INTO kafka.messages (topic_id, partition_id, partition_offset, value,
                                              created_at, txn_state)
                  SELECT $1, 0, $2::bigint + g, 'v'::bytea,
-                        timestamptz '2001-01-01 00:00+00' + $3::int * INTERVAL '1 hour'
+                        timestamptz '2003-01-01 00:00+00' + $3::int * INTERVAL '1 hour'
                             + g * INTERVAL '1 second',
                         CASE WHEN g % 2 = 0 THEN NULL ELSE 'aborted' END
                  FROM generate_series(0::bigint, $4::bigint - 1) AS g",
@@ -124,6 +115,7 @@ async fn concurrent_sweeps() -> SendResult<()> {
             .map_err(boxed)?;
             leaves.push(leaf);
         }
+        hold.release(&db).await?;
 
         let mut tasks = Vec::new();
         for c in &sweepers {
