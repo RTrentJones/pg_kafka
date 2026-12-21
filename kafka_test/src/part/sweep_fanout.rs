@@ -526,6 +526,12 @@ async fn terminal_fanout_with(
 /// Producers seeded for the statistics test, each with a terminal transaction: after the
 /// control sweep, two prune batches of each are left.
 const STALE_STATS_PRODUCERS: i64 = 40_000;
+/// Idle producers without a transaction seeded beside them (one prune batch): the first
+/// statement of the stale-producer prune deletes them, each checked by the foreign keys
+/// of the tables that reference kafka.producer_ids, so that statement does real work
+/// under the stale statistics too (with its transactions still there, no seeded producer
+/// is a candidate yet).
+const STALE_STATS_IDLE_PRODUCERS: i64 = 10_000;
 /// The tables whose statistics the test makes stale, and that no prune may read whole.
 const PRUNED_TABLES: [&str; 2] = ["transactions", "producer_ids"];
 
@@ -559,10 +565,13 @@ async fn seq_scans_in_transaction(sweeper: &Client) -> SendResult<Vec<(String, i
 ///
 /// The test makes that state itself, so it does not depend on what earlier tests left:
 /// autovacuum off for both tables, ANALYZE before the rows are seeded, then 40,000
-/// producers idle for 30 years, each with a terminal transaction as old, and reltuples =
-/// 3, relpages = 706 forced on both tables. Asserts: one statement of each prune (a sweep
-/// at pass budget 0) then starts no sequential scan on any table of the prunes, deletes
-/// transactions, and takes no more than three times (plus 1 s) what the next one takes
+/// producers idle for 30 years, each with a terminal transaction as old, and 10,000 idle
+/// as long without one, and reltuples = 3, relpages = 706 forced on both tables. Asserts:
+/// one statement of each prune (a sweep at pass budget 0) then starts no sequential scan
+/// on any table of the prunes, deletes transactions and the 10,000 producers without one
+/// (each checked by the foreign keys that reference kafka.producer_ids: without the
+/// prunes' planner settings, a sequential scan of kafka.producer_ids per deleted id), and
+/// takes no more than three times (plus 1 s) what the next one takes
 /// after ANALYZE (the control, same run, same rows); and so does a third with the
 /// statistics of a kafka.transactions emptied, analyzed and filled again (reltuples = 0
 /// over its pages: every scan of it estimated at one row; the plan that state gave a
@@ -606,20 +615,22 @@ async fn stale_statistics_with(db: &Client, sweeper: &Client, prefix: &str) -> S
     db.batch_execute("ANALYZE kafka.transactions, kafka.producer_ids")
         .await
         .map_err(boxed)?;
+    // The first $2 producers are transactional, each with a terminal transaction; the
+    // other $3 are idempotent producers (no transactional id) without one.
     db.execute(
         "WITH p AS (
              INSERT INTO kafka.producer_ids (producer_id, client_id, transactional_id,
                                              created_at, last_active_at)
-             SELECT base.id - g, $1, $1 || '-' || g, now() - INTERVAL '30 years',
-                    now() - INTERVAL '30 years'
-             FROM generate_series(1, $2::bigint) AS g,
+             SELECT base.id - g, $1, CASE WHEN g <= $2 THEN $1 || '-' || g END,
+                    now() - INTERVAL '30 years', now() - INTERVAL '30 years'
+             FROM generate_series(1, $2::bigint + $3::bigint) AS g,
                   (SELECT -(floor(random() * 1000000)::bigint + 1) * 1000000 AS id) AS base
              RETURNING producer_id, transactional_id)
          INSERT INTO kafka.transactions (transactional_id, producer_id, producer_epoch, state,
                                          last_updated_at)
          SELECT transactional_id, producer_id, 0, 'CompleteCommit', now() - INTERVAL '30 years'
-         FROM p",
-        &[&prefix, &STALE_STATS_PRODUCERS],
+         FROM p WHERE transactional_id IS NOT NULL",
+        &[&prefix, &STALE_STATS_PRODUCERS, &STALE_STATS_IDLE_PRODUCERS],
     )
     .await
     .map_err(boxed)?;
@@ -686,6 +697,14 @@ async fn stale_statistics_with(db: &Client, sweeper: &Client, prefix: &str) -> S
     }
     if after.1 >= before.1 {
         return Err("the sweep pruned no transaction: it does not test the prune".into());
+    }
+    if before.0 - after.0 < STALE_STATS_IDLE_PRODUCERS {
+        return Err(format!(
+            "the sweep pruned {} of the {STALE_STATS_IDLE_PRODUCERS} producers without a \
+             transaction: it does not test the producer prune",
+            before.0 - after.0
+        )
+        .into());
     }
     let limit = control * 3 + Duration::from_secs(1);
     if took > limit {
