@@ -3,6 +3,7 @@
 
 mod drop_extension;
 mod function_settings;
+mod leaves;
 pub(crate) use drop_extension::MAINTENANCE_LOCK_KEY;
 mod lock_order;
 mod lock_races;

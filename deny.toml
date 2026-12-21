@@ -8,7 +8,9 @@
 #
 # Run locally:  cargo deny check           (root crate)
 #               cd kafka_test && cargo deny check
-# CI runs both (see .github/workflows/ci.yml `security` job).
+#               cd fuzz && cargo deny check
+# CI runs all three (see .github/workflows/ci.yml `security` job); kafka_test/
+# and fuzz/ have their own deny.toml (no pg feature graph).
 
 [graph]
 all-features = false

@@ -3,6 +3,7 @@
 //! large backlog.
 
 use super::drop_extension::MAINTENANCE_LOCK_KEY;
+use super::leaves::{hour_leaf, past_leaf, MaintenanceHold};
 use crate::common::{create_producer, TestResult};
 use crate::setup::SystemGucGuard;
 use crate::worker::{boxed, into_test_result, send, session, unique, SendResult};
@@ -42,45 +43,6 @@ struct StopOnDrop(Arc<AtomicBool>);
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
-    }
-}
-
-/// Create the one-hour leaf starting `hour` hours after 2000-01-01 (a year no other
-/// test's leaves use, so these are the oldest leaves) and return its name.
-///
-/// `kafka.create_message_partition` returns 0, creating nothing, when it cannot take its
-/// table locks within 2 s (it warns and leaves the leaf to the next maintenance pass): a
-/// transaction of the worker that has read kafka.messages and is still running, its sweep
-/// working through a backlog an earlier test left, holds them that long. The leaf is then
-/// asked for again, for up to a minute.
-pub(super) async fn hour_leaf(db: &Client, hour: i32) -> SendResult<String> {
-    let started = Instant::now();
-    loop {
-        db.query_one(
-            "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
-             FROM (SELECT timestamptz '2000-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
-            &[&hour],
-        )
-        .await
-        .map_err(boxed)?;
-        let leaf = db
-            .query_opt(
-                "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-                 WHERE lower_bound = timestamptz '2000-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
-                &[&hour],
-            )
-            .await
-            .map_err(boxed)?;
-        if let Some(row) = leaf {
-            return Ok(row.get(0));
-        }
-        if started.elapsed() > Duration::from_secs(60) {
-            return Err(format!(
-                "the leaf of hour {hour} was not created within 60 s \
-                 (kafka.create_message_partition kept giving up its lock wait)"
-            )
-            .into());
-        }
     }
 }
 
@@ -147,21 +109,58 @@ async fn probe_rotation() -> SendResult<()> {
     db.batch_execute("SET statement_timeout = '30s'")
         .await
         .map_err(boxed)?;
+    // The worker's sweep skips while this session holds the lock: it would drop the
+    // droppable leaf before the test's own passes probe for it.
+    let mut hold = MaintenanceHold::take(&db).await?;
     let expired = create_topic(&db, &unique("rot-expired"), 1000).await?;
     let forever = create_topic(&db, &unique("rot-forever"), -1).await?;
+    let mut leaves = Vec::new();
+    let result = probe_rotation_run(&db, &hold, expired, forever, &mut leaves).await;
+    // On every path: the leaves still there (both hold only this test's topics: dropped
+    // as if both were expired) and the topics, whose 1 s window would otherwise give
+    // every later pass row-level expiry items ahead of later tests' topics.
+    for leaf in &leaves {
+        db.query(
+            "SELECT dropped FROM kafka.drop_message_partition(to_regclass($1), ARRAY[$2::int, $3::int])",
+            &[leaf, &expired, &forever],
+        )
+        .await
+        .map_err(boxed)?;
+    }
+    db.execute(
+        "DELETE FROM kafka.topics WHERE id = ANY($1)",
+        &[&vec![expired, forever]],
+    )
+    .await
+    .map_err(boxed)?;
+    hold.release(&db).await?;
+    result?;
+    println!("✅ every probe candidate was reached");
+    Ok(())
+}
+
+async fn probe_rotation_run(
+    db: &Client,
+    hold: &MaintenanceHold,
+    expired: i32,
+    forever: i32,
+    leaves: &mut Vec<String>,
+) -> SendResult<()> {
     let base_hour: i32 = db
         .query_one("SELECT (random() * 8000)::int", &[])
         .await
         .map_err(boxed)?
         .get(0);
-    let kept = hour_leaf(&db, base_hour).await?;
-    let droppable = hour_leaf(&db, base_hour + 1).await?;
-    fill_leaf(&db, expired, base_hour, 0, 20).await?;
-    fill_leaf(&db, forever, base_hour, 0, 20).await?;
-    fill_leaf(&db, expired, base_hour + 1, 20, 20).await?;
+    let kept = hour_leaf(db, hold, base_hour).await?;
+    leaves.push(kept.clone());
+    let droppable = hour_leaf(db, hold, base_hour + 1).await?;
+    leaves.push(droppable.clone());
+    fill_leaf(db, expired, base_hour, 0, 20).await?;
+    fill_leaf(db, forever, base_hour, 0, 20).await?;
+    fill_leaf(db, expired, base_hour + 1, 20, 20).await?;
     println!("Step 0: {kept} (expired + infinite topic), {droppable} (expired topic only)");
 
-    let budget = pass_budget(&db, "0").await?;
+    let budget = pass_budget(db, "0").await?;
     let result: SendResult<()> = async {
         let candidates: i64 = db
             .query_one(
@@ -172,13 +171,22 @@ async fn probe_rotation() -> SendResult<()> {
             .await
             .map_err(boxed)?
             .get(0);
+        // Both of the test's leaves are among them (nothing else sweeps meanwhile): a
+        // run in which the droppable leaf was gone before the first pass proves nothing.
+        if !leaf_exists(db, &droppable).await? || candidates < 2 {
+            return Err(format!(
+                "{droppable} was gone, or not among {candidates} past leaves, before the \
+                 test's first sweep"
+            )
+            .into());
+        }
         let passes = 2 * candidates + 2;
         let mut dropped_after = None;
         for pass in 1..=passes {
             db.query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
                 .await
                 .map_err(boxed)?;
-            if !leaf_exists(&db, &droppable).await? {
+            if !leaf_exists(db, &droppable).await? {
                 dropped_after = Some(pass);
                 break;
             }
@@ -190,7 +198,7 @@ async fn probe_rotation() -> SendResult<()> {
             .into());
         };
         println!("Step 1: {droppable} dropped after {pass} sweep(s) ({candidates} past leaves)");
-        if !leaf_exists(&db, &kept).await? {
+        if !leaf_exists(db, &kept).await? {
             return Err(format!("{kept} must stay").into());
         }
         let left: i64 = db
@@ -208,16 +216,8 @@ async fn probe_rotation() -> SendResult<()> {
     }
     .await;
     let restored = budget.restore().await;
-    // The kept leaf holds only this test's topics: drop it as if both were expired.
-    db.query(
-        "SELECT dropped FROM kafka.drop_message_partition($1::text::regclass, ARRAY[$2::int, $3::int])",
-        &[&kept, &expired, &forever],
-    )
-    .await
-    .map_err(boxed)?;
     result?;
     restored?;
-    println!("✅ every probe candidate was reached");
     Ok(())
 }
 
@@ -246,9 +246,13 @@ async fn blocked_drops() -> SendResult<()> {
         .await
         .map_err(boxed)?
         .get(0);
+    // The worker's sweep skips while this session holds the lock: it would drop the
+    // empty leaves before the reader holds them, and its drops would hold kafka.messages
+    // behind the reader beside the test's own sweep. The test's sweeps re-enter it.
+    let mut hold = MaintenanceHold::take(&db).await?;
     let mut leaves = Vec::new();
     for k in 0..BLOCKED_LEAVES {
-        leaves.push(hour_leaf(&db, base_hour + k).await?);
+        leaves.push(hour_leaf(&db, &hold, base_hour + k).await?);
     }
     println!(
         "Step 0: {} empty past leaves from {}",
@@ -319,6 +323,7 @@ async fn blocked_drops() -> SendResult<()> {
             break;
         }
     }
+    hold.release(&db).await?;
     assert_eq!(
         left, 0,
         "the leaves must be dropped once the reader is gone"
@@ -368,7 +373,10 @@ async fn aborted_rotation() -> SendResult<()> {
         .await
         .map_err(boxed)?
         .get(0);
-    let leaf = hour_leaf(&db, hour).await?;
+    // The worker's sweep skips while this session holds the lock (the test's sweeps
+    // re-enter it): the aborted rows are this test's passes' to delete.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let leaf = hour_leaf(&db, &hold, hour).await?;
     fill_leaf(&db, forever, hour, 0, 1).await?;
     db.execute(
         "INSERT INTO kafka.messages (topic_id, partition_id, partition_offset, value,
@@ -436,6 +444,10 @@ async fn aborted_rotation() -> SendResult<()> {
     )
     .await
     .map_err(boxed)?;
+    db.execute("DELETE FROM kafka.topics WHERE id = $1", &[&forever])
+        .await
+        .map_err(boxed)?;
+    hold.release(&db).await?;
     result?;
     restored?;
     println!("✅ the aborted-row cleanup reached every leaf");
@@ -594,26 +606,13 @@ async fn expiry_items_cost() -> SendResult<()> {
         .await
         .map_err(boxed)?
         .get(0);
+    // The worker's sweep skips while this session holds the lock (the test's sweeps
+    // re-enter it): it would drop a leaf between its creation and its row.
+    let mut hold = MaintenanceHold::take(&db).await?;
     let mut leaves = Vec::new();
     for h in 0..ITEMS_LEAVES {
         let hour = base_hour + h;
-        db.execute(
-            "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
-             FROM (SELECT timestamptz '2002-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
-            &[&hour],
-        )
-        .await
-        .map_err(boxed)?;
-        leaves.push(
-            db.query_one(
-                "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-                 WHERE lower_bound = timestamptz '2002-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
-                &[&hour],
-            )
-            .await
-            .map_err(boxed)?
-            .get::<_, String>(0),
-        );
+        leaves.push(past_leaf(&db, &hold, "2002-01-01 00:00+00", hour, 1).await?);
         db.execute(
             "INSERT INTO kafka.messages (topic_id, partition_id, partition_offset, value, created_at)
              VALUES ($1, 0, $2, 'v'::bytea,
@@ -681,6 +680,7 @@ async fn expiry_items_cost() -> SendResult<()> {
     db.execute("DELETE FROM kafka.topics WHERE id = ANY($1)", &[&topics])
         .await
         .map_err(boxed)?;
+    hold.release(&db).await?;
     result?;
     restored?;
     println!("✅ the current leaf's expired rows were reached within the topics' rotation");
@@ -694,22 +694,42 @@ const PROBED_TOPICS: i32 = 100_000;
 /// What that test's pass may take: the 1.5 s budget, one turn per step (the probe of the
 /// leaf reads one btree descent per topic), and slack for a loaded host. When the expiry
 /// step checked each new trim against every item of its lap, the turn after the probe
-/// took about 5.7 s, which the budget does not see.
+/// took about 5.7 s, which the budget does not see. On a host where the probe of the leaf,
+/// as the test times it, is slow, the limit is the budget plus two such probes (the pass's
+/// own probe and a turn started just within the budget) plus [`PROBE_SLACK`].
 const PROBE_PASS_LIMIT: Duration = Duration::from_millis(4_000);
-/// Passes that test runs at most: the one whose probe finds the trims, the next, whose
-/// expiry turn does the first of them, and one to spare.
-const PROBE_PASSES: usize = 3;
+/// The sweep's built-in pass budget.
+const DEFAULT_PASS_BUDGET: Duration = Duration::from_millis(1_500);
+/// The rest of a pass beside its budget and probes: the other steps' turns.
+const PROBE_SLACK: Duration = Duration::from_millis(1_000);
+/// Passes after the probe's that test allows for its found trims to start: the pass whose
+/// expiry turn adds them to its lap, the one whose turn does the first, and one to spare
+/// (a pass that ends early, behind a waiting session, gives a step no turn).
+const PROBE_PASSES: i64 = 3;
+/// The most passes that test runs: about two minutes at its pass limit. More would mean
+/// other tests left expiry work behind (finite-window topics, expired rows) that the
+/// test would have to wait out.
+const PROBE_MAX_PASSES: i64 = 30;
 
 /// A probe can find a trim for every topic of a kept leaf, and the expiry step adds them
 /// all to its lap in its next turn: that costs O(log n) per trim, not a comparison with
 /// every item already there (T^2/2 for T topics), and the probe replaces only that leaf's
 /// found trims, not a scan of all of them.
 ///
+/// Expiry turns go in (topic, leaf) order from the session's cursor, so the items of
+/// finite-window topics older than the test's (other tests' or leaked ones) come first,
+/// and a pass whose budget the probe spent gives the expiry step one turn: when the first
+/// trim is done depends on them. The test therefore bounds the passes by what can come
+/// first, counted before the first sweep (past leaves older than its own, which the
+/// probes reach first, and up to `3 + leaves + rows / 10 000` turns per older topic with
+/// a window), and asserts the time of every pass.
+///
 /// Asserts: with a past leaf holding one row of each of 100,000 one-second retention
 /// topics and one row of an infinite topic (so the leaf is kept and every short topic is
-/// a trim), each on-demand sweep at the default budget returns within 4 s, and rows of
-/// the topics are expired by the third at the latest (the first when budget is left after
-/// its probe).
+/// a trim), each on-demand sweep at the default budget returns within 4 s (on a host
+/// where the leaf's probe, timed by the test, is slow: the 1.5 s budget, two such
+/// probes and 1 s), and rows of the topics are expired within that bound plus three
+/// passes.
 pub async fn test_sweep_probe_of_many_expired_topics_stays_within_its_budget() -> TestResult {
     into_test_result(probe_of_many_topics().await)
 }
@@ -721,24 +741,21 @@ async fn probe_of_many_topics() -> SendResult<()> {
         .await
         .map_err(boxed)?;
     // The worker's own sweep skips while this session holds the maintenance lock.
-    db.execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed)?;
+    let mut hold = MaintenanceHold::take(&db).await?;
     let prefix = unique("probe-cost");
     let mut leaf = None;
-    let outcome = probe_of_many_topics_run(&db, &prefix, &mut leaf).await;
+    let outcome = probe_of_many_topics_run(&db, &hold, &prefix, &mut leaf).await;
     // On every path: the 100,000 topics (and their rows, by cascade) and the leaf.
     let cleanup = drop_probe_fixture(&db, &prefix, leaf.as_deref()).await;
-    db.execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed)?;
-    let (took, expired) = outcome?;
+    hold.release(&db).await?;
+    let (took, expired, passes, bound, probe) = outcome?;
     cleanup?;
-    if took > PROBE_PASS_LIMIT || expired < 1 {
+    let limit = PROBE_PASS_LIMIT.max(DEFAULT_PASS_BUDGET + 2 * probe + PROBE_SLACK);
+    if took > limit || expired < 1 {
         return Err(format!(
-            "of up to {PROBE_PASSES} passes after a probe found {PROBED_TOPICS} trims the \
-             slowest took {took:?} (limit {PROBE_PASS_LIMIT:?}) and they expired {expired} \
-             of their rows"
+            "of {passes} passes (bound {bound}) after a probe found {PROBED_TOPICS} trims \
+             the slowest took {took:?} (limit {limit:?}, a probe of the leaf {probe:?}) and \
+             they expired {expired} of their rows"
         )
         .into());
     }
@@ -746,14 +763,15 @@ async fn probe_of_many_topics() -> SendResult<()> {
     Ok(())
 }
 
-/// The fixture and the sweep of [`probe_of_many_topics`]; `leaf` is set as soon as the
-/// leaf exists. Returns the slowest sweep's time and how many of the topics' rows the
-/// sweeps expired.
+/// The fixture and the sweeps of [`probe_of_many_topics`]; `leaf` is set as soon as the
+/// leaf exists. Returns the slowest sweep's time, how many of the topics' rows the sweeps
+/// expired, the passes run and their bound, and the faster of two timed probes of the leaf.
 async fn probe_of_many_topics_run(
     db: &Client,
+    hold: &MaintenanceHold,
     prefix: &str,
     leaf: &mut Option<String>,
-) -> SendResult<(Duration, i64)> {
+) -> SendResult<(Duration, i64, i64, i64, Duration)> {
     let forever = create_topic(db, &format!("{prefix}-forever"), -1).await?;
     let mut topics: Vec<i32> = db
         .query(
@@ -767,29 +785,15 @@ async fn probe_of_many_topics_run(
         .iter()
         .map(|r| r.get(0))
         .collect();
-    // A one-hour leaf in 1995, older than every other test's, so the first probe of the
-    // pass reaches it.
+    let first_topic = topics.iter().copied().min().ok_or("no topic created")?;
+    // A one-hour leaf in 1995, older than most other tests' leaves, so the probes reach it
+    // early.
     let hour: i32 = db
         .query_one("SELECT (random() * 8000)::int", &[])
         .await
         .map_err(boxed)?
         .get(0);
-    db.execute(
-        "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
-         FROM (SELECT timestamptz '1995-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
-        &[&hour],
-    )
-    .await
-    .map_err(boxed)?;
-    let name: String = db
-        .query_one(
-            "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-             WHERE lower_bound = timestamptz '1995-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
-            &[&hour],
-        )
-        .await
-        .map_err(boxed)?
-        .get(0);
+    let name = past_leaf(db, hold, "1995-01-01 00:00+00", hour, 1).await?;
     *leaf = Some(name.clone());
     topics.push(forever);
     db.execute(
@@ -801,17 +805,68 @@ async fn probe_of_many_topics_run(
     )
     .await
     .map_err(boxed)?;
-    println!("Step 0: {name} holds {PROBED_TOPICS} expired topics and an infinite one");
+    // The control, on this host now: the probe the sweep runs on the leaf.
+    let mut probe = Duration::MAX;
+    for _ in 0..2 {
+        let started = Instant::now();
+        db.query_one(
+            "SELECT cardinality(topic_ids) FROM kafka.message_partition_contents($1::text::regclass)",
+            &[&name],
+        )
+        .await
+        .map_err(boxed)?;
+        probe = probe.min(started.elapsed());
+    }
+    println!(
+        "Step 0: {name} holds {PROBED_TOPICS} expired topics and an infinite one (a probe of \
+         it takes {probe:?})"
+    );
+
+    // What can take the probes' and the expiry step's turns before the test's first trim:
+    // the past leaves older than the test's (probe candidates first in its rotation), and
+    // per finite-window topic with a lower id two row-level items, one in the DEFAULT
+    // leaf, a found trim per leaf holding its rows, and a turn per 10,000 of its rows.
+    let ahead: i64 = db
+        .query_one(
+            "WITH older AS (
+                 SELECT id FROM kafka.topics WHERE retention_ms >= 0 AND id < $1
+             ), held AS (
+                 SELECT m.topic_id, count(DISTINCT m.tableoid) AS leaves, count(*) AS n
+                 FROM kafka.messages m WHERE m.topic_id IN (SELECT id FROM older)
+                 GROUP BY m.topic_id
+             )
+             SELECT ((SELECT count(*) FROM kafka.message_partitions()
+                      WHERE NOT is_default
+                        AND upper_bound <= (SELECT lower_bound FROM kafka.message_partitions()
+                                            WHERE partition_oid = $2::text::regclass::oid))
+                     + COALESCE((SELECT sum(3 + COALESCE(h.leaves, 0) + COALESCE(h.n, 0) / 10000)
+                                 FROM older o LEFT JOIN held h ON h.topic_id = o.id), 0))::bigint",
+            &[&first_topic, &name],
+        )
+        .await
+        .map_err(boxed)?
+        .get(0);
+    let bound = 1 + ahead + PROBE_PASSES;
+    if bound > PROBE_MAX_PASSES {
+        return Err(format!(
+            "{ahead} probes and expiry turns can come before the test's trims (finite-window \
+             topics and past leaves other tests left behind): more than the test's \
+             {PROBE_MAX_PASSES} passes"
+        )
+        .into());
+    }
 
     // The pass that probes the leaf need not expire a row itself: its trims are found by
     // the probe's turn and done by the expiry step's next one, which falls in the same
     // pass only if budget is left after the probe (on a loaded host, or behind other
     // steps' backlogs in a full run, it is not: the pass took its 1.5 s and expired
-    // nothing). The scheduling guarantee is a turn for the expiry step in every pass, so
-    // the pass after the probe's does a found trim.
+    // nothing). Every pass gives the expiry step a turn, and its lap reaches the first
+    // trim after the items ahead of it.
     let mut slowest = Duration::ZERO;
     let mut expired = 0_i64;
-    for pass in 1..=PROBE_PASSES {
+    let mut passes = 0;
+    while passes < bound {
+        passes += 1;
         let started = Instant::now();
         db.query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
             .await
@@ -826,12 +881,15 @@ async fn probe_of_many_topics_run(
             .await
             .map_err(boxed)?
             .get(0);
-        println!("Step {pass}: the sweep took {took:?}; {expired} of the topics' rows expired");
+        println!(
+            "Step {passes}: the sweep took {took:?}; {expired} of the topics' rows expired \
+             (bound {bound} passes)"
+        );
         if expired > 0 {
             break;
         }
     }
-    Ok((slowest, expired))
+    Ok((slowest, expired, passes, bound, probe))
 }
 
 /// Drop what [`probe_of_many_topics_run`] created, however far it got: the leaf (when
@@ -1363,9 +1421,12 @@ async fn kept_leaf_trims() -> SendResult<()> {
         .await
         .map_err(boxed)?
         .get(0);
+    // The worker's sweep skips while this session holds the lock (the test's sweeps
+    // re-enter it): the trims are this test's passes' to find and do.
+    let mut hold = MaintenanceHold::take(&db).await?;
     let mut leaves = Vec::new();
     for k in 0..KEPT_LEAVES {
-        leaves.push(hour_leaf(&db, base_hour + k).await?);
+        leaves.push(hour_leaf(&db, &hold, base_hour + k).await?);
         fill_leaf(&db, forever, base_hour + k, i64::from(k) * 3, 3).await?;
         fill_leaf(&db, long, base_hour + k, i64::from(k) * 3, 3).await?;
     }
@@ -1460,6 +1521,7 @@ async fn kept_leaf_trims() -> SendResult<()> {
     )
     .await
     .map_err(boxed)?;
+    hold.release(&db).await?;
     result?;
     restored?;
     println!("✅ every found trim was done");
@@ -1626,16 +1688,11 @@ async fn deferred_drop_after_raise() -> SendResult<()> {
     // (every 60 s) skips while this session holds it, so it can neither drop the
     // expired leaf before the reader holds its lock nor do the deferred drop; this
     // session's sweeps re-enter it.
-    db.execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed)?;
+    let mut hold = MaintenanceHold::take(&db).await?;
     let mut made = DeferredDropFixture::default();
-    let result = deferred_drop_steps(&db, &mut made).await;
+    let result = deferred_drop_steps(&db, &hold, &mut made).await;
     let cleaned = made.cleanup(&db).await;
-    let unlocked = db
-        .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed);
+    let unlocked = hold.release(&db).await;
     result?;
     cleaned?;
     unlocked?;
@@ -1676,7 +1733,11 @@ impl DeferredDropFixture {
     }
 }
 
-async fn deferred_drop_steps(db: &Client, made: &mut DeferredDropFixture) -> SendResult<()> {
+async fn deferred_drop_steps(
+    db: &Client,
+    hold: &MaintenanceHold,
+    made: &mut DeferredDropFixture,
+) -> SendResult<()> {
     let raised = create_topic(db, &unique("deferred-raised"), ONE_DAY_MS).await?;
     made.topics.push(raised);
     let forever = create_topic(db, &unique("deferred-forever"), -1).await?;
@@ -1687,9 +1748,9 @@ async fn deferred_drop_steps(db: &Client, made: &mut DeferredDropFixture) -> Sen
         .await
         .map_err(boxed)?
         .get(0);
-    let leaf = hour_leaf(db, hour).await?;
+    let leaf = hour_leaf(db, hold, hour).await?;
     made.leaves.push(leaf.clone());
-    let next = hour_leaf(db, hour + 1).await?;
+    let next = hour_leaf(db, hold, hour + 1).await?;
     made.leaves.push(next.clone());
     fill_leaf(db, raised, hour, 0, DEFERRED_ROWS).await?;
     fill_leaf(db, forever, hour + 1, 0, DEFERRED_ROWS).await?;

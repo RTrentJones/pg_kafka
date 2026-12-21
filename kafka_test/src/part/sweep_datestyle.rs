@@ -1,7 +1,7 @@
 //! The retention sweep under a session DateStyle that prints zone abbreviations.
 
-use super::drop_extension::MAINTENANCE_LOCK_KEY;
-use super::sweep_budget::{create_topic, fill_leaf, hour_leaf};
+use super::leaves::{hour_leaf, MaintenanceHold};
+use super::sweep_budget::{create_topic, fill_leaf};
 use crate::common::TestResult;
 use crate::worker::{boxed, into_test_result, session, unique, SendResult};
 use tokio_postgres::Client;
@@ -42,17 +42,12 @@ async fn datestyle_sweep() -> SendResult<()> {
         .map_err(boxed)?;
     // The worker's own sweep (every 60 s, default DateStyle) skips while this session
     // holds the lock, so only this session's sweeps can delete the rows; those re-enter it.
-    db.execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed)?;
+    let mut hold = MaintenanceHold::take(&db).await?;
     let mut topics = Vec::new();
     let mut leaves = Vec::new();
-    let result = run(&db, &mut topics, &mut leaves).await;
+    let result = run(&db, &hold, &mut topics, &mut leaves).await;
     let cleaned = cleanup(&db, &topics, &leaves).await;
-    let unlocked = db
-        .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed);
+    let unlocked = hold.release(&db).await;
     result?;
     cleaned?;
     unlocked?;
@@ -60,7 +55,12 @@ async fn datestyle_sweep() -> SendResult<()> {
     Ok(())
 }
 
-async fn run(db: &Client, topics: &mut Vec<i32>, leaves: &mut Vec<String>) -> SendResult<()> {
+async fn run(
+    db: &Client,
+    hold: &MaintenanceHold,
+    topics: &mut Vec<i32>,
+    leaves: &mut Vec<String>,
+) -> SendResult<()> {
     // An hour of 1999 (20 to 8020 hours before 2000): the other tests that create leaves
     // there are sequential part tests that drop them, so no other test's leaves are there.
     let base: i32 = db
@@ -74,7 +74,7 @@ async fn run(db: &Client, topics: &mut Vec<i32>, leaves: &mut Vec<String>) -> Se
         let forever = create_topic(db, &unique("datestyle-forever"), -1).await?;
         topics.push(forever);
         let hour = base + k;
-        leaves.push(hour_leaf(db, hour).await?);
+        leaves.push(hour_leaf(db, hold, hour).await?);
         fill_leaf(db, short, hour, 0, ROWS).await?;
         fill_leaf(db, forever, hour, 0, ROWS).await?;
         let leaf = &leaves[leaves.len() - 1];

@@ -3,7 +3,9 @@
 # with only the crate itself (src/, licenses, README); the codegen workspace member and the
 # integration tests (testcontainers) are left out. Changes on top of that rev: the CompactString
 # decoders refuse a string longer than i16::MAX bytes (protocol/types.rs, StringTooLong), as Kafka's
-# generated readers do at every version. See ../../Cargo.toml [patch.crates-io].
+# generated readers do at every version; and the crate is not linted here: #![allow(warnings)] at
+# the top of src/lib.rs and the [lints.rust] table below (both explained where they are). See
+# ../../Cargo.toml [patch.crates-io].
 [package]
 name = "kafka-protocol"
 version = "0.17.0"
