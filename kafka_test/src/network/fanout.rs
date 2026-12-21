@@ -1035,11 +1035,13 @@ pub async fn test_incremental_alter_configs_of_a_repeated_topic_is_answered_quic
     Ok(())
 }
 
-/// A transactional producer's id and epoch for a fresh transactional id.
+/// A transactional producer's id and epoch for a fresh transactional id. Its transaction
+/// timeout (300 s) outlasts every test that uses it: a test that runs past it would see its
+/// own transaction aborted and its final EndTxn answered INVALID_PRODUCER_EPOCH.
 async fn transactional_producer(ctx: &TestContext) -> DynResult<(String, i64, i16)> {
     let txn = format!("{}-txn", ctx.unique_group("net-fan").await);
     let mut w = Wire::connect().await?;
-    let (code, pid, epoch) = w.init_producer_id(Some(&txn), 60_000).await?;
+    let (code, pid, epoch) = w.init_producer_id(Some(&txn), 300_000).await?;
     assert_eq!(code, 0);
     Ok((txn, pid, epoch))
 }

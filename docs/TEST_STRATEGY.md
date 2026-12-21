@@ -14,10 +14,10 @@ they match the commit they are in.
 
 | Suite | Count | Coverage |
 |-------|-------|----------|
-| Unit Tests | <!--gen:tests-unit-->1244<!--/gen--> | Core logic, handlers, storage, protocol, shadow (`src/`, includes in-module proptest fuzz harnesses) |
+| Unit Tests | <!--gen:tests-unit-->1250<!--/gen--> | Core logic, handlers, storage, protocol, shadow (`src/`, includes in-module proptest fuzz harnesses) |
 | Property Tests | <!--gen:tests-property-->10<!--/gen--> | `tests/property_tests.rs`: proptest round-trips of the kafka-protocol crate's header and field encodings that pg_kafka relies on (no pg_kafka code) |
-| E2E Tests | <!--gen:tests-e2e-->550<!--/gen--> | Full protocol integration (`kafka_test/`, per category [below](#e2e-test-categories)) |
-| **Total** | **<!--gen:tests-total-->1804<!--/gen-->** | |
+| E2E Tests | <!--gen:tests-e2e-->553<!--/gen--> | Full protocol integration (`kafka_test/`, per category [below](#e2e-test-categories)) |
+| **Total** | **<!--gen:tests-total-->1813<!--/gen-->** | |
 
 The generator counts with (none of these needs a running broker):
 
@@ -66,7 +66,7 @@ Generated from `kafka_test --list` (what each category covers: CLAUDE.md, "Test 
 <!--gen:tests-e2e-categories-->
 | Category | Tests |
 |----------|-------|
-| `admin` | 29 |
+| `admin` | 32 |
 | `producer` | 8 |
 | `consumer` | 7 |
 | `offset_management` | 19 |
@@ -88,7 +88,7 @@ Generated from `kafka_test --list` (what each category covers: CLAUDE.md, "Test 
 | `auth` | 16 |
 | `network` | 71 |
 | `worker` | 16 |
-| **Total** | **550** |
+| **Total** | **553** |
 <!--/gen-->
 
 ### Running E2E Tests
