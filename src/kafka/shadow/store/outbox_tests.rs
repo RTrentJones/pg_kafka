@@ -91,10 +91,20 @@ fn run_step(step: &mut dyn FnMut() -> bool) -> std::result::Result<(), String> {
 /// One ack application and metrics write whose transaction committed (the worker's
 /// tick, without the poll).
 fn drain(h: &Harness) -> usize {
+    drain_at(h, Instant::now())
+}
+
+/// [`drain`] with the metrics write at `now`.
+fn drain_at(h: &Harness, now: Instant) -> usize {
     let applied = h.store.drain_forward_acks();
-    h.store.write_metrics(run_step);
+    h.store.write_metrics_at(now, run_step);
     h.store.commit_applied_acks();
     applied
+}
+
+/// A while after a write that found every row held: the next write is due.
+fn after_the_pause() -> Instant {
+    Instant::now() + crate::kafka::shadow::metrics_pacing::COUNTS_RETRY_PAUSE
 }
 
 /// The requests run so far count as committed (their batch committed), as after the
@@ -1283,8 +1293,9 @@ fn a_held_metrics_row_keeps_its_counts_for_a_later_tick() {
     sent_records(&h);
     h.acks.send(ok_ack(RowKey::new(T, 0, 100), 1)).unwrap();
     h.acks.send(ok_ack(RowKey::new(T, 1, 5), 2)).unwrap();
+    // The first write found only the held row: the next one waits for the pause.
     assert_eq!(
-        drain(&h),
+        drain_at(&h, after_the_pause()),
         2,
         "the acks are applied while the metrics row is held"
     );
@@ -1313,6 +1324,131 @@ fn a_held_metrics_row_keeps_its_counts_for_a_later_tick() {
     assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 1);
     assert_eq!(s.metrics[&(T, 0)].last_forwarded_offset, Some(100));
     assert_eq!(s.metrics[&(T, 1)].messages_forwarded, 1);
+}
+
+/// Counts kept in memory for more partitions than one write covers (a long hold over
+/// many partitions): they reach the table a chunk a tick, each partition's whole, in
+/// statements of at most COUNTS_WRITE_CHUNK partitions, exactly once, through a tick
+/// that rolls back and while some of the partitions get new counts meanwhile.
+#[test]
+fn a_catch_up_over_many_partitions_is_written_in_chunks_exactly_once() {
+    use crate::kafka::shadow::metrics_pacing::COUNTS_WRITE_CHUNK;
+    let h = async_harness(64);
+    let partitions = i32::try_from(COUNTS_WRITE_CHUNK * 2 + COUNTS_WRITE_CHUNK / 2).unwrap();
+    {
+        let mut unwritten = lock(&h.store.unwritten_metrics);
+        let mut s = h.store.db().state();
+        for p in 0..partitions {
+            unwritten.insert(
+                (T, p),
+                MetricsDelta {
+                    forwarded: 3,
+                    last_forwarded_offset: 2,
+                    last_forwarded_at: Some(1_000),
+                    ..MetricsDelta::default()
+                },
+            );
+            // Half the partitions have a row (the update), half have none (the insert).
+            if p % 2 == 0 {
+                s.metrics.insert(
+                    (T, p),
+                    crate::kafka::shadow::outbox::fake::FakeMetrics::default(),
+                );
+            }
+        }
+    }
+    let forwarded = |h: &Harness| -> Vec<i64> {
+        let s = h.store.db().state();
+        (0..partitions)
+            .map(|p| s.metrics.get(&(T, p)).map_or(0, |m| m.messages_forwarded))
+            .collect()
+    };
+
+    // The first tick: one chunk, the lowest partitions, each whole.
+    drain(&h);
+    let after_one = forwarded(&h);
+    assert!(after_one[..COUNTS_WRITE_CHUNK].iter().all(|f| *f == 3));
+    assert!(after_one[COUNTS_WRITE_CHUNK..].iter().all(|f| *f == 0));
+    assert_eq!(
+        lock(&h.store.unwritten_metrics).len(),
+        COUNTS_WRITE_CHUNK + COUNTS_WRITE_CHUNK / 2
+    );
+
+    // A tick that rolls back: its writes are undone and its chunk is written again.
+    let before = h.store.db().state().metrics.clone();
+    h.store.drain_forward_acks();
+    assert_eq!(h.store.write_metrics(run_step), None);
+    h.store.db().state().metrics = before;
+
+    // Meanwhile partition 0 (written) and the last one (not yet) get new counts.
+    seed_rows(
+        &h.store,
+        &[RowKey::new(T, 0, 10), RowKey::new(T, partitions - 1, 10)],
+    );
+    h.store.poll_and_forward_outbox().unwrap();
+    sent_records(&h);
+    h.acks.send(ok_ack(RowKey::new(T, 0, 10), 1)).unwrap();
+    h.acks
+        .send(ok_ack(RowKey::new(T, partitions - 1, 10), 2))
+        .unwrap();
+    for _ in 0..3 {
+        drain(&h);
+    }
+    let s = h.store.db().state();
+    for p in 0..partitions {
+        let expected = if p == 0 || p == partitions - 1 { 4 } else { 3 };
+        assert_eq!(
+            s.metrics[&(T, p)].messages_forwarded,
+            expected,
+            "partition {p} counted exactly once"
+        );
+    }
+    assert_eq!(
+        s.metrics[&(T, partitions - 1)].last_forwarded_offset,
+        Some(10)
+    );
+    assert_eq!(
+        s.metrics_largest_write, COUNTS_WRITE_CHUNK,
+        "no statement covers more than a chunk"
+    );
+    // One update a tick: the first, the rolled-back one, then two for the 1 500 left
+    // (the third tick has nothing to write).
+    assert_eq!(s.metrics_calls.0, 4, "one update statement a tick");
+    drop(s);
+    assert!(lock(&h.store.unwritten_metrics).is_empty());
+}
+
+/// A write that finds every row it was to update held by another transaction waits
+/// COUNTS_RETRY_PAUSE before probing them again (not every tick), logs nothing, and
+/// writes the counts once the rows are free.
+#[test]
+fn a_write_that_finds_every_row_held_waits_before_the_next() {
+    use crate::kafka::shadow::metrics_pacing::COUNTS_RETRY_PAUSE;
+    let h = async_harness(64);
+    let t0 = Instant::now();
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 0), t0), None);
+    h.store.db().state().held_metrics.insert((T, 0));
+    assert_eq!(
+        deliver_at(&h, RowKey::new(T, 0, 1), t0),
+        None,
+        "nothing logged"
+    );
+    let calls = h.store.db().state().metrics_calls.0;
+    for i in 0..10 {
+        let now = t0 + COUNTS_RETRY_PAUSE.saturating_sub(Duration::from_millis(1));
+        assert_eq!(deliver_at(&h, RowKey::new(T, 0, 2 + i), now), None);
+    }
+    assert_eq!(
+        h.store.db().state().metrics_calls.0,
+        calls,
+        "no probe of the held row inside the pause"
+    );
+    h.store.db().state().held_metrics.clear();
+    let t1 = t0 + COUNTS_RETRY_PAUSE;
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 12), t1), None);
+    let s = h.store.db().state();
+    assert_eq!(s.metrics_calls.0, calls + 1);
+    assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 13, "counted once");
 }
 
 /// One delivery of `key` applied by a committed tick whose metrics write runs at `now`.
@@ -1565,7 +1701,7 @@ fn last_forwarded_at_is_the_delivery_time_not_the_write_time() {
     drain(&h);
     assert!(h.store.db().state().metrics.is_empty());
     h.store.db().state().held_metrics.clear();
-    drain(&h);
+    drain_at(&h, after_the_pause());
     let expected = i64::try_from(hour_ago.duration_since(UNIX_EPOCH).unwrap().as_micros()).unwrap();
     assert_eq!(late.at_micros(), expected);
     let s = h.store.db().state();
@@ -1661,11 +1797,11 @@ fn a_settling_tick_is_due_only_while_acks_or_counts_are_left() {
     drain(&h);
     assert_eq!(h.store.db().row(key).unwrap().external_offset, Some(9));
     assert!(
-        h.store.settling_tick_due(OUTBOX_POLL_INTERVAL),
-        "a count is left"
+        !h.store.settling_tick_due(OUTBOX_POLL_INTERVAL),
+        "the write found only held rows: it waits for the pause"
     );
     h.store.db().state().held_metrics.clear();
-    drain(&h);
+    drain_at(&h, after_the_pause());
     assert_eq!(h.store.db().state().metrics[&(T, 0)].messages_forwarded, 1);
     assert!(!h.store.settling_tick_due(OUTBOX_POLL_INTERVAL));
     assert!(!h.store.settling_tick_due(Duration::from_secs(3600)));

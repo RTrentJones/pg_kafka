@@ -13,9 +13,15 @@
 //! long as they like without stopping anything that matters: its rows are counters.
 //! So its statements run last in the tick, each in a subtransaction of its own under a
 //! 1 ms `lock_timeout`, and how they end never changes when the next tick runs. A write
-//! that did not get its locks is tried again after [`COUNTS_RETRY_PAUSE`]; the counts
-//! wait in memory. Whatever is held, the DB thread spends at most about a millisecond a
-//! second on it.
+//! that did not get its locks, or found every row it was to update held, is tried again
+//! after [`COUNTS_RETRY_PAUSE`]; the counts wait in memory. Whatever is held, the DB
+//! thread spends on it at most a lock wait of about a millisecond, or one write's
+//! probes, a second.
+//!
+//! One write covers at most [`COUNTS_WRITE_CHUNK`] partitions ([`next_counts_chunk`]),
+//! so its cost stays bounded however many partitions have counts: after a long hold
+//! over many partitions, the counts kept meanwhile reach the table a chunk a tick, each
+//! partition's whole, never part of them.
 //!
 //! The rows of deleted topics are removed by a sweep ([`OrphanSweep`]): the table has no
 //! foreign key to `kafka.topics`, and DeleteTopics does not delete them itself (it would
@@ -24,8 +30,64 @@
 use std::time::{Duration, Instant};
 
 /// How long the counts stay in memory after a write that failed (its lock wait ran out,
-/// or any other error) before the next attempt.
+/// or any other error), or that found every row it was to update held, before the next
+/// attempt.
 pub const COUNTS_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Most partitions one write of the counts covers (one statement each for the update
+/// and the insert of missing rows), and so one outbox tick. A write costs about 10 to
+/// 15 µs a partition (a primary-key probe, a lock and an update): a catch-up after a
+/// hold over 100 000 partitions was one statement of over a second on the DB thread; in
+/// chunks it is about 13 ms a tick (on the test host). It equals the default outbox batch (`pg_kafka.shadow_batch_size`), so
+/// a tick's acks usually fit in one write.
+pub const COUNTS_WRITE_CHUNK: usize = 1_000;
+
+/// The partitions the next write of the counts covers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CountsChunk {
+    /// At most [`COUNTS_WRITE_CHUNK`] partitions, in key order (two writes never lock
+    /// the same rows in another order).
+    pub keys: Vec<(i32, i32)>,
+    /// Where the chunk ended in the rotation: the next one starts after it.
+    pub last: Option<(i32, i32)>,
+}
+
+/// Choose at most `max` of the partitions with counts (`keys`, distinct) for the next
+/// write: the first in key order after `after` (where the last write ended), wrapping
+/// round to the lowest keys. Every partition is reached within `keys / max` writes,
+/// however often the others get new counts. Cost: one pass over `keys` and a
+/// selection, no sort of them all.
+pub fn next_counts_chunk(
+    keys: impl IntoIterator<Item = (i32, i32)>,
+    after: Option<(i32, i32)>,
+    max: usize,
+) -> CountsChunk {
+    let mut ahead: Vec<(i32, i32)> = Vec::new();
+    let mut behind: Vec<(i32, i32)> = Vec::new();
+    for key in keys {
+        if after.is_none_or(|after| key > after) {
+            ahead.push(key);
+        } else {
+            behind.push(key);
+        }
+    }
+    keep_lowest(&mut ahead, max);
+    keep_lowest(&mut behind, max - ahead.len());
+    let last = behind.iter().max().or_else(|| ahead.iter().max()).copied();
+    ahead.append(&mut behind);
+    ahead.sort_unstable();
+    CountsChunk { keys: ahead, last }
+}
+
+/// Keep the `n` lowest of `keys`, in no particular order.
+fn keep_lowest(keys: &mut Vec<(i32, i32)>, n: usize) {
+    if keys.len() > n {
+        if n > 0 {
+            keys.select_nth_unstable(n - 1);
+        }
+        keys.truncate(n);
+    }
+}
 
 /// Least time between two orphan sweeps, and the wait before a sweep that left rows
 /// (held by another transaction, or beyond its batch) runs again. A sweep reads the
@@ -57,6 +119,16 @@ impl CountsPause {
     /// A write succeeded.
     pub fn succeeded(&mut self) {
         *self = Self::default();
+    }
+
+    /// A write ran at `now` but every row it was to update is held by another
+    /// transaction: nothing to log, but the next write waits as after a failure (it
+    /// would probe the same held rows every tick).
+    pub fn all_held(&mut self, now: Instant) {
+        *self = Self {
+            until: Some(now + COUNTS_RETRY_PAUSE),
+            failures: 0,
+        };
     }
 
     /// A write failed at `now`. Returns whether to log it: the first failure, then the
@@ -160,6 +232,85 @@ mod tests {
             pause.failed(t0),
             "a failure after a success is logged again"
         );
+    }
+
+    #[test]
+    fn a_write_that_found_every_row_held_pauses_without_counting_a_failure() {
+        let t0 = Instant::now();
+        let mut pause = CountsPause::default();
+        assert!(pause.failed(t0));
+        pause.all_held(t0);
+        assert!(!pause.due(t0 + just_before(COUNTS_RETRY_PAUSE)));
+        assert!(pause.due(t0 + COUNTS_RETRY_PAUSE));
+        assert!(
+            pause.failed(t0),
+            "a failure after a held write is the first of a run, and logged"
+        );
+    }
+
+    fn keys(n: i32) -> Vec<(i32, i32)> {
+        (0..n).map(|i| (i / 10, i % 10)).collect()
+    }
+
+    #[test]
+    fn a_chunk_is_the_next_keys_in_order_and_wraps_round() {
+        // All of them when they fit, in key order.
+        let mut shuffled = keys(25);
+        shuffled.reverse();
+        let chunk = next_counts_chunk(shuffled.clone(), None, 100);
+        assert_eq!(chunk.keys, keys(25));
+        // The first `max` from the start.
+        let chunk = next_counts_chunk(shuffled.clone(), None, 10);
+        assert_eq!(chunk.keys, keys(10));
+        assert_eq!(chunk.last, Some((0, 9)));
+        // The next ones after the last write's end.
+        let chunk = next_counts_chunk(shuffled.clone(), chunk.last, 10);
+        assert_eq!(chunk.keys, keys(20)[10..].to_vec());
+        assert_eq!(chunk.last, Some((1, 9)));
+        // Wrapping round: the five left, then the lowest five, in key order.
+        let chunk = next_counts_chunk(shuffled.clone(), chunk.last, 10);
+        let mut expected = keys(25)[20..].to_vec();
+        expected.extend(keys(5));
+        expected.sort_unstable();
+        assert_eq!(chunk.keys, expected);
+        assert_eq!(
+            chunk.last,
+            Some((0, 4)),
+            "the rotation ended in the wrapped part"
+        );
+        // A cursor past every key starts from the lowest.
+        let chunk = next_counts_chunk(shuffled, Some((99, 0)), 3);
+        assert_eq!(chunk.keys, keys(3));
+        assert_eq!(chunk.last, Some((0, 2)));
+        assert_eq!(
+            next_counts_chunk(Vec::new(), Some((1, 1)), 3),
+            CountsChunk::default()
+        );
+    }
+
+    #[test]
+    fn every_partition_is_written_within_its_share_of_writes_however_busy_the_others() {
+        // 10 000 partitions with counts; the lowest 1 000 get new counts before every
+        // write (they never leave the set). Each partition is still written within
+        // 10 000 / 1 000 + 1 writes, and none twice before all were reached once.
+        let all = keys(10_000);
+        let mut pending: std::collections::BTreeSet<(i32, i32)> = all.iter().copied().collect();
+        let mut written: std::collections::HashMap<(i32, i32), usize> =
+            std::collections::HashMap::new();
+        let mut after = None;
+        for write in 0..11 {
+            pending.extend(all[..1_000].iter().copied());
+            let chunk = next_counts_chunk(pending.iter().copied(), after, 1_000);
+            assert!(chunk.keys.len() <= 1_000);
+            assert!(chunk.keys.windows(2).all(|w| w[0] < w[1]), "in key order");
+            for key in &chunk.keys {
+                pending.remove(key);
+                written.entry(*key).or_insert(write);
+            }
+            after = chunk.last;
+        }
+        assert_eq!(written.len(), all.len(), "every partition reached");
+        assert!(written.values().all(|w| *w < 11));
     }
 
     #[test]

@@ -383,6 +383,11 @@ is up to three steps, each in a subtransaction of its own under a `lock_timeout`
 
 1. Add the counts to the partitions' existing rows, each locked `FOR UPDATE SKIP LOCKED`. A row
    another session holds is skipped and its counts stay in memory until a write finds it free.
+   A write covers at most 1,000 partitions (about 13 ms on the test host), the next in key order after where the
+   last one ended, wrapping round, each partition's counts whole; the others wait in memory for
+   the next ticks. So after a long hold over many partitions the catch-up is spread over ticks
+   (100,000 partitions: 100 ticks) instead of one statement that stopped the DB thread for over a
+   second, and every partition is reached within its share of them however busy the others are.
 2. Only if a partition has no row yet: insert those rows. This is the one statement that can meet
    a row inserted by a transaction still open (an insert waits for that transaction whatever its
    `ON CONFLICT` says); it then gives up after the 1 ms, and step 1's updates stand. A partition
@@ -395,7 +400,7 @@ What can be held, and what it costs:
 |-------------------------|-----------|-----------------------|
 | `LOCK TABLE` in ACCESS SHARE, ROW SHARE, ROW EXCLUSIVE or SHARE UPDATE EXCLUSIVE mode (also autovacuum, `ANALYZE`, `REINDEX CONCURRENTLY`) | Not affected (no conflict with the write's ROW EXCLUSIVE) | None |
 | `LOCK TABLE` in SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE or ACCESS EXCLUSIVE mode; `VACUUM FULL`, `ALTER TABLE`, `TRUNCATE`, `REINDEX`; any of them queued behind a reader's open transaction | Step 1 gives up after 1 ms; every count stays in memory | 1 ms per attempt, one attempt a second |
-| A partition's row (`SELECT ... FOR UPDATE`, `UPDATE`, `DELETE` in an open transaction) | That partition is skipped; the others are written | None |
+| A partition's row (`SELECT ... FOR UPDATE`, `UPDATE`, `DELETE` in an open transaction) | That partition is skipped; the others are written | None; a write that found every row it was to update held waits a second before the next, as after a failure |
 | A row inserted by an open transaction for a partition that has counts and no row yet | Step 2 gives up after 1 ms; the partitions that have a row are written by step 1 | 1 ms per attempt, one attempt a second |
 
 A write that failed (a lock wait that ran out, or any other error) is tried again one second
@@ -403,8 +408,12 @@ later, not at the next tick, and is logged at the 1st, 2nd, 4th, 8th... failure 
 (`Shadow metrics: counts not written ...`). So whatever is held on the table, for however long,
 the acks are applied and the records claimed and forwarded as if nothing were, sync-mode responses
 are released as usual, and the counters catch up, exactly once, within about a second of the
-holder's commit or rollback. `last_forwarded_at` is when the forwarder learned of the partition's
-latest delivery, not when its count reached the table.
+holder's commit or rollback (more partitions than a write covers: a write a tick, 250 ms, after
+that). `last_forwarded_at` is when the forwarder learned of the partition's latest delivery, not
+when its count reached the table. It is a `TIMESTAMP`, local time in the worker's `TimeZone`, and
+moves only to a later delivery, compared as instants: when the clocks go back, a later delivery
+has an earlier local time, and the column follows it (a stored time from the repeated hour is taken
+as the earlier of the two instants it can stand for).
 
 The table has no foreign key to `kafka.topics`, and DeleteTopics does not touch it (a delete inside
 the request would wait for a held row, on the DB thread). The worker removes the rows of deleted

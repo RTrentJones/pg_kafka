@@ -52,7 +52,7 @@
 
 use super::config::{SyncMode, TopicConfigCache, TopicShadowConfig, WriteMode};
 use super::license::LicenseValidator;
-use super::metrics_pacing::{CountsPause, OrphanSweep};
+use super::metrics_pacing::{next_counts_chunk, CountsPause, OrphanSweep, COUNTS_WRITE_CHUNK};
 use super::outbox::{
     MetricsDelta, MetricsDeltas, OrphansDeleted, OutboxClaim, ShadowDb, SpiShadowDb,
     OUTBOX_MAX_BACKOFF_MS,
@@ -208,6 +208,9 @@ pub struct ShadowStore<S: KafkaStore, D: ShadowDb = SpiShadowDb> {
     staged_metrics: Mutex<StagedMetrics>,
     /// The pause of the counts write after one that failed.
     counts_pause: Mutex<CountsPause>,
+    /// Where the last counts write's chunk ended: the next one starts after it
+    /// (`metrics_pacing::next_counts_chunk`).
+    counts_cursor: Mutex<Option<(i32, i32)>>,
     /// When the rows of deleted topics are next removed from `kafka.shadow_metrics`.
     orphan_sweep: Mutex<OrphanSweep>,
     /// The schema epoch: moved by [`forget_dropped_schema`](Self::forget_dropped_schema).
@@ -252,6 +255,9 @@ struct StagedMetrics {
     settled: Vec<(i32, i32)>,
     /// Partitions that have no row yet (the update step found none).
     missing: Vec<(i32, i32)>,
+    /// Partitions whose row another transaction holds (the update step skipped it):
+    /// their counts wait in memory.
+    held: usize,
     /// What the orphan sweep found, if it ran.
     swept: Option<OrphansDeleted>,
 }
@@ -343,6 +349,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             unwritten_metrics: Mutex::new(HashMap::new()),
             staged_metrics: Mutex::new(StagedMetrics::default()),
             counts_pause: Mutex::new(CountsPause::default()),
+            counts_cursor: Mutex::new(None),
             orphan_sweep: Mutex::new(OrphanSweep::new(Instant::now())),
             epoch: AtomicU64::new(0),
             reset_pending: AtomicBool::new(false),
@@ -1198,7 +1205,14 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 result = run(&mut || self.insert_missing_metrics());
             }
             match result {
-                Ok(()) => lock(&self.counts_pause).succeeded(),
+                Ok(()) => {
+                    let staged = lock(&self.staged_metrics);
+                    if staged.held > 0 && staged.settled.is_empty() && staged.missing.is_empty() {
+                        lock(&self.counts_pause).all_held(now);
+                    } else {
+                        lock(&self.counts_pause).succeeded();
+                    }
+                }
                 Err(e) => {
                     if lock(&self.counts_pause).failed(now) {
                         warnings.push(format!(
@@ -1242,23 +1256,50 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
     /// partitions' existing rows and note which partitions have none. With
     /// `pg_kafka.shadow_metrics_enabled` off nothing is written and the unwritten
     /// counts are dropped. Returns whether the statement ran.
+    ///
+    /// It covers at most [`COUNTS_WRITE_CHUNK`] of the partitions with counts (those
+    /// not written yet and the tick's acks'), the next in key order after where the
+    /// last write ended (`next_counts_chunk`). Each partition's counts are taken whole;
+    /// the others' stay in `unwritten_metrics` (the tick's acks' join them once the
+    /// tick commits) for the next ticks.
     fn add_metrics_to_db(&self) -> bool {
         if !self.db.settings().metrics_enabled {
             lock(&self.unwritten_metrics).clear();
             return true;
         }
-        let mut deltas: MetricsDeltas = lock(&self.unwritten_metrics).clone();
-        if let Some(staged) = lock(&self.staged_acks).as_ref() {
-            for (partition, delta) in &staged.metrics {
-                deltas.entry(*partition).or_default().merge(delta);
-            }
-        }
+        let (deltas, last): (MetricsDeltas, _) = {
+            let unwritten = lock(&self.unwritten_metrics);
+            let staged_acks = lock(&self.staged_acks);
+            let acks = staged_acks.as_ref().map(|staged| &staged.metrics);
+            let keys = unwritten.keys().copied().chain(
+                acks.into_iter()
+                    .flat_map(|acks| acks.keys().copied())
+                    .filter(|key| !unwritten.contains_key(key)),
+            );
+            let chunk = next_counts_chunk(keys, *lock(&self.counts_cursor), COUNTS_WRITE_CHUNK);
+            let deltas = chunk
+                .keys
+                .iter()
+                .map(|key| {
+                    let mut delta = unwritten.get(key).copied().unwrap_or_default();
+                    if let Some(ack) = acks.and_then(|acks| acks.get(key)) {
+                        delta.merge(ack);
+                    }
+                    (*key, delta)
+                })
+                .collect();
+            (deltas, chunk.last)
+        };
         if deltas.is_empty() {
             return true;
         }
         match self.db.add_metrics(&sorted_deltas(&deltas, None)) {
             Ok(added) => {
+                *lock(&self.counts_cursor) = last;
                 let mut staged = lock(&self.staged_metrics);
+                staged.held = deltas
+                    .len()
+                    .saturating_sub(added.written.len() + added.missing.len());
                 staged.deltas = deltas;
                 staged.settled = added.written;
                 staged.missing = added.missing;

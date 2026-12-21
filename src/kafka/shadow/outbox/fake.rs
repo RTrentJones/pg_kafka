@@ -94,6 +94,8 @@ pub struct State {
     pub metrics_table_locked: bool,
     /// How many times each metrics statement ran (`add`, `insert`, `delete`).
     pub metrics_calls: (usize, usize, usize),
+    /// The most partitions one `add_metrics` or `insert_metrics` call was given.
+    pub metrics_largest_write: usize,
     /// What `current_transaction_id` returns.
     pub current_xid: u32,
     /// Xids `transaction_committed` reports as committed.
@@ -342,6 +344,7 @@ impl ShadowDb for InMemoryShadowDb {
     fn add_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<MetricsAdded> {
         let mut s = self.state();
         s.metrics_calls.0 += 1;
+        s.metrics_largest_write = s.metrics_largest_write.max(deltas.len());
         if s.metrics_table_locked {
             return Err(lock_not_available());
         }
@@ -363,6 +366,7 @@ impl ShadowDb for InMemoryShadowDb {
     fn insert_metrics(&self, deltas: &[((i32, i32), MetricsDelta)]) -> Result<Vec<(i32, i32)>> {
         let mut s = self.state();
         s.metrics_calls.1 += 1;
+        s.metrics_largest_write = s.metrics_largest_write.max(deltas.len());
         if s.metrics_table_locked
             || deltas
                 .iter()
