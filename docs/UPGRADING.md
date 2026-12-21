@@ -142,11 +142,17 @@ ways:
   GRANT DELETE ON kafka.shadow_metrics TO pgkafka_worker;
   ```
 
-  Without it the worker logs `Shadow metrics: rows of deleted topics not removed from
-  kafka.shadow_metrics ...` (sparsely, retrying with a backoff of up to 5 minutes) and the
-  rows of deleted topics stay. Forwarding, acks and the counts of existing topics are
-  unaffected. No manual cleanup is needed after the grant: the next sweep removes the
-  orphan rows.
+  Without it the worker still switches to `pgkafka_worker` (this privilege is optional in
+  its startup check: it disables only the orphan sweep) and logs one WARNING when it
+  starts, `pg_kafka: the worker runs as role 'pgkafka_worker', which lacks
+  kafka.shadow_metrics:DELETE (...)`; then `Shadow metrics: rows of deleted topics not
+  removed from kafka.shadow_metrics ...` (sparsely, retrying with a backoff of up to 5
+  minutes), and the rows of deleted topics stay. Forwarding, acks, the counts of existing
+  topics and every other statement of the worker are unaffected. (Builds before the
+  privilege was made optional refused the role switch instead, with `lacks
+  kafka.shadow_metrics:DELETE; the worker keeps the bootstrap superuser`, and ran
+  everything as the superuser.) No manual cleanup is needed after the grant: the next
+  sweep removes the orphan rows, and the next worker start drops the WARNING.
 
 Re-creating the extension (`DROP EXTENSION pg_kafka CASCADE; CREATE EXTENSION pg_kafka`,
 which deletes its data) applies every change at once and is the way for any schema older
@@ -216,6 +222,9 @@ GRANT EXECUTE ON FUNCTION kafka.ensure_message_partitions(int, int),
 -- The rows the retention sweep locks FOR UPDATE SKIP LOCKED.
 GRANT SELECT, UPDATE, DELETE ON kafka.messages_default TO pgkafka_worker;
 GRANT UPDATE ON kafka.txn_partitions, kafka.txn_groups TO pgkafka_worker;
+-- The shadow metrics orphan sweep (above); the duplicate index (below).
+GRANT DELETE ON kafka.shadow_metrics TO pgkafka_worker;
+DROP INDEX IF EXISTS kafka.idx_producer_ids_txn_id;
 -- The partitions a transaction has written (an open transaction's all count as written).
 ALTER TABLE kafka.txn_partitions ADD COLUMN IF NOT EXISTS written BOOLEAN NOT NULL DEFAULT false;
 UPDATE kafka.txn_partitions SET written = true;
@@ -256,7 +265,13 @@ table has a new relfilenode (only the three `group_id` indexes do), partition ma
 creates its leaves, a sweep drops an expired leaf, and the partition functions leave the
 caller's `lock_timeout` as it was; and with a session playing a worker batch (the schema
 lock in SHARE mode, an offset commit, then a read of `kafka.txn_partitions`) the recipe
-waits for that batch, where without the schema lock the two deadlocked. A schema of a build
+waits for that batch, where without the schema lock the two deadlocked. The recipe's
+`GRANT DELETE ON kafka.shadow_metrics` and `DROP INDEX` lines came later, for builds after
+those (the grant and the index changed on 13 December 2026); without them that comparison
+finds both differences, and they were checked against a current schema given what such a
+build lacks (`kafka.txn_partitions.written`, the UPDATE on `kafka.txn_partitions` and
+`kafka.txn_groups`, the DELETE on `kafka.shadow_metrics`) and the duplicate index: after
+the recipe the comparison finds no difference. A schema of a build
 before 25 November 2026 14:39 UTC also lacks `idx_messages_timestamp` (and before 13:10 UTC
 `kafka.messages.record_bytes`, which the worker names in its WARNING), which this recipe does
 not add: re-create the extension. A 0.0.0 schema upgraded with this build's `ALTER
