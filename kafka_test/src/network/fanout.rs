@@ -1119,6 +1119,43 @@ pub async fn test_txn_offset_commit_of_a_repeated_partition_is_answered_quickly(
     println!("✅ Test PASSED\n");
     Ok(())
 }
+/// Offsets left behind by a few groups that hold many rows (as failed runs leave them):
+/// 3 groups of 200,000 committed offsets each on a topic of their own, with the table
+/// ANALYZEd so the planner knows. A semi-join of the asked groups against such a table was
+/// planned from the average rows per group and hashed every row (115 ms for 13,000 unknown
+/// groups); each asked group must be an index probe whatever the table holds. Returns the
+/// topic, whose deletion removes the rows.
+async fn seed_offset_heavy_groups(ctx: &TestContext, tag: &str) -> DynResult<String> {
+    let topic = ctx.unique_topic(&format!("net-fan-heavy-{tag}")).await;
+    let group = ctx.unique_group(&format!("heavy-{tag}")).await;
+    let db = ctx.db();
+    db.execute(
+        "INSERT INTO kafka.topics (name, partitions) VALUES ($1, 1)",
+        &[&topic],
+    )
+    .await?;
+    db.execute(
+        "INSERT INTO kafka.consumer_offsets (group_id, topic_id, partition_id, committed_offset)
+         SELECT $1 || '-' || g, t.id, p, 0
+         FROM kafka.topics t, generate_series(1, 3) g, generate_series(0, 199999) p
+         WHERE t.name = $2",
+        &[&group, &topic],
+    )
+    .await?;
+    db.execute("ANALYZE kafka.consumer_offsets", &[]).await?;
+    Ok(topic)
+}
+
+/// Remove what [`seed_offset_heavy_groups`] stored (its offsets go with the topic).
+async fn unseed_offset_heavy_groups(ctx: &TestContext, topic: &str) -> DynResult<()> {
+    ctx.db()
+        .execute("DELETE FROM kafka.topics WHERE name = $1", &[&topic])
+        .await?;
+    ctx.db()
+        .execute("ANALYZE kafka.consumer_offsets", &[])
+        .await?;
+    Ok(())
+}
 
 /// DeleteGroups v0 of 13,000 distinct unknown groups (182 KB): each GROUP_ID_NOT_FOUND.
 pub async fn test_delete_groups_of_many_groups_is_answered_quickly() -> TestResult {
@@ -1130,7 +1167,11 @@ pub async fn test_delete_groups_of_many_groups_is_answered_quickly() -> TestResu
         .iter()
         .map(|g| GroupId(s(g)))
         .collect();
-    let m = measure(&probe, 0, &req).await?;
+    let heavy = seed_offset_heavy_groups(&ctx, "dg").await?;
+    let m = measure(&probe, 0, &req).await.map_err(|e| e.to_string());
+    // Remove the 600,000 rows before any assertion can leave them behind.
+    unseed_offset_heavy_groups(&ctx, &heavy).await?;
+    let m = m?;
     let codes = tally(m.response.results.iter().map(|r| r.error_code));
     println!("  codes {codes:?}");
     assert_not_stalled(&m);
@@ -1150,7 +1191,11 @@ pub async fn test_describe_groups_of_many_groups_is_answered_quickly() -> TestRe
         .iter()
         .map(|g| GroupId(s(g)))
         .collect();
-    let m = measure(&probe, 0, &req).await?;
+    let heavy = seed_offset_heavy_groups(&ctx, "dsg").await?;
+    let m = measure(&probe, 0, &req).await.map_err(|e| e.to_string());
+    // Remove the 600,000 rows before any assertion can leave them behind.
+    unseed_offset_heavy_groups(&ctx, &heavy).await?;
+    let m = m?;
     let codes = tally(m.response.groups.iter().map(|g| g.error_code));
     let states = m
         .response
