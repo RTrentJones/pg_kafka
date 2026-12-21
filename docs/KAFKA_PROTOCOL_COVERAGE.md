@@ -89,7 +89,7 @@ Version ranges below are the ones advertised in the ApiVersions response and enf
 | DeleteGroups | 42 | <!--gen:api-vversions:DeleteGroups-->v0-v2<!--/gen--> | ✅ Complete | Delete consumer groups |
 
 **Implementation Notes (Phase 6):**
-- ✅ CreateTopics respects the partition count parameter (`num_partitions = -1` uses `pg_kafka.default_partitions`; `0` or other values below 1 return INVALID_PARTITIONS); per-topic `configs`, replica assignments, and `replication_factor` are ignored (the response always reports replication factor 1)
+- ✅ CreateTopics respects the partition count parameter (`num_partitions = -1` uses `pg_kafka.default_partitions`; `0` or other values below 1 return INVALID_PARTITIONS); `replication_factor` must be 1 or -1 (INVALID_REPLICATION_FACTOR otherwise; the response reports 1); a manual replica assignment creates one partition per entry and is validated as Kafka 3.7 validates it (INVALID_REQUEST with an explicit count or factor, INVALID_REPLICA_ASSIGNMENT for one it cannot place on this one broker, id 1), as are CreatePartitions' assignments; an existing topic is TOPIC_ALREADY_EXISTS whatever the sizes; per-topic `configs` are ignored (see PROTOCOL_DEVIATIONS §13)
 - ✅ CreateTopics validates topic names (Kafka rules: length ≤ 249, `[a-zA-Z0-9._-]`, not `.`/`..`) and honors `validate_only`
 - ✅ DeleteTopics cascades to messages and consumer offsets
 - ✅ CreatePartitions adds partitions to existing topics (a count that is not an increase is rejected with INVALID_PARTITIONS and Kafka's message; an unknown topic is UNKNOWN_TOPIC_OR_PARTITION with a null message)
