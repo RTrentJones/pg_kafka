@@ -74,7 +74,10 @@ async fn peak_rss_kb(db: &Client, pid: i32) -> SendResult<Option<i64>> {
 /// sweep within 4 s and all within three times (plus 15 s) what the faster of the first two
 /// statements took, times the batches needed (the control, same run), and the sweeping
 /// backend's peak resident memory grows by less than 256 MB (where the server's /proc is
-/// readable).
+/// readable). Each of the two control statements (a sweep at pass budget 0, one statement
+/// of the prune) prunes at least one and at most 33 of them, the batch the 1 MiB id byte
+/// cap allows, and takes less than 4 s too: without the cap the first took all 10,000,
+/// which only the memory check caught (the time limit applied to the later sweeps).
 pub async fn test_sweep_terminal_prune_does_not_scale_with_id_length() -> TestResult {
     into_test_result(long_id_prune().await)
 }
@@ -176,24 +179,53 @@ async fn long_id_prune_of(
     let before = peak_rss_kb(db, pid).await?;
     let left_sql = "SELECT count(*) FROM kafka.transactions
          WHERE starts_with(transactional_id, $1) AND state <> 'Ongoing'";
+    let count_left = || async move {
+        db.query_one(left_sql, &[&prefix])
+            .await
+            .map(|r| r.get::<_, i64>(0))
+            .map_err(boxed)
+    };
     // Control: one statement (a batch of 33 ids) per sweep at pass budget 0, the faster
-    // of two (the first reads the rows cold).
+    // of two (the first reads the rows cold). Each is also checked: what it pruned (no
+    // more than one batch of these ids) and what it took (the per-sweep limit).
     let one_turn = pass_budget(db, "0").await?;
     let mut control = Duration::MAX;
-    for _ in 0..2 {
-        let t = Instant::now();
-        sweeper
-            .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
-            .await
-            .map_err(boxed)?;
-        control = control.min(t.elapsed());
+    let mut slowest = Duration::ZERO;
+    let mut most_in_one = 0;
+    let mut left = count_left().await?;
+    let controls = async {
+        for _ in 0..2 {
+            let t = Instant::now();
+            sweeper
+                .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
+                .await
+                .map_err(boxed)?;
+            let took = t.elapsed();
+            control = control.min(took);
+            slowest = slowest.max(took);
+            let now = count_left().await?;
+            most_in_one = most_in_one.max(left - now);
+            left = now;
+        }
+        SendResult::Ok(())
     }
+    .await;
     one_turn.restore().await?;
-    let mut left: i64 = db
-        .query_one(left_sql, &[&prefix])
-        .await
-        .map_err(boxed)?
-        .get(0);
+    controls?;
+    println!(
+        "   the two control statements pruned at most {most_in_one} each (one batch: \
+         {LONG_IDS_PER_BATCH}), the slower took {slowest:?}"
+    );
+    // The byte cap, by what one statement did rather than what it cost: without it the
+    // first statement takes all 10,000 (1.3 GB and seconds, which the memory and time
+    // checks below see only where /proc is readable and the host is slow enough).
+    if most_in_one > LONG_IDS_PER_BATCH || most_in_one == 0 {
+        return Err(format!(
+            "one statement of the prune at pass budget 0 pruned {most_in_one} transactions \
+             with ~32 KB ids: its batch is {LONG_IDS_PER_BATCH} under the 1 MiB id byte cap"
+        )
+        .into());
+    }
     let batches = u32::try_from(left / LONG_IDS_PER_BATCH + 1).map_err(boxed)?;
     let prune_limit = control * batches * LONG_ID_PRUNE_FACTOR + LONG_ID_PRUNE_SLACK;
     println!(
@@ -202,7 +234,6 @@ async fn long_id_prune_of(
     );
 
     let started = Instant::now();
-    let mut slowest = Duration::ZERO;
     let mut sweeps = 0;
     while left > 0 && started.elapsed() < prune_limit {
         let t = Instant::now();
@@ -212,11 +243,7 @@ async fn long_id_prune_of(
             .map_err(boxed)?;
         slowest = slowest.max(t.elapsed());
         sweeps += 1;
-        left = db
-            .query_one(left_sql, &[&prefix])
-            .await
-            .map_err(boxed)?
-            .get(0);
+        left = count_left().await?;
     }
     let took = started.elapsed();
     let after = peak_rss_kb(db, pid).await?;
