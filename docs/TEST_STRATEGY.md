@@ -201,21 +201,31 @@ pg_kafka uses `PGC_POSTMASTER` GUC variables that must be defined before Postgre
 ## CI/CD Integration
 
 `.github/workflows/ci.yml` (PostgreSQL from apt.postgresql.org through
-`.github/actions/setup-pg`, toolchain from `rust-toolchain.toml`):
+`.github/actions/setup-pg`, toolchain from `rust-toolchain.toml`; `apt-get update` only against
+Ubuntu's archive and pgdg, through `.github/scripts/apt-update.sh`; actions pinned by commit):
 
 | Job | What it runs |
 |-----|--------------|
 | `Lint & Format` | `cargo fmt --check` on the root crate, `kafka_test/` and `fuzz/`, clippy `-D warnings` on the root crate and `kafka_test/` (pg14), the QA-1 policy check (`.github/scripts/check-coverage-policy.sh`) |
 | `Test Suite` | unit tests under `cargo llvm-cov` (pg14, uploaded to Codecov; includes the API-docs drift test), property tests |
 | `Build kafka_test` | the E2E runner, once (`cargo build --release --locked` in `kafka_test/`), shared with the `e2e` legs as an artifact; the runner's own unit tests (`cargo test --release --locked --lib --bin kafka_test`; those that need a database are `#[ignore]`d) |
-| `E2E pg14` … `E2E pg18` | per major: clippy, unit and property tests, `cargo pgrx install` into that PostgreSQL, `scripts/ci-pg.sh start`, the functional E2E suite (`--exclude performance --exclude shadow`, 25 min step timeout), `scripts/check-upgrade.sh`, the generated GUC reference check; pg14 also the test-count check and the `shadow` and `performance` categories |
+| `E2E pg14` … `E2E pg18` | per major: clippy, unit and property tests, `cargo pgrx install` into that PostgreSQL, `scripts/ci-pg.sh start`, the functional E2E suite (`--exclude performance --exclude shadow`, 40 min step timeout), `scripts/check-upgrade.sh`, the generated GUC reference check; pg14 also the test-count check and the `shadow` and `performance` categories |
 | `Interop` | `interop/run-java-checks.sh` and `interop/diff/run.py` on PG18 against Kafka 3.7 (see above) |
-| `Security Audit`, `Verify Lockfile`, `SPI change needs E2E test` | `cargo audit` + `cargo deny`; `--locked` checks; the QA-1 guard (pull requests) |
+| `Security Audit`, `Verify Lockfile`, `SPI change needs E2E test` | `cargo audit` + `cargo deny` on the root crate, `kafka_test/` and `fuzz/`; `--locked` checks; the QA-1 guard (pull requests) |
 
-The functional suite (every category but performance and shadow, including the auth, network
-and worker categories' listener restarts; 365 tests at the time) took 9.6 minutes on PG16 in a 4-core sandbox shared with two other builds; the 25-minute
-step timeout leaves about a 2.5x margin over that loaded run, and the job timeout (100 min)
-covers a cold build, the suite and, on pg14, the shadow and performance categories.
+Two more workflows:
+
+| Workflow | When | What it runs |
+|----------|------|--------------|
+| `.github/workflows/fuzz.yml` (`Fuzz`) | pushes and pull requests to `main` (180 s per target), weekly (1800 s) | the libFuzzer targets `frame_codec`, `request_decode`, `record_batch` from their seed corpora (`fuzz/corpus/`), with a pinned cargo-fuzz; a crash fails the job and uploads the reproducer |
+| `.github/workflows/evidence.yml` (`Evidence`) | weekly, tagged releases, manual | the client conformance matrix, the benchmark and the recorded session against a PG14 cluster set up as in `ci.yml`; publishes them to the orphan `evidence` branch (and, with a token, the benchmark to Tracer) |
+
+On a hosted runner the functional suite (every category but performance and shadow, including
+the auth, network and worker categories' listener restarts) takes about 17 minutes and the shadow
+category about 19, both growing with the suite; each step's 40-minute timeout is a hang guard at
+about twice that, every test has its own 300 s limit (`--timeout-secs`), and the job timeout
+(140 min) covers a cold build, the functional suite and, on pg14, the shadow and performance
+categories.
 
 ---
 

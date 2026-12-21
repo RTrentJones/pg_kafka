@@ -18,6 +18,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned, like every other tool CI installs; a bump is a reviewed change.
+  CARGO_FUZZ_VERSION: 0.13.2
 
 permissions:
   contents: read
@@ -32,9 +34,9 @@ jobs:
       matrix:
         target: [frame_codec, request_decode, record_batch]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The action reads rust-toolchain.toml (nightly, which cargo-fuzz needs).
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
 
       # The fuzz crate links pg_kafka (pg14), whose pgrx build needs pg_config.
       - uses: ./.github/actions/setup-pg
@@ -43,14 +45,14 @@ jobs:
 
       - name: Cache cargo-fuzz
         id: cache-cargo-fuzz
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: ${{ runner.os }}-cargo-fuzz-v1
+          key: ${{ runner.os }}-cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}
 
-      - name: Install cargo-fuzz
+      - name: Install cargo-fuzz ${{ env.CARGO_FUZZ_VERSION }}
         if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
-        run: cargo install --locked cargo-fuzz
+        run: cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
 
       # cargo fuzz has no --locked: a lockfile behind the manifests would be rewritten and
       # the run would fuzz dependencies nobody reviewed. Fail instead.
@@ -68,7 +70,7 @@ jobs:
 
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
