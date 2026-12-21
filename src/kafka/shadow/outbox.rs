@@ -267,10 +267,56 @@ const METRICS_DELTAS_CTE: &str = "
                              $6::int8[], $7::int8[]) AS d(t, p, f, s, x, o, a)
     )";
 
-/// `a` (microseconds since the Unix epoch) as the `TIMESTAMP` the column holds: local
-/// time in the session's time zone, as the `NOW()` it replaces was. `int8 * interval`
-/// is exact here (microseconds are far below 2^53).
+/// `a` (microseconds since the Unix epoch) as an instant. `int8 * interval` is exact
+/// here (microseconds are far below 2^53).
+const DELIVERED_INSTANT_SQL: &str = "('epoch'::timestamptz + a * interval '1 microsecond')";
+
+/// `a` as the `TIMESTAMP` the column holds: local time in the session's time zone, as
+/// the `NOW()` it replaces was.
 const DELIVERED_AT_SQL: &str = "('epoch'::timestamptz + a * interval '1 microsecond')::timestamp";
+
+/// The earliest instant the local time `col` (a `TIMESTAMP` in the session's time zone)
+/// can stand for. When the clocks go back, the local times of the hour before the change
+/// come round again, and Postgres reads such a time as the later of its two instants;
+/// this is the earlier: the time read with the offset of a day before or after, when
+/// that offset gives back the same local time, else as Postgres reads it. (`interval
+/// '24 hours'` is a fixed length; `interval '1 day'` added to a `timestamptz` keeps the
+/// local time across a change instead.)
+fn earliest_instant_sql(col: &str) -> String {
+    let candidate = |shifted: &str, back: &str| {
+        format!(
+            "CASE WHEN (({col} {shifted})::timestamptz {back})::timestamp = {col} \
+             THEN ({col} {shifted})::timestamptz {back} END"
+        )
+    };
+    format!(
+        "LEAST({col}::timestamptz, {}, {})",
+        candidate("- interval '1 day'", "+ interval '24 hours'"),
+        candidate("+ interval '1 day'", "- interval '24 hours'"),
+    )
+}
+
+/// The new `last_forwarded_at` of a row whose current value is `m.last_forwarded_at`,
+/// for the latest delivery `a` of the counts added (NULL: none, the value is kept). It
+/// moves to the delivery's local time when the delivery is later, compared as instants,
+/// not as local times: when the clocks go back, a later delivery has an earlier local
+/// time, and `GREATEST` over local times kept the last value before the change for up
+/// to an hour. The stored local time is taken as the earliest instant it can stand for
+/// ([`earliest_instant_sql`]), so a delivery after it is never held back; an ack applied
+/// late (its row was held) whose delivery came before a stored time from the repeated
+/// hour can move the value back within that hour. The common case (a later local time)
+/// needs no time zone lookup.
+fn last_forwarded_at_sql() -> String {
+    format!(
+        "CASE WHEN a IS NULL THEN m.last_forwarded_at
+              WHEN m.last_forwarded_at IS NULL
+                OR {DELIVERED_AT_SQL} > m.last_forwarded_at
+                OR {DELIVERED_INSTANT_SQL} > {}
+              THEN {DELIVERED_AT_SQL}
+              ELSE m.last_forwarded_at END",
+        earliest_instant_sql("m.last_forwarded_at")
+    )
+}
 
 /// Add counts to the partitions' existing `kafka.shadow_metrics` rows
 /// ([`ShadowDb::add_metrics`]; parameters as [`METRICS_DELTAS_CTE`]). A partition's row
@@ -280,7 +326,8 @@ const DELIVERED_AT_SQL: &str = "('epoch'::timestamptz + a * interval '1 microsec
 /// [`INSERT_METRICS_SQL`] creates in a statement, and a subtransaction, of its own: an
 /// insert that meets a row another open transaction inserted waits for that transaction
 /// whatever it says (`ON CONFLICT` included), and must not take the updates down with
-/// it. `last_forwarded_at` moves only with deliveries, to the latest delivery's time.
+/// it. `last_forwarded_at` moves only with deliveries, to the latest delivery's time
+/// ([`last_forwarded_at_sql`]).
 /// Cost: one probe and at most one write per partition with counts.
 fn add_metrics_sql() -> String {
     format!(
@@ -306,14 +353,15 @@ upd AS (
         messages_skipped = m.messages_skipped + l.s,
         messages_failed = m.messages_failed + l.x,
         last_forwarded_offset = GREATEST(m.last_forwarded_offset, l.o),
-        last_forwarded_at = GREATEST(m.last_forwarded_at, {DELIVERED_AT_SQL})
+        last_forwarded_at = {last_forwarded_at}
     FROM locked l
     WHERE m.topic_id = l.t AND m.partition_id = l.p
     RETURNING m.topic_id, m.partition_id
 )
 SELECT topic_id, partition_id, false AS missing FROM upd
 UNION ALL
-SELECT t, p, true FROM missing"
+SELECT t, p, true FROM missing",
+        last_forwarded_at = last_forwarded_at_sql()
     )
 }
 

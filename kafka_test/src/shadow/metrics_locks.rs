@@ -21,7 +21,7 @@ use super::helpers::{enable_shadow_mode, ShadowMode, ShadowTopicConfig, SyncMode
 
 type DynError = Box<dyn std::error::Error>;
 
-fn config(sync_mode: SyncMode) -> ShadowTopicConfig {
+pub(super) fn config(sync_mode: SyncMode) -> ShadowTopicConfig {
     ShadowTopicConfig {
         mode: ShadowMode::Shadow,
         forward_percentage: 100,
@@ -43,7 +43,7 @@ fn bulk_producer() -> Result<FutureProducer, DynError> {
         .create()?)
 }
 
-async fn topic_id(db: &Client, topic: &str) -> Result<i32, DynError> {
+pub(super) async fn topic_id(db: &Client, topic: &str) -> Result<i32, DynError> {
     Ok(db
         .query_one("SELECT id FROM kafka.topics WHERE name = $1", &[&topic])
         .await?
@@ -91,7 +91,7 @@ async fn wait_delivered(db: &Client, topic_id: i32, within: Duration) -> Result<
 }
 
 /// Wait until the topic's `messages_forwarded` is `expected`; more is an error at once.
-async fn wait_forwarded(
+pub(super) async fn wait_forwarded(
     db: &Client,
     topic_id: i32,
     expected: i64,
@@ -483,7 +483,7 @@ pub async fn test_shadow_metrics_holders_cost_forwarding_nothing() -> TestResult
     Ok(())
 }
 
-async fn set_guc(db: &Client, name: &str, value: Option<&str>) -> Result<(), DynError> {
+pub(super) async fn set_guc(db: &Client, name: &str, value: Option<&str>) -> Result<(), DynError> {
     let sql = match value {
         Some(v) => format!("ALTER SYSTEM SET {name} = '{v}'"),
         None => format!("ALTER SYSTEM RESET {name}"),

@@ -404,7 +404,10 @@ later, not at the next tick, and is logged at the 1st, 2nd, 4th, 8th... failure 
 the acks are applied and the records claimed and forwarded as if nothing were, sync-mode responses
 are released as usual, and the counters catch up, exactly once, within about a second of the
 holder's commit or rollback. `last_forwarded_at` is when the forwarder learned of the partition's
-latest delivery, not when its count reached the table.
+latest delivery, not when its count reached the table. It is a `TIMESTAMP`, local time in the
+worker's `TimeZone`, and moves only to a later delivery, compared as instants: when the clocks go
+back, a later delivery has an earlier local time, and the column follows it (a stored time from the
+repeated hour is taken as the earlier of the two instants it can stand for).
 
 The table has no foreign key to `kafka.topics`, and DeleteTopics does not touch it (a delete inside
 the request would wait for a held row, on the DB thread). The worker removes the rows of deleted
