@@ -40,6 +40,9 @@ use std::collections::{HashMap, HashSet};
 
 /// Kafka resource type for topics (DescribeConfigs/IncrementalAlterConfigs).
 const RESOURCE_TYPE_TOPIC: i8 = 2;
+/// The other config resource types Kafka 3.7 knows (`ConfigResource.Type`): BROKER,
+/// BROKER_LOGGER and CLIENT_METRICS. Any other id is an unknown type.
+const KNOWN_NON_TOPIC_RESOURCE_TYPES: [i8; 3] = [4, 8, 16];
 
 /// Kafka `ConfigSource`: dynamic per-topic override.
 const CONFIG_SOURCE_DYNAMIC_TOPIC: i8 = 1;
@@ -310,6 +313,11 @@ fn parse_retention_ms(raw: &str) -> std::result::Result<i64, String> {
 enum Refusal {
     /// The resource is answered with this error code and message.
     Resource(i16, String),
+    /// Refused INVALID_REQUEST with this message by Kafka 3.7's broker before the request
+    /// reaches the controller (`ConfigAdminManager.preprocess`): a resource named twice, a
+    /// key named twice, a SET, APPEND or SUBTRACT without a value, an unknown resource type.
+    /// Such a resource keeps its answer when the rest of the request fails as a whole.
+    Preprocess(String),
     /// Kafka 3.7 fails the request as a whole: every resource is answered
     /// UNKNOWN_SERVER_ERROR with a null message and nothing is applied.
     Request,
@@ -339,9 +347,10 @@ impl Refusal {
 /// UNKNOWN_SERVER_ERROR with a null message, when a resource names an operation that is
 /// none of SET, DELETE, APPEND and SUBTRACT, or when a resource's error message would be
 /// longer than a protocol string (32,767 bytes; the messages quote the client's topic name,
-/// config names and values). Kafka cannot encode such a response at any version. Nothing of
-/// a failed request is applied (Kafka applies the resources it accepted and still reports
-/// them failed).
+/// config names and values). Kafka cannot encode such a response at any version. The
+/// resources its broker refused before forwarding the rest ([`Refusal::Preprocess`]) keep
+/// their INVALID_REQUEST. Nothing of a failed request is applied (Kafka applies the
+/// resources it accepted and still reports them failed).
 pub fn handle_incremental_alter_configs(
     ctx: &HandlerContext,
     resources: crate::kafka::messages::AlterConfigsResources,
@@ -371,8 +380,8 @@ pub fn handle_incremental_alter_configs(
         .iter()
         .map(|(resource_type, resource_name, configs)| {
             if repeated.contains(&(*resource_type, resource_name.clone())) {
-                return Err(Refusal::invalid_request(
-                    "Each resource must appear at most once.",
+                return Err(Refusal::Preprocess(
+                    "Each resource must appear at most once.".to_string(),
                 ));
             }
             let resource = Resource {
@@ -388,7 +397,9 @@ pub fn handle_incremental_alter_configs(
         .collect();
     let request_failed = planned.iter().any(|plan| match plan {
         Err(Refusal::Request) => true,
-        Err(Refusal::Resource(_, message)) => !fits_protocol_string(message),
+        Err(Refusal::Resource(_, message) | Refusal::Preprocess(message)) => {
+            !fits_protocol_string(message)
+        }
         Ok(_) => false,
     });
 
@@ -400,8 +411,17 @@ pub fn handle_incremental_alter_configs(
                 .with_resource_type(resource_type)
                 .with_resource_name(StrBytes::from_string(resource_name.clone()));
             if request_failed {
-                resp.error_code = ERROR_UNKNOWN_SERVER_ERROR;
-                resp.error_message = None;
+                // A resource refused before the request was forwarded keeps its answer.
+                match plan {
+                    Err(Refusal::Preprocess(message)) if fits_protocol_string(&message) => {
+                        resp.error_code = ERROR_INVALID_REQUEST;
+                        resp.error_message = Some(StrBytes::from_string(message));
+                    }
+                    _ => {
+                        resp.error_code = ERROR_UNKNOWN_SERVER_ERROR;
+                        resp.error_message = None;
+                    }
+                }
                 return resp;
             }
             let outcome = plan.and_then(|change| match (validate_only, change) {
@@ -422,6 +442,10 @@ pub fn handle_incremental_alter_configs(
                 }
                 Err(Refusal::Resource(error_code, message)) => {
                     resp.error_code = error_code;
+                    resp.error_message = Some(bounded_message(message));
+                }
+                Err(Refusal::Preprocess(message)) => {
+                    resp.error_code = ERROR_INVALID_REQUEST;
                     resp.error_message = Some(bounded_message(message));
                 }
                 // Unreachable: a request failure was answered above.
@@ -452,7 +476,9 @@ struct PlannedChange {
 ///
 /// 1. a key named twice, then a SET, APPEND or SUBTRACT without a value: INVALID_REQUEST
 ///    ([`malformed_alterations`]);
-/// 2. a resource that is not a TOPIC: INVALID_REQUEST (pg_kafka has no other config store);
+/// 2. a resource type Kafka does not know (not TOPIC, BROKER, BROKER_LOGGER or
+///    CLIENT_METRICS): INVALID_REQUEST "Unknown resource type <id>"; then a resource that is
+///    not a TOPIC: INVALID_REQUEST (pg_kafka has no other config store);
 /// 3. an operation that is none of the four: the whole request fails ([`Refusal::Request`]);
 /// 4. an APPEND or SUBTRACT to a key that is not a LIST config: INVALID_CONFIG;
 /// 5. the topic name: the empty name INVALID_REQUEST "Default topic resources are not
@@ -473,7 +499,10 @@ fn plan_alterations(
 ) -> std::result::Result<Option<PlannedChange>, Refusal> {
     let Resource { kind, name, topic } = resource;
     if let Some(message) = malformed_alterations(configs) {
-        return Err(Refusal::invalid_request(message));
+        return Err(Refusal::Preprocess(message));
+    }
+    if kind != RESOURCE_TYPE_TOPIC && !KNOWN_NON_TOPIC_RESOURCE_TYPES.contains(&kind) {
+        return Err(Refusal::Preprocess(format!("Unknown resource type {kind}")));
     }
     if kind != RESOURCE_TYPE_TOPIC {
         return Err(Refusal::invalid_request(

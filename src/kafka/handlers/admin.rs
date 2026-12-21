@@ -20,51 +20,101 @@ use super::helpers::{
     validate_topic_name,
 };
 use crate::kafka::constants::{
-    ERROR_GROUP_ID_NOT_FOUND, ERROR_INVALID_PARTITIONS, ERROR_INVALID_REPLICATION_FACTOR,
-    ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_NON_EMPTY_GROUP,
-    ERROR_POLICY_VIOLATION, ERROR_TOPIC_ALREADY_EXISTS, ERROR_UNKNOWN_SERVER_ERROR,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    DEFAULT_BROKER_ID, ERROR_GROUP_ID_NOT_FOUND, ERROR_INVALID_PARTITIONS,
+    ERROR_INVALID_REPLICATION_FACTOR, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION,
+    ERROR_NONE, ERROR_NON_EMPTY_GROUP, ERROR_POLICY_VIOLATION, ERROR_TOPIC_ALREADY_EXISTS,
+    ERROR_UNKNOWN_SERVER_ERROR, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
 };
 use crate::kafka::error::Result;
 use crate::kafka::handler_context::HandlerContext;
 use crate::kafka::messages::{CreatePartitionsTopicRequest, CreateTopicRequest};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Kafka's INVALID_REPLICA_ASSIGNMENT: a manual replica assignment it cannot place.
+pub const ERROR_INVALID_REPLICA_ASSIGNMENT: i16 = 39;
+
+/// A topic's manual replica assignment in CreateTopics: `(partition index, broker ids)` per
+/// partition, in request order. Empty when the request gives none.
+pub type ReplicaAssignments = Vec<(i32, Vec<i32>)>;
+
+/// One topic of a CreateTopics request: what [`CreateTopicRequest`] holds, and its manual
+/// replica assignment.
+#[derive(Debug, Clone)]
+pub struct NewTopic {
+    /// Name, partition count and replication factor.
+    pub topic: CreateTopicRequest,
+    /// The manual replica assignment, empty if none.
+    pub assignments: ReplicaAssignments,
+}
+
+impl From<CreateTopicRequest> for NewTopic {
+    fn from(topic: CreateTopicRequest) -> Self {
+        Self {
+            topic,
+            assignments: Vec::new(),
+        }
+    }
+}
+
+/// Handle CreateTopics request of topics without manual replica assignments
+/// ([`handle_create_new_topics`]).
+pub fn handle_create_topics(
+    ctx: &HandlerContext,
+    topics: Vec<CreateTopicRequest>,
+    validate_only: bool,
+) -> Result<CreateTopicsResponse> {
+    handle_create_new_topics(
+        ctx,
+        topics.into_iter().map(NewTopic::from).collect(),
+        validate_only,
+    )
+}
+
 /// Handle CreateTopics request
 ///
-/// Validates each topic as Kafka 3.7 does and creates the valid ones:
-/// - a name repeated in the request: one result, INVALID_REQUEST ("Duplicate topic name.");
-/// - an invalid name (with `Topic.validate`'s message, which quotes the name), or one that
-///   collides with an existing topic once '.' and '_' are treated as equal (`a.b` vs `a_b`):
+/// Validates each topic in the order Kafka 3.7 does in KRaft mode
+/// (`ReplicationControlManager.createTopics`, checked against a 3.7.0 broker) and creates
+/// the valid ones:
+/// - a name repeated in the request: INVALID_REQUEST ("Duplicate topic name."), reported
+///   once, after the request's other topics;
+/// - an invalid name (with `Topic.validate`'s message, which quotes the name):
 ///   INVALID_TOPIC_EXCEPTION;
-/// - `num_partitions` 0 or below -1, or above `pg_kafka.max_partitions_per_topic`:
-///   INVALID_PARTITIONS (-1 means `pg_kafka.default_partitions`, capped at the maximum);
-/// - `replication_factor` other than 1 or -1 (the default): INVALID_REPLICATION_FACTOR, since
-///   this is a single-broker cluster;
-/// - an existing topic: TOPIC_ALREADY_EXISTS;
+/// - an existing topic: TOPIC_ALREADY_EXISTS, whatever the partition count and replication
+///   factor ask (so a create "if not exists" succeeds however it is sized);
+/// - a name that collides with an existing topic once '.' and '_' are treated as equal
+///   (`a.b` vs `a_b`): INVALID_TOPIC_EXCEPTION;
+/// - with a manual replica assignment ([`assignment_partition_count`]): a partition count or
+///   replication factor other than -1, INVALID_REQUEST; an assignment Kafka cannot place,
+///   INVALID_REPLICA_ASSIGNMENT. The topic gets one partition per assignment;
+/// - otherwise `replication_factor` 0 or below -1: INVALID_REPLICATION_FACTOR; then
+///   `num_partitions` 0 or below -1: INVALID_PARTITIONS (-1 means
+///   `pg_kafka.default_partitions`, capped at the maximum); then a `replication_factor`
+///   above 1: INVALID_REPLICATION_FACTOR, since this is a single-broker cluster;
+/// - more partitions than `pg_kafka.max_partitions_per_topic`: INVALID_PARTITIONS;
 /// - a topic that would take the partitions of all topics, with the ones the request creates
 ///   before it (or, with `validate_only`, would create), above `pg_kafka.max_total_partitions`:
 ///   POLICY_VIOLATION.
 ///
 /// A name of 32,687 bytes or more makes `Topic.validate`'s message longer than a protocol
 /// string (32,767 bytes), which Kafka 3.7 cannot send at any version: it answers the request
-/// as a whole, every topic UNKNOWN_SERVER_ERROR with a null message, and so does pg_kafka,
-/// which then creates none of the request's topics (Kafka creates the valid ones and still
-/// reports them failed).
-pub fn handle_create_topics(
+/// as a whole, every topic of the request (a repeated one as often as it is given)
+/// UNKNOWN_SERVER_ERROR with a null message, and so does pg_kafka, which then creates none
+/// of the request's topics (Kafka creates the valid ones and still reports them failed).
+pub fn handle_create_new_topics(
     ctx: &HandlerContext,
-    topics: Vec<CreateTopicRequest>,
+    topics: Vec<NewTopic>,
     validate_only: bool,
 ) -> Result<CreateTopicsResponse> {
     let max_partitions = crate::kafka::limits::max_partitions_per_topic();
 
     // A name given more than once fails as a whole, reported once (Kafka answers one
     // INVALID_REQUEST entry and creates nothing for it).
-    let repeated = repeated_names(topics.iter().map(|t| t.name.as_str()));
+    let repeated = repeated_names(topics.iter().map(|t| t.topic.name.as_str()));
     // The existing topics the names equal or collide with, in one lookup however many
     // topics the request names.
     let wanted: Vec<String> = topics
         .iter()
+        .map(|t| &t.topic)
         .filter(|t| !repeated.contains(&t.name) && validate_topic_name(&t.name).is_ok())
         .map(|t| t.name.clone())
         .collect();
@@ -79,37 +129,41 @@ pub fn handle_create_topics(
     let mut reported = HashSet::new();
     let mut budget = PartitionBudget::new(ctx.store);
     // A repeated name is answered "Duplicate topic name." before its name is validated.
-    let request_failed = topics.iter().any(|t| {
+    let request_failed = topics.iter().map(|t| &t.topic).any(|t| {
         !repeated.contains(&t.name)
             && invalid_topic_message(&t.name).is_some_and(|m| !fits_protocol_string(&m))
     });
 
     let mut results = Vec::new();
-    for topic in topics {
-        if !reported.insert(topic.name.clone()) {
-            continue;
-        }
-        results.push(if request_failed {
+    // Kafka 3.7 (ControllerApis.createTopics) answers the repeated names after the others.
+    let mut duplicates = Vec::new();
+    for new_topic in topics {
+        let topic = &new_topic.topic;
+        if request_failed {
+            // Kafka builds the failed response from the request: one entry per entry.
             let mut result = failed_topic(&topic.name, ERROR_UNKNOWN_SERVER_ERROR, String::new());
             result.error_message = None;
-            result
+            results.push(result);
+        } else if !reported.insert(topic.name.clone()) {
+            // A repeated name, answered at its first entry.
         } else if repeated.contains(&topic.name) {
-            failed_topic(
+            duplicates.push(failed_topic(
                 &topic.name,
                 ERROR_INVALID_REQUEST,
                 "Duplicate topic name.".to_string(),
-            )
+            ));
         } else {
-            create_topic_result(
+            results.push(create_topic_result(
                 ctx,
-                &topic,
+                &new_topic,
                 max_partitions,
                 validate_only,
                 &mut existing,
                 &mut budget,
-            )
-        });
+            ));
+        }
     }
+    results.append(&mut duplicates);
 
     let mut response = CreateTopicsResponse::default();
     response.throttle_time_ms = 0;
@@ -120,13 +174,14 @@ pub fn handle_create_topics(
 /// Validate one requested topic and, unless `validate_only`, create it.
 fn create_topic_result(
     ctx: &HandlerContext,
-    topic: &CreateTopicRequest,
+    new_topic: &NewTopic,
     max_partitions: i32,
     validate_only: bool,
     existing: &mut std::result::Result<ExistingTopics, String>,
     budget: &mut PartitionBudget<'_>,
 ) -> CreatableTopicResult {
-    let num_partitions = match validate_new_topic(ctx, topic, max_partitions, existing)
+    let topic = &new_topic.topic;
+    let num_partitions = match validate_new_topic(ctx, new_topic, max_partitions, existing)
         .and_then(|n| budget.take(n).map(|()| n))
     {
         Ok(num_partitions) => num_partitions,
@@ -151,37 +206,22 @@ fn create_topic_result(
 }
 
 /// The partition count a requested topic gets, or the error code and message that refuse
-/// it: an invalid name, partition count or replication factor, an existing topic, or a name
-/// that collides with one.
+/// it, checked in Kafka 3.7's order ([`handle_create_new_topics`]).
 fn validate_new_topic(
     ctx: &HandlerContext,
-    topic: &CreateTopicRequest,
+    new_topic: &NewTopic,
     max_partitions: i32,
     existing: &std::result::Result<ExistingTopics, String>,
 ) -> std::result::Result<i32, (i16, String)> {
+    let topic = &new_topic.topic;
     // Empty, "." or "..", length and charset, with Kafka's message.
     if let Some(message) = invalid_topic_message(&topic.name) {
         return Err((ERROR_INVALID_TOPIC_EXCEPTION, message));
     }
 
-    // -1 means "use the broker default" (pg_kafka.default_partitions, capped like an
-    // auto-created topic); any other value < 1 (e.g. 0) is rejected.
-    let num_partitions = if topic.num_partitions == -1 {
-        crate::kafka::limits::auto_create_partitions(ctx.default_partitions)
-    } else {
-        topic.num_partitions
-    };
-    if num_partitions < 1 {
-        return Err((
-            ERROR_INVALID_PARTITIONS,
-            "Number of partitions was set to an invalid non-positive value.".to_string(),
-        ));
-    }
-    crate::kafka::limits::check_partition_count(num_partitions, max_partitions)
-        .map_err(|msg| (ERROR_INVALID_PARTITIONS, msg))?;
-    validate_replication_factor(topic.replication_factor)
-        .map_err(|msg| (ERROR_INVALID_REPLICATION_FACTOR, msg))?;
-
+    // An existing topic is answered TOPIC_ALREADY_EXISTS before its partition count and
+    // replication factor are looked at, as Kafka 3.7 does: `kafka-topics --if-not-exists`
+    // and Kafka Connect's topic creation take that answer as success.
     let existing = existing
         .as_ref()
         .map_err(|message| (ERROR_UNKNOWN_SERVER_ERROR, message.clone()))?;
@@ -202,7 +242,154 @@ fn validate_new_topic(
             ),
         ));
     }
+
+    let num_partitions = if new_topic.assignments.is_empty() {
+        sized_partition_count(ctx, topic)?
+    } else {
+        assignment_partition_count(topic, &new_topic.assignments)?
+    };
+    crate::kafka::limits::check_partition_count(num_partitions, max_partitions)
+        .map_err(|msg| (ERROR_INVALID_PARTITIONS, msg))?;
     Ok(num_partitions)
+}
+
+/// The partition count of a topic created without a manual replica assignment, checked as
+/// Kafka 3.7 checks it: a replication factor of 0 or below -1, then a partition count of 0
+/// or below -1, then a replication factor this one broker cannot reach. -1 means the
+/// default (`pg_kafka.default_partitions`, capped like an auto-created topic; a
+/// replication factor of 1).
+fn sized_partition_count(
+    ctx: &HandlerContext,
+    topic: &CreateTopicRequest,
+) -> std::result::Result<i32, (i16, String)> {
+    if topic.replication_factor < 1 {
+        // 0 or below -1; -1 passes.
+        validate_replication_factor(topic.replication_factor)
+            .map_err(|msg| (ERROR_INVALID_REPLICATION_FACTOR, msg))?;
+    }
+    let num_partitions = if topic.num_partitions == -1 {
+        crate::kafka::limits::auto_create_partitions(ctx.default_partitions)
+    } else {
+        topic.num_partitions
+    };
+    if num_partitions < 1 {
+        return Err((
+            ERROR_INVALID_PARTITIONS,
+            "Number of partitions was set to an invalid non-positive value.".to_string(),
+        ));
+    }
+    validate_replication_factor(topic.replication_factor)
+        .map_err(|msg| (ERROR_INVALID_REPLICATION_FACTOR, msg))?;
+    Ok(num_partitions)
+}
+
+/// The partition count of a topic created with a manual replica assignment, one partition
+/// per entry, or Kafka 3.7's refusal (`ReplicationControlManager.createTopic`): a
+/// replication factor, then a partition count, other than -1 is INVALID_REQUEST; then, entry
+/// by entry, a partition index given twice or a replica list Kafka cannot place
+/// ([`check_replica_list`]), and last partition indexes that are not 0 to n-1, are
+/// INVALID_REPLICA_ASSIGNMENT. Linear in the assignment.
+pub fn assignment_partition_count(
+    topic: &CreateTopicRequest,
+    assignments: &[(i32, Vec<i32>)],
+) -> std::result::Result<i32, (i16, String)> {
+    if topic.replication_factor != -1 {
+        return Err((
+            ERROR_INVALID_REQUEST,
+            "A manual partition assignment was specified, but replication factor was not set \
+             to -1."
+                .to_string(),
+        ));
+    }
+    if topic.num_partitions != -1 {
+        return Err((
+            ERROR_INVALID_REQUEST,
+            "A manual partition assignment was specified, but numPartitions was not set to -1."
+                .to_string(),
+        ));
+    }
+    let invalid = |message: String| (ERROR_INVALID_REPLICA_ASSIGNMENT, message);
+    let mut indexes = HashSet::with_capacity(assignments.len());
+    let mut replication_factor = None;
+    for (partition, replicas) in assignments {
+        if !indexes.insert(*partition) {
+            return Err(invalid(format!(
+                "Found multiple manual partition assignments for partition {partition}"
+            )));
+        }
+        check_replica_list(replicas, replication_factor).map_err(invalid)?;
+        replication_factor = Some(replicas.len());
+    }
+    // Distinct indexes, as many as the entries: 0 to n-1 exactly when none is outside.
+    let count = i32::try_from(assignments.len()).unwrap_or(i32::MAX);
+    if indexes.iter().any(|p| !(0..count).contains(p)) {
+        return Err(invalid(
+            "partitions should be a consecutive 0-based integer sequence".to_string(),
+        ));
+    }
+    Ok(count)
+}
+
+/// Kafka 3.7's check of one partition's manual replica list
+/// (`ReplicationControlManager.validateManualPartitionAssignment`), with its messages: the
+/// list is not empty; in ascending order, each broker id is a registered broker (here only
+/// this broker, [`DEFAULT_BROKER_ID`]) and is not the previous one; and it has as many
+/// replicas as `replication_factor` (the earlier partitions' count) when that is given.
+fn check_replica_list(
+    replicas: &[i32],
+    replication_factor: Option<usize>,
+) -> std::result::Result<(), String> {
+    if replicas.is_empty() {
+        return Err("The manual partition assignment includes an empty replica list.".to_string());
+    }
+    let mut sorted = replicas.to_vec();
+    sorted.sort_unstable();
+    let mut previous = None;
+    for broker in sorted {
+        if broker != DEFAULT_BROKER_ID {
+            return Err(format!(
+                "The manual partition assignment includes broker {broker}, but no such broker \
+                 is registered."
+            ));
+        }
+        if previous == Some(broker) {
+            return Err(format!(
+                "The manual partition assignment includes the broker {broker} more than once."
+            ));
+        }
+        previous = Some(broker);
+    }
+    match replication_factor {
+        Some(expected) if expected != replicas.len() => Err(format!(
+            "The manual partition assignment includes a partition with {} replica(s), but this \
+             is not consistent with previous partitions, which have {expected} replica(s).",
+            replicas.len()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Kafka 3.7's check of CreatePartitions' manual replica assignments
+/// (`ReplicationControlManager.createPartitions`): one entry per partition added
+/// (`adding`), each a replica list it can place with the topic's replication factor (1 here)
+/// ([`check_replica_list`]). `None` (no assignment given) passes.
+pub fn check_added_partition_assignments(
+    adding: i32,
+    assignments: Option<&[Vec<i32>]>,
+) -> std::result::Result<(), String> {
+    let Some(assignments) = assignments else {
+        return Ok(());
+    };
+    if usize::try_from(adding).ok() != Some(assignments.len()) {
+        return Err(format!(
+            "Attempted to add {adding} additional partition(s), but only {} assignment(s) were \
+             specified.",
+            assignments.len()
+        ));
+    }
+    assignments
+        .iter()
+        .try_for_each(|replicas| check_replica_list(replicas, Some(1)))
 }
 
 /// What `pg_kafka.max_total_partitions` leaves to an admin request: the partitions of all
@@ -418,15 +605,32 @@ pub fn handle_create_partitions(
     topics: Vec<CreatePartitionsTopicRequest>,
     validate_only: bool,
 ) -> Result<CreatePartitionsResponse> {
+    handle_create_partitions_assigned(
+        ctx,
+        topics.into_iter().map(|t| (t, None)).collect(),
+        validate_only,
+    )
+}
+
+/// Handle CreatePartitions request whose topics may carry manual replica assignments (one
+/// broker-id list per added partition, `None` for none): [`handle_create_partitions`], and
+/// an assignment Kafka 3.7 cannot place, checked after the count is found to be an increase
+/// and before the partition caps, is INVALID_REPLICA_ASSIGNMENT
+/// ([`check_added_partition_assignments`]).
+pub fn handle_create_partitions_assigned(
+    ctx: &HandlerContext,
+    topics: Vec<(CreatePartitionsTopicRequest, Option<Vec<Vec<i32>>>)>,
+    validate_only: bool,
+) -> Result<CreatePartitionsResponse> {
     let store = ctx.store;
     let mut results = Vec::new();
-    let repeated = repeated_names(topics.iter().map(|t| t.name.as_str()));
+    let repeated = repeated_names(topics.iter().map(|(t, _)| t.name.as_str()));
     // Every topic in one lookup however many the request names.
-    let found = resolve_topics(store, topics.iter().map(|t| t.name.as_str()));
+    let found = resolve_topics(store, topics.iter().map(|(t, _)| t.name.as_str()));
     let mut reported = HashSet::new();
     let mut budget = PartitionBudget::new(ctx.store);
 
-    for topic in topics {
+    for (topic, assignments) in topics {
         if !reported.insert(topic.name.clone()) {
             continue;
         }
@@ -459,6 +663,12 @@ pub fn handle_create_partitions(
                     result.error_message = Some(bounded_message(format!(
                         "Topic already has {current_count} partition(s)."
                     )));
+                } else if let Err(msg) = check_added_partition_assignments(
+                    topic.count - current_count,
+                    assignments.as_deref(),
+                ) {
+                    result.error_code = ERROR_INVALID_REPLICA_ASSIGNMENT;
+                    result.error_message = Some(bounded_message(msg));
                 } else if let Err(msg) = crate::kafka::limits::check_partition_count(
                     topic.count,
                     crate::kafka::limits::max_partitions_per_topic(),
@@ -1075,10 +1285,12 @@ mod tests {
             false,
         )
         .unwrap();
+        // Kafka 3.7 (ControllerApis.createTopics) answers the repeated name last.
         assert_eq!(response.topics.len(), 2);
-        assert_eq!(response.topics[0].name.0.as_str(), "dup");
-        assert_eq!(response.topics[0].error_code, ERROR_INVALID_REQUEST);
-        assert_eq!(response.topics[1].error_code, ERROR_NONE);
+        assert_eq!(response.topics[0].name.0.as_str(), "other");
+        assert_eq!(response.topics[0].error_code, ERROR_NONE);
+        assert_eq!(response.topics[1].name.0.as_str(), "dup");
+        assert_eq!(response.topics[1].error_code, ERROR_INVALID_REQUEST);
     }
 
     #[test]
@@ -1286,12 +1498,17 @@ mod tests {
         assert_eq!(
             answers(&[&over, "ok", &over]),
             [
+                (ERROR_NONE, None),
                 (
                     ERROR_INVALID_REQUEST,
                     Some("Duplicate topic name.".to_string())
                 ),
-                (ERROR_NONE, None)
             ]
+        );
+        // A failed request lists every entry, a repeated name as often as it is given.
+        assert_eq!(
+            answers(&["d", "d", &over]),
+            vec![(ERROR_UNKNOWN_SERVER_ERROR, None); 3]
         );
     }
 
@@ -1375,6 +1592,286 @@ mod tests {
         assert_eq!(
             response.results[0].error_message.as_deref(),
             Some("Duplicate topic name.")
+        );
+    }
+
+    fn new_topic(name: &str, partitions: i32, rf: i16, assignments: &[(i32, &[i32])]) -> NewTopic {
+        NewTopic {
+            topic: topic(name, partitions, rf),
+            assignments: assignments
+                .iter()
+                .map(|(p, brokers)| (*p, brokers.to_vec()))
+                .collect(),
+        }
+    }
+
+    fn answers_of(response: &CreateTopicsResponse) -> Vec<(i16, Option<String>)> {
+        response
+            .topics
+            .iter()
+            .map(|t| {
+                (
+                    t.error_code,
+                    t.error_message.as_ref().map(ToString::to_string),
+                )
+            })
+            .collect()
+    }
+
+    /// A manual replica assignment gives the topic one partition per entry (Kafka 3.7
+    /// creates `--replica-assignment 1,1,1` with 3 partitions; pg_kafka used to ignore it
+    /// and create `default_partitions`), with validate_only too.
+    #[test]
+    fn test_create_topics_with_assignments_creates_one_partition_per_entry() {
+        let mut store = MockKafkaStore::new();
+        store.expect_total_partition_count().returning(|| Ok(0));
+        store.expect_colliding_topics().returning(|_| Ok(vec![]));
+        store
+            .expect_create_topic()
+            .withf(|name, count| name == "a3" && *count == 3)
+            .times(1)
+            .returning(|_, _| Ok(1));
+        let coordinator = crate::kafka::GroupCoordinator::new();
+        let broker = crate::kafka::BrokerMetadata::new("localhost".to_string(), 9092);
+        let ctx = ctx_for(&store, &coordinator, &broker);
+        let b: &[i32] = &[DEFAULT_BROKER_ID];
+        let response = handle_create_new_topics(
+            &ctx,
+            vec![new_topic("a3", -1, -1, &[(0, b), (2, b), (1, b)])],
+            false,
+        )
+        .unwrap();
+        assert_eq!(answers_of(&response), [(ERROR_NONE, None)]);
+        assert_eq!(response.topics[0].num_partitions, 3);
+        assert_eq!(response.topics[0].replication_factor, 1);
+        let response =
+            handle_create_new_topics(&ctx, vec![new_topic("v2", -1, -1, &[(0, b), (1, b)])], true)
+                .unwrap();
+        assert_eq!(response.topics[0].error_code, ERROR_NONE);
+        assert_eq!(response.topics[0].num_partitions, 2);
+    }
+
+    /// Kafka 3.7's refusals of a manual replica assignment, in its order and with its
+    /// messages (checked against a 3.7.0 broker of node id 1). Nothing is created.
+    #[test]
+    fn test_create_topics_assignment_refusals_match_kafka() {
+        let mut store = MockKafkaStore::new();
+        store.expect_total_partition_count().returning(|| Ok(0));
+        store.expect_colliding_topics().returning(|_| Ok(vec![]));
+        store.expect_create_topic().times(0);
+        let coordinator = crate::kafka::GroupCoordinator::new();
+        let broker = crate::kafka::BrokerMetadata::new("localhost".to_string(), 9092);
+        let ctx = ctx_for(&store, &coordinator, &broker);
+        let b: &[i32] = &[DEFAULT_BROKER_ID];
+        let answer = |np: i32, rf: i16, assignments: &[(i32, &[i32])]| {
+            let response =
+                handle_create_new_topics(&ctx, vec![new_topic("t", np, rf, assignments)], false)
+                    .unwrap();
+            assert_eq!(response.topics[0].num_partitions, -1);
+            answers_of(&response).remove(0)
+        };
+        let request = |m: &str| (ERROR_INVALID_REQUEST, Some(m.to_string()));
+        let placement = |m: &str| (ERROR_INVALID_REPLICA_ASSIGNMENT, Some(m.to_string()));
+        let rf_set = "A manual partition assignment was specified, but replication factor was \
+                      not set to -1.";
+        let not_contiguous = "partitions should be a consecutive 0-based integer sequence";
+        let empty = "The manual partition assignment includes an empty replica list.";
+        let twice = "The manual partition assignment includes the broker 1 more than once.";
+        assert_eq!(answer(-1, 1, &[(0, b)]), request(rf_set));
+        assert_eq!(answer(3, 3, &[(0, b)]), request(rf_set));
+        assert_eq!(answer(-1, 0, &[(0, b)]), request(rf_set));
+        assert_eq!(
+            answer(1, -1, &[(0, b)]),
+            request(
+                "A manual partition assignment was specified, but numPartitions was not set to -1."
+            )
+        );
+        assert_eq!(
+            answer(-1, -1, &[(0, b), (0, b)]),
+            placement("Found multiple manual partition assignments for partition 0")
+        );
+        assert_eq!(answer(-1, -1, &[(0, b), (2, b)]), placement(not_contiguous));
+        assert_eq!(answer(-1, -1, &[(1, b)]), placement(not_contiguous));
+        assert_eq!(answer(-1, -1, &[(-1, b)]), placement(not_contiguous));
+        assert_eq!(answer(-1, -1, &[(0, &[])]), placement(empty));
+        assert_eq!(
+            answer(-1, -1, &[(0, &[99])]),
+            placement(
+                "The manual partition assignment includes broker 99, but no such broker is \
+                 registered."
+            )
+        );
+        assert_eq!(answer(-1, -1, &[(0, &[1, 1])]), placement(twice));
+        // Ascending order: the repeated broker 1 comes before the unknown 99.
+        assert_eq!(answer(-1, -1, &[(0, &[99, 1, 1])]), placement(twice));
+        // Each entry is checked before the indexes are.
+        assert_eq!(answer(-1, -1, &[(1, &[]), (0, b)]), placement(empty));
+        assert_eq!(
+            answer(-1, -1, &[(0, b), (2, b), (3, &[])]),
+            placement(empty)
+        );
+    }
+
+    /// Two replicas can only be one broker twice or an unknown broker here, so Kafka's
+    /// replication factor consistency check never decides alone; it still holds.
+    #[test]
+    fn test_replica_list_checks() {
+        assert_eq!(check_replica_list(&[1], Some(1)), Ok(()));
+        assert!(check_replica_list(&[1], Some(2)).unwrap_err().contains(
+            "includes a partition with 1 replica(s), but this is not consistent with \
+                       previous partitions, which have 2 replica(s)."
+        ));
+        assert!(check_replica_list(&[1, 2], None)
+            .unwrap_err()
+            .contains("broker 2, but no such broker"));
+        assert!(check_replica_list(&[0, 1], None)
+            .unwrap_err()
+            .contains("broker 0, but no such broker"));
+    }
+
+    /// Kafka 3.7 answers an existing topic TOPIC_ALREADY_EXISTS whatever the counts, and a
+    /// colliding name INVALID_TOPIC_EXCEPTION; a new topic has its replication factor of 0 or
+    /// below -1 checked before its partition count, and one above 1 after it.
+    #[test]
+    fn test_create_topics_existing_topic_is_answered_before_its_sizes() {
+        let mut store = MockKafkaStore::new();
+        store.expect_total_partition_count().returning(|| Ok(0));
+        store
+            .expect_colliding_topics()
+            .returning(|_| Ok(vec!["ex".to_string(), "c.d".to_string()]));
+        store.expect_create_topic().times(0);
+        let coordinator = crate::kafka::GroupCoordinator::new();
+        let broker = crate::kafka::BrokerMetadata::new("localhost".to_string(), 9092);
+        let ctx = ctx_for(&store, &coordinator, &broker);
+        let answer = |name: &str, np: i32, rf: i16, validate_only: bool| {
+            let response =
+                handle_create_topics(&ctx, vec![topic(name, np, rf)], validate_only).unwrap();
+            answers_of(&response).remove(0)
+        };
+        let exists = (
+            ERROR_TOPIC_ALREADY_EXISTS,
+            Some("Topic 'ex' already exists.".to_string()),
+        );
+        for (np, rf, validate_only) in [
+            (0, 1, false),
+            (-2, 1, false),
+            (1, 3, false),
+            (1, 0, false),
+            (3, 3, true),
+            (2_000_000, 1, false),
+        ] {
+            assert_eq!(
+                answer("ex", np, rf, validate_only),
+                exists,
+                "np {np} rf {rf}"
+            );
+        }
+        let response =
+            handle_create_new_topics(&ctx, vec![new_topic("ex", 2, 2, &[(0, &[99])])], false)
+                .unwrap();
+        assert_eq!(answers_of(&response), [exists]);
+        let collides = (
+            ERROR_INVALID_TOPIC_EXCEPTION,
+            Some("Topic 'c_d' collides with existing topic: c.d".to_string()),
+        );
+        assert_eq!(answer("c_d", 0, 1, false), collides);
+        assert_eq!(answer("c_d", 1, 3, false), collides);
+        assert_eq!(
+            answer("new", 0, 0, false).0,
+            ERROR_INVALID_REPLICATION_FACTOR
+        );
+        assert_eq!(
+            answer("new", -2, 0, false).0,
+            ERROR_INVALID_REPLICATION_FACTOR
+        );
+        assert_eq!(answer("new", 0, 3, false).0, ERROR_INVALID_PARTITIONS);
+        assert_eq!(
+            answer("new", 20_000, 3, false).0,
+            ERROR_INVALID_REPLICATION_FACTOR
+        );
+        assert_eq!(answer("new", 20_000, 1, false).0, ERROR_INVALID_PARTITIONS);
+    }
+
+    /// CreatePartitions checks its assignments after the count is an increase and before
+    /// the caps, as Kafka 3.7 does: one per added partition, each a replica list it can
+    /// place with the topic's replication factor of 1.
+    #[test]
+    fn test_create_partitions_assignments_match_kafka() {
+        let mut store = MockKafkaStore::new();
+        store.expect_total_partition_count().returning(|| Ok(0));
+        crate::testing::expect_topics(&mut store, |name| Ok((name == "t").then_some((1, 3))));
+        store
+            .expect_set_topic_partition_count()
+            .withf(|name, count| name == "t" && *count == 5)
+            .times(1)
+            .returning(|_, _| Ok(()));
+        let coordinator = crate::kafka::GroupCoordinator::new();
+        let broker = crate::kafka::BrokerMetadata::new("localhost".to_string(), 9092);
+        let ctx = ctx_for(&store, &coordinator, &broker);
+        let answer = |name: &str, count: i32, assignments: Option<Vec<Vec<i32>>>| {
+            let request = CreatePartitionsTopicRequest {
+                name: name.to_string(),
+                count,
+            };
+            let response =
+                handle_create_partitions_assigned(&ctx, vec![(request, assignments)], false)
+                    .unwrap();
+            let r = &response.results[0];
+            (
+                r.error_code,
+                r.error_message.as_ref().map(ToString::to_string),
+            )
+        };
+        let placement = |m: &str| (ERROR_INVALID_REPLICA_ASSIGNMENT, Some(m.to_string()));
+        let one = vec![DEFAULT_BROKER_ID];
+        assert_eq!(
+            answer("t", 5, Some(vec![one.clone()])),
+            placement(
+                "Attempted to add 2 additional partition(s), but only 1 assignment(s) were \
+                 specified."
+            )
+        );
+        assert_eq!(
+            answer("t", 4, Some(vec![])),
+            placement(
+                "Attempted to add 1 additional partition(s), but only 0 assignment(s) were \
+                 specified."
+            )
+        );
+        assert_eq!(
+            answer("t", 4, Some(vec![vec![99]])),
+            placement(
+                "The manual partition assignment includes broker 99, but no such broker is \
+                 registered."
+            )
+        );
+        assert_eq!(
+            answer("t", 4, Some(vec![vec![1, 1]])),
+            placement("The manual partition assignment includes the broker 1 more than once.")
+        );
+        assert_eq!(
+            answer("t", 4, Some(vec![vec![]])),
+            placement("The manual partition assignment includes an empty replica list.")
+        );
+        assert_eq!(
+            answer("t", 3, Some(vec![vec![99]])),
+            (
+                ERROR_INVALID_PARTITIONS,
+                Some("Topic already has 3 partition(s).".to_string())
+            )
+        );
+        assert_eq!(
+            answer("nosuch", 4, Some(vec![vec![99]])),
+            (ERROR_UNKNOWN_TOPIC_OR_PARTITION, None)
+        );
+        // A count above the cap with assignments that do not match: the assignments first.
+        assert_eq!(
+            answer("t", 2_000_000, Some(vec![one.clone()])).0,
+            ERROR_INVALID_REPLICA_ASSIGNMENT
+        );
+        assert_eq!(
+            answer("t", 5, Some(vec![one.clone(), one])),
+            (ERROR_NONE, None)
         );
     }
 }

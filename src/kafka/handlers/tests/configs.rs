@@ -1155,3 +1155,104 @@ fn test_incremental_alter_configs_unknown_operation_fails_the_request() {
         ]
     );
 }
+
+/// What Kafka 3.7's broker refuses before it forwards the request to the controller
+/// (`ConfigAdminManager.preprocess`: a resource named twice, a key named twice, a SET without
+/// a value, an unknown resource type) keeps its INVALID_REQUEST and message when the rest of
+/// the request fails as a whole (checked against a 3.7.0 broker); pg_kafka answered every
+/// resource UNKNOWN_SERVER_ERROR. A BROKER resource reaches the controller in Kafka and fails
+/// with the rest.
+#[test]
+fn test_incremental_alter_configs_failure_keeps_preprocess_refusals() {
+    let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
+    let mut mock = MockKafkaStore::new();
+    expect_topics(&mut mock, |name| Ok((name == "t").then_some((7, 1))));
+    mock.expect_set_topic_retention_ms().times(0);
+    let env = TestEnv::new();
+    let ctx = env.ctx(&mock);
+    let resource = |kind: i8, name: &str, configs: &[(&str, i8, Option<&str>)]| {
+        (
+            kind,
+            name.to_string(),
+            configs
+                .iter()
+                .map(|(key, op, value)| ((*key).to_string(), *op, value.map(str::to_string)))
+                .collect::<Alterations>(),
+        )
+    };
+    let answers = |resources| {
+        let response = configs::handle_incremental_alter_configs(&ctx, resources, false).unwrap();
+        response
+            .responses
+            .iter()
+            .map(|r| {
+                (
+                    r.error_code,
+                    r.error_message.as_ref().map(ToString::to_string),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let refused = |m: &str| (ERROR_INVALID_REQUEST, Some(m.to_string()));
+    let failed = (ERROR_UNKNOWN_SERVER_ERROR, None);
+    let set = Some("1");
+    let over = "x".repeat(max - 80);
+    for failing in [
+        resource(RESOURCE_TYPE_TOPIC, "u", &[("retention.ms", 9, set)]),
+        resource(RESOURCE_TYPE_TOPIC, &over, &[("retention.ms", OP_SET, set)]),
+    ] {
+        let cases = [
+            (
+                resource(
+                    RESOURCE_TYPE_TOPIC,
+                    "t",
+                    &[("retention.ms", OP_SET, set), ("retention.ms", OP_SET, set)],
+                ),
+                refused("Error due to duplicate config keys"),
+            ),
+            (
+                resource(RESOURCE_TYPE_TOPIC, "t", &[("retention.ms", OP_SET, None)]),
+                refused("Null value not supported for : retention.ms"),
+            ),
+            (
+                resource(99, "1", &[("a", OP_SET, set)]),
+                refused("Unknown resource type 99"),
+            ),
+            (
+                resource(0, "1", &[("a", OP_SET, set)]),
+                refused("Unknown resource type 0"),
+            ),
+            (
+                resource(RESOURCE_TYPE_BROKER, "1", &[("a", OP_SET, set)]),
+                failed.clone(),
+            ),
+        ];
+        for (kept, want) in cases {
+            assert_eq!(
+                answers(vec![kept.clone(), failing.clone()]),
+                [want, failed.clone()],
+                "{kept:?}"
+            );
+        }
+        let once = resource(RESOURCE_TYPE_TOPIC, "t", &[("retention.ms", OP_SET, set)]);
+        let twice = refused("Each resource must appear at most once.");
+        assert_eq!(
+            answers(vec![once.clone(), once, failing.clone()]),
+            [twice.clone(), twice, failed.clone()]
+        );
+    }
+    // Alone, an unknown type is refused with Kafka's message; a BROKER resource with
+    // pg_kafka's own.
+    assert_eq!(
+        answers(vec![resource(3, "1", &[("a", OP_SET, set)])]),
+        [refused("Unknown resource type 3")]
+    );
+    assert_eq!(
+        answers(vec![resource(
+            RESOURCE_TYPE_BROKER,
+            "1",
+            &[("a", OP_SET, set)]
+        )]),
+        [refused("pg_kafka only supports TOPIC resources")]
+    );
+}

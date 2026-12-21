@@ -582,3 +582,236 @@ pub async fn test_create_topics_and_partitions_messages_match_kafka() -> TestRes
     println!("✅ Test PASSED\n");
     Ok(())
 }
+
+/// CreateTopics v`version` of `(name, num_partitions, replication_factor)` topics, answered
+/// per topic in response order.
+async fn create_sized(
+    version: i16,
+    topics: &[(&str, i32, i16)],
+    validate_only: bool,
+) -> Result<Vec<(String, Answer)>, String> {
+    let mut request = CreateTopicsRequest::default();
+    request.topics = topics
+        .iter()
+        .map(|(name, np, rf)| creatable(name, *np, *rf))
+        .collect();
+    request.timeout_ms = 10_000;
+    request.validate_only = validate_only;
+    let response = call(version, 7105, &request).await?;
+    Ok(response
+        .topics
+        .into_iter()
+        .map(|t| {
+            (
+                t.name.0.to_string(),
+                (t.error_code, t.error_message.map(|m| m.to_string())),
+            )
+        })
+        .collect())
+}
+
+/// Kafka 3.7 answers a CreateTopics of an existing topic TOPIC_ALREADY_EXISTS whatever its
+/// partition count and replication factor, and a name colliding with an existing topic
+/// INVALID_TOPIC_EXCEPTION the same way; `kafka-topics --create --if-not-exists` and Kafka
+/// Connect's topic creation take the first as success. pg_kafka checked the counts first
+/// (INVALID_PARTITIONS / INVALID_REPLICATION_FACTOR). For a new topic Kafka checks a
+/// replication factor of 0 or below -1 before the partition count, and one above the
+/// brokers after it.
+pub async fn test_create_topics_answers_an_existing_topic_first() -> TestResult {
+    println!("=== Test: CreateTopics answers an existing topic before its sizes ===\n");
+    let ctx = TestContext::new().await?;
+    let base = ctx.unique_topic("exists-first").await.replace('-', "");
+    let existing = format!("{base}.x");
+    let colliding = format!("{base}_x");
+    let new = format!("{base}-new");
+    assert_eq!(
+        create_sized(5, &[(&existing, 1, 1)], false).await?[0].1,
+        (error_codes::NONE, None)
+    );
+
+    let exists = (
+        error_codes::TOPIC_ALREADY_EXISTS,
+        Some(format!("Topic '{existing}' already exists.")),
+    );
+    let collides = (
+        error_codes::INVALID_TOPIC_EXCEPTION,
+        Some(format!(
+            "Topic '{colliding}' collides with existing topic: {existing}"
+        )),
+    );
+    let rf_invalid = (
+        error_codes::INVALID_REPLICATION_FACTOR,
+        Some("Replication factor must be larger than 0, or -1 to use the default value.".into()),
+    );
+    let np_invalid = (
+        error_codes::INVALID_PARTITIONS,
+        Some("Number of partitions was set to an invalid non-positive value.".into()),
+    );
+    let cases: Vec<(&str, &str, i32, i16, bool, &Answer)> = vec![
+        ("exists np=0", &existing, 0, 1, false, &exists),
+        ("exists np=-2", &existing, -2, 1, false, &exists),
+        ("exists rf=3", &existing, 1, 3, false, &exists),
+        ("exists rf=0", &existing, 1, 0, false, &exists),
+        (
+            "exists np=3 rf=3 validate_only",
+            &existing,
+            3,
+            3,
+            true,
+            &exists,
+        ),
+        ("exists np=2000000", &existing, 2_000_000, 1, false, &exists),
+        ("collides np=0", &colliding, 0, 1, false, &collides),
+        ("collides rf=3", &colliding, 1, 3, false, &collides),
+        ("new np=0 rf=0", &new, 0, 0, false, &rf_invalid),
+        ("new np=-2 rf=0", &new, -2, 0, false, &rf_invalid),
+        ("new np=0 rf=3", &new, 0, 3, false, &np_invalid),
+    ];
+    for version in [2, 5] {
+        for (label, name, np, rf, validate_only, want) in &cases {
+            let got = create_sized(version, &[(name, *np, *rf)], *validate_only).await?;
+            println!("  v{version} {label}: {:?}", got[0].1);
+            assert_eq!(&got[0].1, *want, "v{version} {label}");
+        }
+    }
+    let stored: i64 = ctx
+        .db()
+        .query_one(
+            "SELECT count(*) FROM kafka.topics WHERE name = ANY($1)",
+            &[&vec![colliding.clone(), new.clone()]],
+        )
+        .await?
+        .get(0);
+    assert_eq!(stored, 0, "no refused topic is stored");
+    ctx.db()
+        .execute("DELETE FROM kafka.topics WHERE name = $1", &[&existing])
+        .await?;
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+/// What Kafka 3.7 keeps when a request fails as a whole (checked against a 3.7.0 broker):
+/// an IncrementalAlterConfigs resource its broker refused before forwarding the request
+/// (a resource named twice, a key named twice, a SET without a value, a resource type it
+/// does not know, "Unknown resource type <id>") keeps INVALID_REQUEST and its message while
+/// the rest are UNKNOWN_SERVER_ERROR; and a failed CreateTopics lists every entry of the
+/// request, a repeated name as often as it is given. A CreateTopics that does not fail
+/// answers a repeated name once, after the other topics.
+pub async fn test_whole_request_failures_keep_what_kafka_keeps() -> TestResult {
+    println!("=== Test: what a request failed as a whole keeps ===\n");
+    let ctx = TestContext::new().await?;
+    let topic = crate::fixtures::topic_with_partitions(&ctx, "whole-fail", 1).await?;
+    let other = crate::fixtures::topic_with_partitions(&ctx, "whole-fail-b", 1).await?;
+    let failed: Answer = (error_codes::UNKNOWN_SERVER_ERROR, None);
+    let refused = |m: &str| (error_codes::INVALID_REQUEST, Some(m.to_string()));
+    let bad_op = resource(&other, &[("retention.ms", 9, Some("1"))]);
+    let over = "x".repeat(MAX_STRING - TOO_LONG_MESSAGE_OVERHEAD + 1);
+    let too_long = resource(&over, &[("retention.ms", SET, Some("1"))]);
+    let unknown_type =
+        |id: i8| resource("1", &[("log.retention.ms", SET, Some("1"))]).with_resource_type(id);
+
+    println!("Step 1: IncrementalAlterConfigs v0-v1...");
+    let dup_keys = resource(
+        &topic,
+        &[
+            ("retention.ms", SET, Some("1")),
+            ("retention.ms", SET, Some("2")),
+        ],
+    );
+    let null_value = resource(&topic, &[("retention.ms", SET, None)]);
+    let once = resource(&topic, &[("retention.ms", SET, Some("1"))]);
+    for version in 0..=1 {
+        for failing in [&bad_op, &too_long] {
+            for (label, resources, want) in [
+                (
+                    "duplicate keys",
+                    vec![dup_keys.clone(), failing.clone()],
+                    vec![
+                        refused("Error due to duplicate config keys"),
+                        failed.clone(),
+                    ],
+                ),
+                (
+                    "null value",
+                    vec![null_value.clone(), failing.clone()],
+                    vec![
+                        refused("Null value not supported for : retention.ms"),
+                        failed.clone(),
+                    ],
+                ),
+                (
+                    "resource type 99",
+                    vec![unknown_type(99), failing.clone()],
+                    vec![refused("Unknown resource type 99"), failed.clone()],
+                ),
+                (
+                    "resource type 0",
+                    vec![unknown_type(0), failing.clone()],
+                    vec![refused("Unknown resource type 0"), failed.clone()],
+                ),
+                (
+                    "resource named twice",
+                    vec![once.clone(), once.clone(), failing.clone()],
+                    vec![
+                        refused("Each resource must appear at most once."),
+                        refused("Each resource must appear at most once."),
+                        failed.clone(),
+                    ],
+                ),
+                // A BROKER resource reaches the controller in Kafka: it fails with the rest.
+                (
+                    "BROKER resource",
+                    vec![unknown_type(4), failing.clone()],
+                    vec![failed.clone(), failed.clone()],
+                ),
+            ] {
+                let got = alter(version, resources, false).await?;
+                println!("  v{version} {label}: {got:?}");
+                assert_eq!(got, want, "v{version} {label}");
+            }
+        }
+        assert_eq!(
+            alter(version, vec![unknown_type(3)], false).await?,
+            vec![refused("Unknown resource type 3")],
+            "v{version}: an unknown type alone"
+        );
+    }
+    assert_eq!(db_topic_retention(ctx.db(), &topic).await?, None);
+    assert_eq!(db_topic_retention(ctx.db(), &other).await?, None);
+    println!("✅ INVALID_REQUEST kept, nothing applied\n");
+
+    println!("Step 2: CreateTopics v2 and v5...");
+    let dup = ctx.unique_topic("whole-fail-dup").await;
+    let fine = ctx.unique_topic("whole-fail-fine").await;
+    for version in [2, 5] {
+        let got = create(version, &[&dup, &dup, &over]).await?;
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [dup.as_str(), dup.as_str(), over.as_str()],
+            "v{version}"
+        );
+        assert!(got.iter().all(|(_, a)| *a == failed), "v{version}: {got:?}");
+    }
+    let got = create(5, &[&dup, &dup, &fine]).await?;
+    println!("  duplicate and a valid topic: {got:?}");
+    assert_eq!(
+        got,
+        vec![
+            (fine.clone(), (error_codes::NONE, None)),
+            (dup.clone(), refused("Duplicate topic name.")),
+        ]
+    );
+    let stored: i64 = ctx
+        .db()
+        .query_one("SELECT count(*) FROM kafka.topics WHERE name = $1", &[&dup])
+        .await?
+        .get(0);
+    assert_eq!(stored, 0);
+    println!("✅ every entry listed when the request fails, a duplicate last otherwise\n");
+
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
