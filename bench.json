@@ -1,0 +1,61 @@
+{
+  "generatedAt": "2026-12-21T13:59:19Z",
+  "version": "5d11bea",
+  "gitSha": "5d11bea",
+  "config": {
+    "warmupExcluded": true,
+    "messageSizes": [
+      1024
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "produce · unbatched · 1024B",
+      "p50Ms": 0.62,
+      "p99Ms": 1.2,
+      "msgsPerSec": 1556
+    },
+    {
+      "name": "produce · batched(100) · 1024B",
+      "p50Ms": 3.04,
+      "p99Ms": 4.63,
+      "msgsPerSec": 32666
+    },
+    {
+      "name": "consume · 1024B",
+      "p50Ms": 0,
+      "p99Ms": 0.02,
+      "msgsPerSec": 38021
+    },
+    {
+      "name": "end-to-end · 1024B",
+      "p50Ms": 0.98,
+      "p99Ms": 1.88,
+      "msgsPerSec": 1223
+    },
+    {
+      "name": "produce · batched(100) · shadow-async · 1024B",
+      "p50Ms": 3,
+      "p99Ms": 4.6,
+      "msgsPerSec": 31535
+    },
+    {
+      "name": "produce · batched(100) · shadow-sync · 1024B",
+      "p50Ms": 2.95,
+      "p99Ms": 5.11,
+      "msgsPerSec": 31414
+    }
+  ],
+  "baselines": {
+    "rawInsert": {
+      "msgsPerSec": 11645,
+      "p50Ms": 0.07,
+      "p99Ms": 0.23
+    },
+    "realBroker": {
+      "msgsPerSec": 1566,
+      "p50Ms": 0.5,
+      "p99Ms": 3.1
+    }
+  }
+}
