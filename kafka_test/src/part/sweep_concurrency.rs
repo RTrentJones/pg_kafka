@@ -1,5 +1,6 @@
 //! Concurrent retention sweeps and partition maintenance against each other.
 
+use super::leaves::{past_leaf, MaintenanceHold};
 use crate::common::{create_producer, TestResult};
 use crate::worker::{
     boxed, deadlocks, into_test_result, send, session, unique, wait_for_serving_listener,
@@ -90,24 +91,13 @@ async fn concurrent_sweeps() -> SendResult<()> {
     let mut failures = Vec::new();
     let started = Instant::now();
     for round in 0..ROUNDS {
+        // While the round's leaves are made and filled: a worker pass would drop them
+        // empty (the rows would then land in the DEFAULT leaf) and hold kafka.messages
+        // against their creation. Released before the sweepers, which wait for it.
+        let mut hold = MaintenanceHold::take(&db).await?;
         for k in 0..LEAVES_PER_ROUND {
             let hour = base_hour + round * LEAVES_PER_ROUND + k;
-            db.query_one(
-                "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
-                 FROM (SELECT timestamptz '2003-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
-                &[&hour],
-            )
-            .await
-            .map_err(boxed)?;
-            let leaf: String = db
-                .query_one(
-                    "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-                     WHERE lower_bound = timestamptz '2003-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
-                    &[&hour],
-                )
-                .await
-                .map_err(boxed)?
-                .get(0);
+            let leaf = past_leaf(&db, &hold, "2003-01-01 00:00+00", hour, 1).await?;
             // Expired committed rows (the leaf is dropped whole) and aborted rows older
             // than the sweep's grace (the aborted-row cleanup deletes them first).
             let first_offset = i64::from(hour) * ROWS_PER_LEAF * 2;
@@ -125,6 +115,7 @@ async fn concurrent_sweeps() -> SendResult<()> {
             .map_err(boxed)?;
             leaves.push(leaf);
         }
+        hold.release(&db).await?;
 
         let mut tasks = Vec::new();
         for c in &sweepers {

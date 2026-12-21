@@ -6,7 +6,8 @@
 //! retention sweep.
 
 use super::drain_droppable_leaves;
-use super::sweep_budget::{create_topic, fill_leaf, hour_leaf};
+use super::leaves::{hour_leaf, MaintenanceHold};
+use super::sweep_budget::{create_topic, fill_leaf};
 use crate::common::TestResult;
 use crate::worker::{boxed, into_test_result, session, unique, SendResult};
 use std::time::{Duration, Instant};
@@ -220,8 +221,10 @@ async fn writer_waits_for_drop() -> SendResult<()> {
     let expired = create_topic(&db, &unique("drop-wait-expired"), 1000).await?;
     let forever = create_topic(&db, &unique("drop-wait-forever"), -1).await?;
     let hour = random_hour(&db).await?;
-    let droppable = hour_leaf(&db, hour).await?;
-    let busy = hour_leaf(&db, hour + 1).await?;
+    // Until the test's own pass: the worker's sweep would drop the expired leaf first.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let droppable = hour_leaf(&db, &hold, hour).await?;
+    let busy = hour_leaf(&db, &hold, hour + 1).await?;
     let outcome = async {
         fill_leaf(&db, expired, hour, 0, 10).await?;
         fill_leaf_dense(&db, forever, hour + 1, 0, 1, false).await?;
@@ -232,6 +235,8 @@ async fn writer_waits_for_drop() -> SendResult<()> {
         println!("Step 1: {droppable} to drop, {BUSY_ABORTED_ROWS} aborted rows in {busy}");
 
         let sweeper = session().await?;
+        // The pass runs in another session, which waits for the lock.
+        hold.release(&db).await?;
         let sweeper_pid = backend_pid(&sweeper).await?;
         let sweep = spawn_sweep(sweeper);
         if !wait_for_drop_lock(&db, sweeper_pid, &sweep, Duration::from_secs(30)).await? {
@@ -293,6 +298,7 @@ async fn writer_waits_for_drop() -> SendResult<()> {
         SendResult::Ok(())
     }
     .await;
+    hold.release(&db).await?;
     force_drop(&db, &droppable).await?;
     force_drop(&db, &busy).await?;
     delete_topics(&db, &[expired, forever]).await?;
@@ -364,9 +370,13 @@ async fn ddl_beside_vacuum() -> SendResult<()> {
         .await
         .map_err(boxed)?;
     let hour = random_hour(&db).await?;
-    let vacuumed = hour_leaf(&db, hour).await?;
-    let to_drop = hour_leaf(&db, hour + 1).await?;
-    let guarded = hour_leaf(&db, hour + 2).await?;
+    // For the whole test (its drops re-enter it): the worker's sweep would drop the empty
+    // leaves, and a drop of its waiting 2 s on the leaf the holder locks would hold
+    // kafka.messages for the test's DDL to time out behind.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let vacuumed = hour_leaf(&db, &hold, hour).await?;
+    let to_drop = hour_leaf(&db, &hold, hour + 1).await?;
+    let guarded = hour_leaf(&db, &hold, hour + 2).await?;
     let holder = session().await?;
     let outcome = async {
         holder
@@ -431,6 +441,7 @@ async fn ddl_beside_vacuum() -> SendResult<()> {
             force_drop(&db, &leaf).await?;
         }
     }
+    hold.release(&db).await?;
     outcome?;
     println!("✅ the DDL locked only kafka.messages and the leaves it touches");
     Ok(())
@@ -459,14 +470,17 @@ async fn fresh_session_drops() -> SendResult<()> {
     let expired = create_topic(&db, &unique("fresh-expired"), 1000).await?;
     let forever = create_topic(&db, &unique("fresh-forever"), -1).await?;
     let hour = random_hour(&db).await?;
-    let trimmed = hour_leaf(&db, hour).await?;
-    let droppable = hour_leaf(&db, hour + 1).await?;
+    // Until the fresh session's pass: the worker's sweep would drop and trim first.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let trimmed = hour_leaf(&db, &hold, hour).await?;
+    let droppable = hour_leaf(&db, &hold, hour + 1).await?;
     let outcome = async {
         fill_leaf(&db, expired, hour, 0, 5).await?;
         fill_leaf(&db, forever, hour, 0, 1).await?;
         fill_leaf(&db, expired, hour + 1, 5, 5).await?;
         println!("Step 1: {trimmed} to trim, {droppable} to drop");
         let fresh = session().await?;
+        hold.release(&db).await?;
         let rows = fresh
             .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
             .await
@@ -496,6 +510,7 @@ async fn fresh_session_drops() -> SendResult<()> {
         SendResult::Ok(())
     }
     .await;
+    hold.release(&db).await?;
     force_drop(&db, &trimmed).await?;
     force_drop(&db, &droppable).await?;
     delete_topics(&db, &[expired, forever]).await?;
@@ -557,8 +572,10 @@ async fn second_drop_behind_leaf_holder() -> SendResult<()> {
     // A window longer than a leaf: its rows go with their leaves, never row by row.
     let expired = create_topic(&db, &unique("second-drop-expired"), 86_400_000).await?;
     let hour = random_hour(&db).await?;
-    let first = hour_leaf(&db, hour).await?;
-    let second = hour_leaf(&db, hour + 1).await?;
+    // Until the test's own pass: the worker's sweep would drop the leaves first.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let first = hour_leaf(&db, &hold, hour).await?;
+    let second = hour_leaf(&db, &hold, hour + 1).await?;
     let holder = session().await?;
     let outcome = async {
         fill_leaf(&db, expired, hour, 0, 5).await?;
@@ -570,6 +587,7 @@ async fn second_drop_behind_leaf_holder() -> SendResult<()> {
         println!("Step 1: {first} and {second} to drop; a session holds ACCESS SHARE on {second}");
 
         let sweeper = session().await?;
+        hold.release(&db).await?;
         let sweeper_pid = backend_pid(&sweeper).await?;
         let sweep = spawn_sweep(sweeper);
         let locked = wait_for_drop_lock(&db, sweeper_pid, &sweep, Duration::from_secs(30)).await?;
@@ -617,6 +635,7 @@ async fn second_drop_behind_leaf_holder() -> SendResult<()> {
     }
     .await;
     holder.batch_execute("ROLLBACK").await.ok();
+    hold.release(&db).await?;
     db.execute(
         "DELETE FROM kafka.messages WHERE topic_id = $1 AND partition_offset = 1000000",
         &[&expired],
@@ -661,8 +680,10 @@ async fn drops_beside_produce() -> SendResult<()> {
     let short = create_topic(&db, &topic, 1000).await?;
     let forever = create_topic(&db, &unique("produce-trim-forever"), -1).await?;
     let hour = random_hour(&db).await?;
-    let trimmed = hour_leaf(&db, hour).await?;
-    let droppable = hour_leaf(&db, hour + 1).await?;
+    // Until the fresh session's pass: the worker's sweep would drop and trim first.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let trimmed = hour_leaf(&db, &hold, hour).await?;
+    let droppable = hour_leaf(&db, &hold, hour + 1).await?;
     let stop = Arc::new(AtomicBool::new(false));
     let produced = Arc::new(AtomicU64::new(0));
     let producer = crate::worker::quick_producer("20000")?;
@@ -695,6 +716,7 @@ async fn drops_beside_produce() -> SendResult<()> {
         println!("Step 1: {trimmed} to trim, {droppable} to drop; {before} records produced");
 
         let fresh = session().await?;
+        hold.release(&db).await?;
         let rows = fresh
             .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
             .await
@@ -742,6 +764,7 @@ async fn drops_beside_produce() -> SendResult<()> {
     .await;
     stop.store(true, Ordering::Relaxed);
     let traffic = traffic.await.map_err(boxed)?;
+    hold.release(&db).await?;
     force_drop(&db, &trimmed).await?;
     force_drop(&db, &droppable).await?;
     delete_topics(&db, &[short, forever]).await?;
@@ -779,7 +802,10 @@ async fn row_deletes_by_tid() -> SendResult<()> {
     let expired = create_topic(&db, &unique("tid-expired"), 1000).await?;
     let forever = create_topic(&db, &unique("tid-forever"), -1).await?;
     let hour = random_hour(&db).await?;
-    let leaf = hour_leaf(&db, hour).await?;
+    // For the whole test (its sweep re-enters it): the worker's sweep would delete the
+    // expired rows first.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let leaf = hour_leaf(&db, &hold, hour).await?;
     let outcome = async {
         fill_leaf_dense(&db, forever, hour, 0, KEPT_ROWS, false).await?;
         fill_leaf_dense(&db, expired, hour, 0, EXPIRED_ROWS, false).await?;
@@ -825,6 +851,7 @@ async fn row_deletes_by_tid() -> SendResult<()> {
         .ok();
     force_drop(&db, &leaf).await?;
     delete_topics(&db, &[expired, forever]).await?;
+    hold.release(&db).await?;
     outcome?;
     println!("✅ the deletes went by ctid");
     Ok(())

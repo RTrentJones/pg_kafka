@@ -1,7 +1,7 @@
 //! Leaf drops and the transaction isolation level of the sweep.
 
-use super::drop_extension::MAINTENANCE_LOCK_KEY;
-use super::sweep_budget::{create_topic, fill_leaf, hour_leaf};
+use super::leaves::{hour_leaf, MaintenanceHold};
+use super::sweep_budget::{create_topic, fill_leaf};
 use crate::common::TestResult;
 use crate::setup::SystemGucGuard;
 use crate::worker::{boxed, into_test_result, session, unique, SendResult};
@@ -42,22 +42,16 @@ async fn repeatable_read_drop() -> SendResult<()> {
         .map_err(boxed)?;
     // The worker's own sweep skips while this session holds the lock; this session's
     // sweeps re-enter it.
-    sweeper
-        .execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed)?;
+    let mut hold = MaintenanceHold::take(&sweeper).await?;
     let mut topic = None;
     let mut leaf = None;
-    let result = run(&sweeper, &mut topic, &mut leaf).await;
+    let result = run(&sweeper, &hold, &mut topic, &mut leaf).await;
     if result.is_err() {
         // Leave no transaction open in the sweeper before cleaning up.
         sweeper.batch_execute("ROLLBACK").await.map_err(boxed)?;
     }
     let cleaned = cleanup(&sweeper, topic, leaf.as_deref()).await;
-    let unlocked = sweeper
-        .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed);
+    let unlocked = hold.release(&sweeper).await;
     result?;
     cleaned?;
     unlocked?;
@@ -67,6 +61,7 @@ async fn repeatable_read_drop() -> SendResult<()> {
 
 async fn run(
     sweeper: &Client,
+    hold: &MaintenanceHold,
     topic_out: &mut Option<i32>,
     leaf_out: &mut Option<String>,
 ) -> SendResult<()> {
@@ -79,7 +74,7 @@ async fn run(
         .get(0);
     let topic = create_topic(sweeper, &unique("rr-drop"), -1).await?;
     *topic_out = Some(topic);
-    let leaf = hour_leaf(sweeper, hour).await?;
+    let leaf = hour_leaf(sweeper, hold, hour).await?;
     *leaf_out = Some(leaf.clone());
 
     let writer = session().await?;
@@ -160,10 +155,15 @@ async fn worker_default_isolation() -> SendResult<()> {
         .await
         .map_err(boxed)?
         .get(0);
-    let leaf = hour_leaf(&db, hour).await?;
+    // Until the cluster default is REPEATABLE READ: a worker pass before that would drop
+    // the leaf at READ COMMITTED, and the test would prove nothing.
+    let mut hold = MaintenanceHold::take(&db).await?;
+    let leaf = hour_leaf(&db, &hold, hour).await?;
     let guard = SystemGucGuard::set(&db, "default_transaction_isolation", "repeatable read")
         .await?
         .ok_or("default_transaction_isolation could not be set")?;
+    // The worker's next sweep is the one the test waits for.
+    hold.release(&db).await?;
     println!("Step 1: {leaf} is an empty past leaf; the cluster default is REPEATABLE READ");
     let deadline = Instant::now() + WORKER_SWEEP_WAIT;
     let result: SendResult<()> = async {

@@ -16,6 +16,7 @@
 //!
 //! All sequential: they run the sweep, which reaps other tests' rows too.
 
+use super::leaves::{past_leaf, MaintenanceHold};
 use crate::admin::configs::delete_records;
 use crate::common::{create_producer, DynResult, TestResult};
 use crate::setup::TestContext;
@@ -361,20 +362,14 @@ pub async fn test_sweep_drop_recheck_is_linear_in_the_leaf_topics() -> TestResul
         .query_one("SELECT (random() * 8000)::int", &[])
         .await?
         .get(0);
-    db.execute(
-        "SELECT kafka.create_message_partition(lo, lo + INTERVAL '1 hour')
-         FROM (SELECT timestamptz '1987-01-01 00:00+00' + $1::int * INTERVAL '1 hour') AS b(lo)",
-        &[&hour],
-    )
-    .await?;
-    let leaf: String = db
-        .query_one(
-            "SELECT partition_oid::regclass::text FROM kafka.message_partitions()
-             WHERE lower_bound = timestamptz '1987-01-01 00:00+00' + $1::int * INTERVAL '1 hour'",
-            &[&hour],
-        )
-        .await?
-        .get(0);
+    // For the whole test (its drops re-enter it): a worker pass would drop the leaf
+    // before its rows are in, and its probe of the leaf would run beside the timed drops.
+    let mut hold = MaintenanceHold::take(db)
+        .await
+        .map_err(|e| e as Box<dyn std::error::Error>)?;
+    let leaf = past_leaf(db, &hold, "1987-01-01 00:00+00", hour, 1)
+        .await
+        .map_err(|e| e as Box<dyn std::error::Error>)?;
     db.execute(
         "INSERT INTO kafka.messages (topic_id, partition_id, partition_offset, value, created_at)
          SELECT t, 0, 0, 'v'::bytea,
@@ -432,6 +427,9 @@ pub async fn test_sweep_drop_recheck_is_linear_in_the_leaf_topics() -> TestResul
         &[&topic_ids],
     )
     .await?;
+    hold.release(db)
+        .await
+        .map_err(|e| e as Box<dyn std::error::Error>)?;
     result.map_err(|e| e as Box<dyn std::error::Error>)?;
     println!("✅ the drop's re-check stays linear");
     Ok(())
