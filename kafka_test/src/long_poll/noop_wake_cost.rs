@@ -26,8 +26,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// What a loop of no-op requests may cost the long polls: a Fetch attempt or two from the
-/// safety net's shared allowance, none per request.
+/// What a loop of no-op requests may cost the long polls: none per request. The long polls
+/// take no safety-net re-check (1,000 partitions each, more than the shared allowance of
+/// `SAFETY_NET_PARTITIONS_PER_INTERVAL`, 256, ever grants one) and reach no deadline while
+/// the test runs, so the broker runs none of their attempts at all; the two allow for a
+/// stray Fetch of another client (the counter is the broker's). Long polls woken by every
+/// request run 64 per request.
 const ALLOWED_ATTEMPTS: i64 = 2;
 
 /// A DeleteRecords v1 of partition 0 of `topic` before offset 0: with its log start at 0 it
@@ -220,6 +224,45 @@ async fn wait_for_timeout_abort(ctx: &TestContext, txn_id: &str) -> TestResult {
     }
 }
 
+/// How long [`abort_empty_transactions`] may take: five aborts take well under a second and
+/// the worker's timeout check, which runs every 10 s, aborts the last within 40 s.
+const ABORTS_WITHIN: Duration = Duration::from_secs(90);
+
+/// Five empty transactions of every partition of `watched`, each aborted by an InitProducerId,
+/// and a sixth left open with a 1 s timeout until the worker's timeout check aborts it.
+async fn abort_empty_transactions(ctx: &TestContext, watched: &str) -> TestResult {
+    let partitions: Vec<i32> = (0..PARTITIONS).collect();
+    let mut wire = Wire::connect().await?;
+    let abort_id = ctx.unique_topic("lp-noop-cost-abort").await;
+    let (code, mut producer_id, mut epoch) = wire.init_producer_id(Some(&abort_id), 60_000).await?;
+    assert_eq!(code, 0, "InitProducerId");
+    for round in 0..5 {
+        let added = wire
+            .add_partitions(&abort_id, producer_id, epoch, &[(watched, &partitions[..])])
+            .await?;
+        assert!(added.iter().all(|(_, _, code)| *code == 0), "{added:?}");
+        // InitProducerId of an open transaction aborts it and answers CONCURRENT_TRANSACTIONS
+        // (51), as Kafka 3.7 does; the retry gets the next epoch.
+        let (code, _, _) = wire.init_producer_id(Some(&abort_id), 60_000).await?;
+        assert_eq!(code, 51, "InitProducerId {round} aborting the transaction");
+        reinit(&mut wire, &abort_id, &mut producer_id, &mut epoch).await?;
+    }
+    // One more left open with a 1 s timeout: the worker's timeout check aborts it.
+    let timeout_id = ctx.unique_topic("lp-noop-cost-timeout").await;
+    let (code, producer_id, epoch) = wire.init_producer_id(Some(&timeout_id), 1_000).await?;
+    assert_eq!(code, 0, "InitProducerId of the timed-out transaction");
+    let added = wire
+        .add_partitions(
+            &timeout_id,
+            producer_id,
+            epoch,
+            &[(watched, &partitions[..])],
+        )
+        .await?;
+    assert!(added.iter().all(|(_, _, code)| *code == 0), "{added:?}");
+    wait_for_timeout_abort(ctx, &timeout_id).await
+}
+
 /// 64 read_committed long polls of 1,000 partitions run no Fetch attempt per empty
 /// transaction of those partitions (ended by EndTxn, by an InitProducerId that aborts it, or
 /// by its timeout) or per DeleteRecords of one of them that moves no log start, and beside
@@ -283,51 +326,25 @@ pub async fn test_noop_changes_wake_no_long_poll() -> TestResult {
     }
 
     println!("Step 4: empty transactions aborted by InitProducerId and by their timeout...");
-    let partitions: Vec<i32> = (0..PARTITIONS).collect();
     let watch_start = fetches_at_rest(&ctx, 0, "before the aborts").await?;
-    let mut wire = Wire::connect().await?;
-    let abort_id = ctx.unique_topic("lp-noop-cost-abort").await;
-    let (code, mut producer_id, mut epoch) = wire.init_producer_id(Some(&abort_id), 60_000).await?;
-    assert_eq!(code, 0, "InitProducerId");
-    for round in 0..5 {
-        let added = wire
-            .add_partitions(
-                &abort_id,
-                producer_id,
-                epoch,
-                &[(watched.as_str(), &partitions[..])],
-            )
-            .await?;
-        assert!(added.iter().all(|(_, _, code)| *code == 0), "{added:?}");
-        // InitProducerId of an open transaction aborts it and answers CONCURRENT_TRANSACTIONS
-        // (51), as Kafka 3.7 does; the retry gets the next epoch.
-        let (code, _, _) = wire.init_producer_id(Some(&abort_id), 60_000).await?;
-        assert_eq!(code, 51, "InitProducerId {round} aborting the transaction");
-        reinit(&mut wire, &abort_id, &mut producer_id, &mut epoch).await?;
-    }
-    // One more left open with a 1 s timeout: the worker's timeout check aborts it.
-    let timeout_id = ctx.unique_topic("lp-noop-cost-timeout").await;
-    let (code, producer_id, epoch) = wire.init_producer_id(Some(&timeout_id), 1_000).await?;
-    assert_eq!(code, 0, "InitProducerId of the timed-out transaction");
-    let added = wire
-        .add_partitions(
-            &timeout_id,
-            producer_id,
-            epoch,
-            &[(watched.as_str(), &partitions[..])],
-        )
-        .await?;
-    assert!(added.iter().all(|(_, _, code)| *code == 0), "{added:?}");
-    wait_for_timeout_abort(&ctx, &timeout_id).await?;
+    // The attempts are counted whatever became of the aborts: aborts that woke every long
+    // poll would hold the DB thread until they time out, and it is the attempts that say why.
+    let aborted =
+        match tokio::time::timeout(ABORTS_WITHIN, abort_empty_transactions(&ctx, &watched)).await {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err(format!("not done after {ABORTS_WITHIN:?}")),
+        };
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let attempts = fetches_executed(&ctx).await? - watch_start;
-    println!("   Fetch attempts of the long polls meanwhile: {attempts}");
-    // The timeout wait spans a few safety-net intervals, each of which may re-check once.
+    println!("   Fetch attempts of the long polls meanwhile: {attempts} (the aborts: {aborted:?})");
+    // The timeout wait spans several safety-net intervals, but a long poll of 1,000
+    // partitions never takes the safety net's re-check (see ALLOWED_ATTEMPTS).
     assert!(
-        attempts <= ALLOWED_ATTEMPTS + 2,
+        attempts <= ALLOWED_ATTEMPTS,
         "aborts of empty transactions ran {attempts} Fetch attempts of read_committed \
-         long polls"
+         long polls (the aborts: {aborted:?})"
     );
+    aborted.map_err(|e| format!("the aborts: {e}"))?;
     drop(stream);
 
     ctx.cleanup().await?;
