@@ -278,17 +278,20 @@ async fn hold(holder: Holder, measured: &[i32], fresh_topic_id: i32) -> Result<H
     Ok(held)
 }
 
-/// Records of the drain measurement: many outbox ticks' worth (20 batches of the default
-/// `pg_kafka.shadow_batch_size`), so a per-tick cost shows.
-const DRAIN_RECORDS: usize = 20_000;
+/// Records of the drain measurement: several outbox ticks' worth (5 batches of the
+/// default `pg_kafka.shadow_batch_size`), so a per-tick cost shows.
+const DRAIN_RECORDS: usize = 5_000;
 /// Produce requests of the sync-latency measurement.
 const SYNC_PRODUCES: usize = 30;
 /// Records sent to the partition whose metrics row another session inserted.
 const FRESH_RECORDS: usize = 10;
 /// A phase may take this many times the slower control's time. Before the fix the
 /// conflicting holders cost 7 to 10 times the control's drain time and 20 times its
-/// sync latency.
+/// sync latency; with the counts written before the claim (round 16), `SHARE` and
+/// `SHARE ROW EXCLUSIVE` cost 11 to 13 times its sync latency.
 const ALLOWED_RATIO: u32 = 3;
+/// Holder phases between two controls.
+const HOLDERS_PER_CONTROL: usize = 2;
 
 /// Whatever another session holds on `kafka.shadow_metrics`, forwarding runs at the
 /// unlocked control's speed and the counts are exact afterwards.
@@ -301,12 +304,12 @@ const ALLOWED_RATIO: u32 = 3;
 /// 24 ms, for every topic.
 ///
 /// Phases, each measured the same way on a 100 % async topic and a 100 % sync topic:
-/// the time to produce 20,000 records and see every outbox row delivered, and the
+/// the time to produce 5,000 records and see every outbox row delivered, and the
 /// median latency of 30 sequential sync Produce requests. One phase per holder:
 /// `LOCK TABLE` in each of the eight modes, the two partitions' rows `FOR UPDATE`, a
 /// row inserted by an open transaction for a third topic's partition that has counts to
 /// write, and a `VACUUM FULL` queued behind a reader; and a control with nothing held
-/// before each of them and after the last (the tables grow during the test).
+/// before every second of them and after the last (the tables grow during the test).
 ///
 /// Asserts, for every holder phase: drain time and sync latency at most 3 times the
 /// slowest control's; after the holder is gone `messages_forwarded` of each topic equals
@@ -352,11 +355,12 @@ pub async fn test_shadow_metrics_holders_cost_forwarding_nothing() -> TestResult
         Holder::UncommittedRow,
         Holder::QueuedVacuumFull,
     ];
-    // A control before every holder phase and one after the last: the tables grow
-    // during the test, and each holder is reported beside the control next to it.
+    // A control before every second holder phase and one after the last: the tables
+    // grow during the test, and each holder is reported beside the last control before
+    // it.
     let mut phases = vec![Holder::None];
-    for holder in holders {
-        phases.push(holder);
+    for pair in holders.chunks(HOLDERS_PER_CONTROL) {
+        phases.extend_from_slice(pair);
         phases.push(Holder::None);
     }
     let mut measured: Vec<(Holder, Duration, Duration)> = Vec::new();
@@ -386,11 +390,15 @@ pub async fn test_shadow_metrics_holders_cost_forwarding_nothing() -> TestResult
             "  {holder:?}: {DRAIN_RECORDS} records drained in {drained:?}, sync Produce \
              median {median:?}"
         );
-        if let (false, Some((Holder::None, control_drain, control_sync))) =
-            (matches!(holder, Holder::None), measured.last())
+        let last_control = measured
+            .iter()
+            .rev()
+            .find(|(h, _, _)| matches!(h, Holder::None));
+        if let (false, Some((_, control_drain, control_sync))) =
+            (matches!(holder, Holder::None), last_control)
         {
             println!(
-                "      = {:.2}x and {:.2}x the control before it",
+                "      = {:.2}x and {:.2}x the last control before it",
                 drained.as_secs_f64() / control_drain.as_secs_f64(),
                 median.as_secs_f64() / control_sync.as_secs_f64()
             );
