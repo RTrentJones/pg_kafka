@@ -32,6 +32,9 @@ pub struct CreateTopicsApi;
 pub struct CreateTopicsRequestData {
     /// Topics to create.
     pub topics: Vec<CreateTopicRequest>,
+    /// Each topic's manual replica assignment, `(partition index, broker ids)` per entry
+    /// (empty for none), in the order of `topics`.
+    pub assignments: Vec<Vec<(i32, Vec<i32>)>>,
     /// Request timeout (milliseconds).
     pub timeout_ms: i32,
     /// Validate without creating.
@@ -84,16 +87,29 @@ impl KafkaApi for CreateTopicsApi {
         wire: CreateTopicsRequest,
         _header: &RequestHeader,
     ) -> Result<Self::Request, Rejection<Self::Echo>> {
-        Ok(CreateTopicsRequestData {
-            topics: wire
-                .topics
-                .into_iter()
-                .map(|t| CreateTopicRequest {
+        let (topics, assignments) = wire
+            .topics
+            .into_iter()
+            .map(|t| {
+                let assignments = t
+                    .assignments
+                    .into_iter()
+                    .map(|a| {
+                        let brokers = a.broker_ids.into_iter().map(|b| b.0).collect();
+                        (a.partition_index, brokers)
+                    })
+                    .collect();
+                let topic = CreateTopicRequest {
                     name: t.name.to_string(),
                     num_partitions: t.num_partitions,
                     replication_factor: t.replication_factor,
-                })
-                .collect(),
+                };
+                (topic, assignments)
+            })
+            .unzip();
+        Ok(CreateTopicsRequestData {
+            topics,
+            assignments,
             timeout_ms: wire.timeout_ms,
             validate_only: wire.validate_only,
         })
@@ -105,7 +121,13 @@ impl KafkaApi for CreateTopicsApi {
 
     fn handle(request: Self::Request, call: Call<Self>, env: &ApiEnv<'_>) -> RequestOutcome {
         call.run(request, |r, _| {
-            handlers::handle_create_topics(&env.ctx, r.topics, r.validate_only)
+            let topics = r
+                .topics
+                .into_iter()
+                .zip(r.assignments)
+                .map(|(topic, assignments)| handlers::NewTopic { topic, assignments })
+                .collect();
+            handlers::handle_create_new_topics(&env.ctx, topics, r.validate_only)
         })
     }
 }
@@ -215,6 +237,9 @@ pub struct CreatePartitionsApi;
 pub struct CreatePartitionsRequestData {
     /// Topics with their new total partition counts.
     pub topics: Vec<CreatePartitionsTopicRequest>,
+    /// Each topic's manual replica assignments of the added partitions, one broker-id list
+    /// per partition (`None` for none), in the order of `topics`.
+    pub assignments: Vec<Option<Vec<Vec<i32>>>>,
     /// Request timeout (milliseconds).
     pub timeout_ms: i32,
     /// Validate without changing anything.
@@ -263,15 +288,26 @@ impl KafkaApi for CreatePartitionsApi {
         wire: CreatePartitionsRequest,
         _header: &RequestHeader,
     ) -> Result<Self::Request, Rejection<Self::Echo>> {
-        Ok(CreatePartitionsRequestData {
-            topics: wire
-                .topics
-                .into_iter()
-                .map(|t| CreatePartitionsTopicRequest {
+        let (topics, assignments) = wire
+            .topics
+            .into_iter()
+            .map(|t| {
+                let assignments = t.assignments.map(|assignments| {
+                    assignments
+                        .into_iter()
+                        .map(|a| a.broker_ids.into_iter().map(|b| b.0).collect())
+                        .collect()
+                });
+                let topic = CreatePartitionsTopicRequest {
                     name: t.name.to_string(),
                     count: t.count,
-                })
-                .collect(),
+                };
+                (topic, assignments)
+            })
+            .unzip();
+        Ok(CreatePartitionsRequestData {
+            topics,
+            assignments,
             timeout_ms: wire.timeout_ms,
             validate_only: wire.validate_only,
         })
@@ -283,7 +319,8 @@ impl KafkaApi for CreatePartitionsApi {
 
     fn handle(request: Self::Request, call: Call<Self>, env: &ApiEnv<'_>) -> RequestOutcome {
         call.run(request, |r, _| {
-            handlers::handle_create_partitions(&env.ctx, r.topics, r.validate_only)
+            let topics = r.topics.into_iter().zip(r.assignments).collect();
+            handlers::handle_create_partitions_assigned(&env.ctx, topics, r.validate_only)
         })
     }
 }

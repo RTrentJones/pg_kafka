@@ -64,6 +64,9 @@ async fn grow(c: &mut TcpStream, topic: &str, count: i32) -> DynResult<i16> {
     let mut t = CreatePartitionsTopic::default();
     t.name = TopicName(s(topic));
     t.count = count;
+    // No assignment (null), as clients send it: the crate's default is an empty list,
+    // which Kafka 3.7 refuses (INVALID_REPLICA_ASSIGNMENT, one per added partition).
+    t.assignments = None;
     let mut req = CreatePartitionsRequest::default();
     req.topics = vec![t];
     req.timeout_ms = 10_000;

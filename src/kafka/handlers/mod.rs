@@ -21,7 +21,8 @@ mod transaction;
 mod tests;
 
 pub use admin::{
-    handle_create_partitions, handle_create_topics, handle_delete_groups, handle_delete_topics,
+    handle_create_new_topics, handle_create_partitions, handle_create_partitions_assigned,
+    handle_create_topics, handle_delete_groups, handle_delete_topics, NewTopic,
 };
 pub use configs::{
     handle_delete_records, handle_describe_configs, handle_incremental_alter_configs,

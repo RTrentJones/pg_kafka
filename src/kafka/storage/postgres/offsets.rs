@@ -229,17 +229,36 @@ impl PostgresStore {
             return Ok(HashSet::new());
         }
         Spi::connect(|client| {
-            // One index probe per asked group and table. `group_id = ANY($1)` in each
-            // branch of a UNION instead filters both tables against the whole array, which
-            // for a DescribeGroups of thousands of groups costs twice as long on the DB thread.
+            // One index-only probe per distinct asked group and table, whatever the tables
+            // hold: O(g log n). The planner cannot be left the choice. A semi-join of the
+            // asked groups (`EXISTS` of `group_id = g.group_id`) is planned from the average
+            // rows per group, so a few groups holding many rows (600,000 offsets in 3
+            // groups, ANALYZEd) made it hash every row of kafka.consumer_offsets for a
+            // DescribeGroups of unknown groups: 115 ms on the DB thread for 13,000 groups,
+            // against 35 ms probing. An `EXISTS` kept as a per-group subplan (`OFFSET 0`)
+            // is planned for its first row, which a sequential scan "finds" after a few
+            // rows by that same average, and so reads the whole table for every unknown
+            // group. Sequential scans are therefore off for this one statement
+            // (transaction-local, restored right after; an error aborts the request's
+            // subtransaction, which restores it too), leaving the two indexes that lead
+            // with group_id.
+            let previous = client
+                .select("SELECT current_setting('enable_seqscan') AS v", None, &[])?
+                .first()
+                .get_by_name::<String, _>("v")?
+                .unwrap_or_else(|| "on".to_string());
+            client.select(
+                "SELECT set_config('enable_seqscan', 'off', true)",
+                None,
+                &[],
+            )?;
             let table = client.select(
-                "SELECT g.group_id FROM unnest($1::text[]) AS g(group_id)
+                "SELECT g.group_id
+                 FROM (SELECT DISTINCT u.group_id FROM unnest($1::text[]) AS u(group_id)) g
                  WHERE EXISTS (SELECT 1 FROM kafka.consumer_offsets c
-                               WHERE c.group_id = g.group_id)
-                 UNION
-                 SELECT g.group_id FROM unnest($1::text[]) AS g(group_id)
-                 WHERE EXISTS (SELECT 1 FROM kafka.txn_pending_offsets p
-                               WHERE p.group_id = g.group_id)",
+                               WHERE c.group_id = g.group_id OFFSET 0)
+                    OR EXISTS (SELECT 1 FROM kafka.txn_pending_offsets p
+                               WHERE p.group_id = g.group_id OFFSET 0)",
                 None,
                 &[group_ids.to_vec().into()],
             )?;
@@ -249,6 +268,11 @@ impl PostgresStore {
                     groups.insert(g);
                 }
             }
+            client.select(
+                "SELECT set_config('enable_seqscan', $1, true)",
+                None,
+                &[previous.into()],
+            )?;
             Ok(groups)
         })
         .map_err(internal("groups_with_offsets"))
