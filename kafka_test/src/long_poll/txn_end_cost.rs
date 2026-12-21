@@ -22,6 +22,13 @@ use std::time::Duration;
 /// One-partition transactions committed while the long polls wait.
 const TRANSACTIONS: usize = 20;
 
+/// How long the transactions may take. 20 one-partition transactions take well under a
+/// second; a transaction end that woke every read_committed long poll re-reads their 64,000
+/// partitions per EndTxn and holds the next request behind them, so the commits are cut off
+/// here and the Fetch attempts they caused reported, rather than running into the runner's
+/// timeout with nothing said.
+const COMMITS_WITHIN: Duration = Duration::from_secs(60);
+
 /// InitProducerIds a loop must have had answered beside the 20 timed Produces to have been
 /// a load (it answers about one per Produce).
 const MIN_INIT_PRODUCER_IDS: usize = 5;
@@ -115,18 +122,32 @@ pub async fn test_transaction_ends_wake_only_their_partitions() -> TestResult {
     println!("   median Produce latency with {sent} InitProducerIds: {during:?}");
 
     println!("Step 4: {TRANSACTIONS} one-partition transactions of another topic...");
-    commit_one_partition_transactions(&txn_topic, &txn_id).await?;
+    // The attempts are counted whatever became of the transactions: transaction ends that
+    // wake every long poll hold the DB thread for so long that the commits time out, and
+    // it is the attempts that say why.
+    let committed = match tokio::time::timeout(
+        COMMITS_WITHIN,
+        commit_one_partition_transactions(&txn_topic, &txn_id),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("not done after {COMMITS_WITHIN:?}")),
+    };
     // The counter is published at most once a second.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let attempts = fetches_executed(&ctx).await? - watch_start;
-    println!("   Fetch attempts of the long polls meanwhile: {attempts}");
+    println!(
+        "   Fetch attempts of the long polls meanwhile: {attempts} (the commits: {committed:?})"
+    );
     drop(stream);
 
     assert!(
         attempts <= 2,
         "InitProducerIds and transaction ends of other partitions ran {attempts} Fetch \
-         attempts of read_committed long polls"
+         attempts of read_committed long polls (the commits: {committed:?})"
     );
+    committed.map_err(|e| format!("the transactions: {e}"))?;
     let bound = (control * 3).max(control + Duration::from_millis(50));
     assert!(
         during <= bound,
