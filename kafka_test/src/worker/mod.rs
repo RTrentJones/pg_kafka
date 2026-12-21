@@ -14,6 +14,7 @@ mod background_waits;
 mod cancel;
 mod debug_log;
 mod lifecycle;
+mod optional_privileges;
 mod same_version;
 
 use crate::common::{create_db_client, get_bootstrap_servers, TestResult};
@@ -217,6 +218,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         background_waits::test_metrics_flush_skips_held_rows: sequential,
         background_waits::test_worker_maintenance_waits_briefly_behind_a_reader: sequential,
         background_waits::test_metrics_rewritten_after_extension_recreated: sequential,
+        optional_privileges::test_missing_optional_privilege_keeps_the_worker_role: sequential, // REVOKE, restarts the listener
     ]
 }
 

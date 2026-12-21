@@ -441,17 +441,26 @@ a statement locked and compared every child row of its 10,000 parents and its de
 row by row: 10,000 idle producers that had each written 100 partitions held the DB thread for
 28 s in one statement (3,000 with 150 partitions each: 14.5 s on PG18), and 1,000 terminal
 transactions with 2,000 registered partitions each for 5.2 s. Now 450,000 sequence rows with
-450,000 cached batches under 3,000 producers go 10,000 of a table a statement, about 0.1 s
-a statement, and a Metadata request sent every 10 ms during the worker's sweep waited at most
-1.7 s (the 1.5 s pass budget plus one statement). The statements' plans do not depend on the tables' statistics: sequential and bitmap scans,
+450,000 cached batches under 3,000 producers go 10,000 of a table a statement, in 46
+statements: the first deletes only cached batches and takes 0.1 to 0.35 s, each later one
+deletes 10,000 batches and the 10,000 sequence rows the one before uncovered and takes 0.47
+to 0.58 s (0.85 to 1.3 s on a host shared with other builds; PG18, one statement a sweep at
+pass budget 0), and a Metadata request sent every 10 ms during the worker's sweep waited at
+most 1.7 to 2.1 s (the 1.5 s pass budget plus one statement). The statements' plans do not depend on the tables' statistics: sequential and bitmap scans,
 hash and merge joins are disabled for their duration, and every check of a table below a
 candidate is a scalar subquery, one index probe a candidate. With `reltuples` 3 over 706
 pages on `kafka.producer_ids` and `kafka.transactions` (analyzed when nearly empty, then
 filled) and 40,000 rows in each, one statement of each prune took 27 s before and takes
 what it does with fresh statistics now. The settings also apply to the foreign keys' triggers,
-which run inside the statements: their index probes cost more than reading an empty child table
+which run inside the statements, and that is what they are kept for: without them, with those
+statistics on `kafka.producer_ids`, the foreign key's re-check of each deleted producer id
+against `kafka.producer_ids` itself read the whole table, 10,002 sequential scans in one
+statement over 40,000 idle producers without transactions, 20 to 29 s against 1.3 to 1.8 s
+under the settings (PG18). Their index probes cost more than reading an empty child table
 (a bare DELETE of 10,000 transactions whose child tables are all empty: 1.9 s under the
-settings, 0.75 s without, three triggers a transaction) and the same once the tables hold rows. A sweep costs what it did:
+settings, 0.75 s without, three triggers a transaction; one statement of each prune over
+40,000 producers with terminal transactions and empty child tables about twice as long as
+without them) and the same once the tables hold rows. A sweep costs what it did:
 100,000 idle producer ids with their terminal transactions drain in 14 on-demand sweeps of 1.9
 to 3.4 s each, 32 to 33 s in all, against 14 to 16 sweeps of 2.1 to 4.2 s and 34 to 38 s before
 (PG18, two interleaved runs of each build on one host, each of two backlogs).

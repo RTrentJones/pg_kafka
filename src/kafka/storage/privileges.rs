@@ -96,6 +96,25 @@ pub const WORKER_TABLE_GRANTS: &[(&str, &[&str])] = &[
     ("kafka.sasl_server_secret", &["SELECT"]),
 ];
 
+/// Privileges of [`WORKER_TABLE_GRANTS`] whose absence disables one feature and fails
+/// nothing else: `(table, privilege, what fails without it)`. The startup check still
+/// probes them, but the worker switches to its role without them, and logs a WARNING
+/// naming each one missing and what it disables, instead of keeping the bootstrap
+/// superuser for every statement. An entry qualifies only when every statement that
+/// needs it runs in a subtransaction of its own that the worker survives, retries and
+/// reports (sparsely) on its own, and no client request depends on it.
+///
+/// * `kafka.shadow_metrics` DELETE: only the shadow outbox tick's orphan sweep
+///   (`shadow::outbox` `DELETE_ORPHAN_METRICS_SQL`) deletes from it, in its own
+///   subtransaction; without the privilege the rows of deleted topics stay and the
+///   sweep's WARNING says so. A 0.1.0 schema created by a build before the sweep lacks
+///   it (docs/UPGRADING.md).
+pub const WORKER_OPTIONAL_PRIVILEGES: &[(&str, &str, &str)] = &[(
+    "kafka.shadow_metrics",
+    "DELETE",
+    "the removal of deleted topics' kafka.shadow_metrics rows",
+)];
+
 /// Sequence privileges the worker needs: USAGE on the sequences behind the
 /// SERIAL/BIGSERIAL columns it inserts into, and on the producer id sequence for
 /// `nextval(pg_get_serial_sequence('kafka.producer_ids', ...))` (InitProducerId and the
@@ -162,25 +181,46 @@ impl ObjectKind {
     }
 }
 
-/// One privilege the worker role must hold.
+/// One privilege the worker role is granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrivilegeCheck {
     pub kind: ObjectKind,
     pub object: &'static str,
     pub privilege: &'static str,
+    /// `Some(what fails without it)` for a privilege of
+    /// [`WORKER_OPTIONAL_PRIVILEGES`]; `None` for one the role switch requires.
+    pub optional: Option<&'static str>,
 }
 
-/// Every privilege the worker role must hold, for the startup check. One entry per
+impl PrivilegeCheck {
+    /// `object:PRIVILEGE`, as the startup WARNINGs name it.
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.object, self.privilege)
+    }
+}
+
+/// Every privilege the worker role is granted, for the startup check. One entry per
 /// privilege: `has_table_privilege` with a comma list is true if ANY of them is held.
-pub fn required_worker_privileges() -> Vec<PrivilegeCheck> {
+/// The entries of [`WORKER_OPTIONAL_PRIVILEGES`] carry `optional`; every other one is
+/// required for the switch.
+pub fn worker_privileges() -> Vec<PrivilegeCheck> {
     let check = |kind, object, privilege| PrivilegeCheck {
         kind,
         object,
         privilege,
+        optional: None,
     };
     let mut out = vec![check(ObjectKind::Schema, "kafka", "USAGE")];
     for (table, privs) in WORKER_TABLE_GRANTS {
-        out.extend(privs.iter().map(|p| check(ObjectKind::Table, table, p)));
+        out.extend(privs.iter().map(|p| {
+            PrivilegeCheck {
+                optional: WORKER_OPTIONAL_PRIVILEGES
+                    .iter()
+                    .find(|(t, priv_, _)| t == table && priv_ == p)
+                    .map(|(_, _, what)| *what),
+                ..check(ObjectKind::Table, table, p)
+            }
+        }));
     }
     for (seq, privs) in WORKER_SEQUENCE_GRANTS {
         out.extend(privs.iter().map(|p| check(ObjectKind::Sequence, seq, p)));
@@ -198,8 +238,9 @@ pub fn required_worker_privileges() -> Vec<PrivilegeCheck> {
 pub enum RoleDecision {
     /// The GUC is blank: keep the bootstrap superuser (operator's explicit choice).
     Disabled,
-    /// Switch to this role.
-    Switch(String),
+    /// Switch to this role. It lacks these optional privileges (each disables only the
+    /// feature it names; warn about them).
+    Switch(String, Vec<PrivilegeCheck>),
     /// The role does not exist (e.g. `ALTER EXTENSION pg_kafka UPDATE` not run yet):
     /// keep the superuser and warn, so an upgraded binary on an old schema can still
     /// check it (and wait for its update).
@@ -210,18 +251,48 @@ pub enum RoleDecision {
 }
 
 /// Decide the startup role switch from the configured role, whether it exists, and
-/// the privileges it is missing (`object:PRIVILEGE` strings).
+/// the privileges of [`worker_privileges`] it is missing. A missing required privilege
+/// keeps the superuser; missing optional ones only travel with the switch, to be
+/// warned about.
 pub fn decide_role_switch(
     configured: Option<String>,
     role_exists: bool,
-    missing: Vec<String>,
+    missing: Vec<PrivilegeCheck>,
 ) -> RoleDecision {
+    let (optional, required): (Vec<_>, Vec<_>) =
+        missing.into_iter().partition(|c| c.optional.is_some());
     match configured {
         None => RoleDecision::Disabled,
         Some(role) if !role_exists => RoleDecision::MissingRole(role),
-        Some(role) if !missing.is_empty() => RoleDecision::MissingPrivileges(role, missing),
-        Some(role) => RoleDecision::Switch(role),
+        Some(role) if !required.is_empty() => RoleDecision::MissingPrivileges(
+            role,
+            required.iter().map(PrivilegeCheck::label).collect(),
+        ),
+        Some(role) => RoleDecision::Switch(role, optional),
     }
+}
+
+/// The WARNING after a switch to `role` that lacks the optional privileges `missing`
+/// (`None` when it lacks none).
+pub fn missing_optional_warning(role: &str, missing: &[PrivilegeCheck]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let each: Vec<String> = missing
+        .iter()
+        .map(|c| {
+            format!(
+                "{} ({} fails until it is granted)",
+                c.label(),
+                c.optional.unwrap_or("a feature")
+            )
+        })
+        .collect();
+    Some(format!(
+        "pg_kafka: the worker runs as role '{role}', which lacks {}; nothing else needs it \
+         (docs/UPGRADING.md)",
+        each.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -315,7 +386,8 @@ mod tests {
             .flat_map(|(privs, obj)| privs.iter().map(move |p| (obj.clone(), p.clone())))
             .collect();
         flat.sort();
-        let mut expected: Vec<(String, String)> = required_worker_privileges()
+        // Optional privileges included: a fresh install grants them all.
+        let mut expected: Vec<(String, String)> = worker_privileges()
             .into_iter()
             .map(|c| (c.object.to_string(), c.privilege.to_string()))
             .collect();
@@ -541,7 +613,7 @@ mod tests {
 
     #[test]
     fn required_privileges_list_one_row_per_privilege() {
-        let rows: Vec<(&str, &str, &str)> = required_worker_privileges()
+        let rows: Vec<(&str, &str, &str)> = worker_privileges()
             .into_iter()
             .map(|c| (c.kind.as_str(), c.object, c.privilege))
             .collect();
@@ -616,8 +688,17 @@ mod tests {
         assert_eq!(normalize_role(Some(" r1 ".into())), Some("r1".to_string()));
     }
 
+    fn privilege(object: &str, privilege: &str) -> PrivilegeCheck {
+        worker_privileges()
+            .into_iter()
+            .find(|c| c.object == object && c.privilege == privilege)
+            .unwrap_or_else(|| panic!("{object}:{privilege} is not a worker privilege"))
+    }
+
     #[test]
     fn role_switch_decisions() {
+        let topics_insert = privilege("kafka.topics", "INSERT");
+        let metrics_delete = privilege("kafka.shadow_metrics", "DELETE");
         assert_eq!(
             decide_role_switch(None, true, vec![]),
             RoleDecision::Disabled
@@ -627,13 +708,99 @@ mod tests {
             RoleDecision::MissingRole("r".into())
         );
         assert_eq!(
-            decide_role_switch(Some("r".into()), true, vec!["kafka.topics:INSERT".into()]),
+            decide_role_switch(Some("r".into()), true, vec![topics_insert]),
             RoleDecision::MissingPrivileges("r".into(), vec!["kafka.topics:INSERT".into()])
         );
         assert_eq!(
             decide_role_switch(Some("r".into()), true, vec![]),
-            RoleDecision::Switch("r".into())
+            RoleDecision::Switch("r".into(), vec![])
         );
+        // An optional privilege alone does not keep the superuser...
+        assert_eq!(
+            decide_role_switch(Some("r".into()), true, vec![metrics_delete]),
+            RoleDecision::Switch("r".into(), vec![metrics_delete])
+        );
+        // ...and beside a required one only the required one is named.
+        assert_eq!(
+            decide_role_switch(Some("r".into()), true, vec![metrics_delete, topics_insert]),
+            RoleDecision::MissingPrivileges("r".into(), vec!["kafka.topics:INSERT".into()])
+        );
+    }
+
+    /// Every optional privilege is one the worker is granted (so the comparison with
+    /// bootstrap.sql and the upgrade script covers it), named once, and the only
+    /// entries of [`worker_privileges`] marked optional.
+    #[test]
+    fn optional_privileges_are_granted_worker_privileges() {
+        assert_ne!(WORKER_OPTIONAL_PRIVILEGES.len(), 0);
+        for (i, (table, p, what)) in WORKER_OPTIONAL_PRIVILEGES.iter().enumerate() {
+            assert!(granted(table, p), "{table}:{p} is optional but not granted");
+            assert_ne!(*what, "");
+            assert!(
+                WORKER_OPTIONAL_PRIVILEGES[..i]
+                    .iter()
+                    .all(|(t, q, _)| (t, q) != (table, p)),
+                "{table}:{p} listed twice"
+            );
+            assert!(
+                grants_to(BOOTSTRAP_SQL, WORKER_ROLE)
+                    .iter()
+                    .any(|(privs, obj)| obj == table && privs.iter().any(|q| q == p)),
+                "bootstrap.sql does not grant optional {table}:{p}"
+            );
+        }
+        let marked: Vec<(&str, &str)> = worker_privileges()
+            .into_iter()
+            .filter(|c| c.optional.is_some())
+            .map(|c| (c.object, c.privilege))
+            .collect();
+        let listed: Vec<(&str, &str)> = WORKER_OPTIONAL_PRIVILEGES
+            .iter()
+            .map(|(t, p, _)| (*t, *p))
+            .collect();
+        assert_eq!(marked, listed);
+        // What the shadow metrics sweep needs and nothing else on that table.
+        assert!(privilege("kafka.shadow_metrics", "DELETE")
+            .optional
+            .is_some());
+        for p in ["SELECT", "INSERT", "UPDATE"] {
+            assert_eq!(privilege("kafka.shadow_metrics", p).optional, None);
+        }
+    }
+
+    /// A statement needing an optional privilege appears in one worker source file
+    /// only (for `kafka.shadow_metrics` DELETE, shadow/outbox.rs's orphan sweep), so a
+    /// new use elsewhere, where a failure may not be confined to its feature, fails
+    /// here until it is reviewed against the rule of [`WORKER_OPTIONAL_PRIVILEGES`].
+    #[test]
+    fn optional_privileges_are_used_in_one_place() {
+        for (table, p, _) in WORKER_OPTIONAL_PRIVILEGES {
+            let needle = match *p {
+                "DELETE" => format!("delete from {table}"),
+                "INSERT" => format!("into {table}"),
+                "UPDATE" => format!("update {table}"),
+                other => panic!("no statement pattern for optional {other}"),
+            };
+            let users: Vec<&str> = WORKER_SQL_SOURCES
+                .iter()
+                .filter(|(_, src)| src.to_lowercase().contains(&needle))
+                .map(|(file, _)| *file)
+                .collect();
+            assert_eq!(users.len(), 1, "{needle}: {users:?}");
+        }
+        assert!(include_str!("../shadow/outbox.rs")
+            .to_lowercase()
+            .contains("delete from kafka.shadow_metrics"));
+    }
+
+    #[test]
+    fn missing_optional_privileges_are_warned_about() {
+        assert_eq!(missing_optional_warning("r", &[]), None);
+        let w =
+            missing_optional_warning("r", &[privilege("kafka.shadow_metrics", "DELETE")]).unwrap();
+        assert!(w.contains("'r'"), "{w}");
+        assert!(w.contains("kafka.shadow_metrics:DELETE"), "{w}");
+        assert!(w.contains("deleted topics"), "{w}");
     }
 
     #[test]

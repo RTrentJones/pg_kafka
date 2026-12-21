@@ -963,15 +963,20 @@ const PRUNE_PASS_FACTOR: u32 = 4;
 ///
 /// Asserts: with 100,000 producer ids idle for 11 days, each with a CompleteCommit
 /// transaction as old, every sweep returns within 5 s or four times the run's first
-/// sweep, whichever is longer (statement_timeout 30 s), and
-/// repeated sweeps remove every seeded id and transaction; and the same for a second
-/// such backlog seeded after the first is drained, whose first sweep is planned with
-/// reltuples = 0 over the pages of kafka.transactions (a table analyzed with every row
-/// dead and filled again) and must start at least one scan of idx_transactions_producer
-/// for each of the 10,000 producers its prune examines. Planned without hash joins, the
-/// prune's `NOT EXISTS` against kafka.transactions became a nested loop over one kept
-/// scan of the whole table (one index scan, 50 million row comparisons, 8 s for the
-/// batch, sweeps of 5 to 6 s).
+/// sweep, whichever is longer (statement_timeout 30 s), and repeated sweeps remove every
+/// seeded id and transaction; the first sweep is planned with reltuples = 3 over 706
+/// pages of kafka.transactions (analyzed nearly empty, filled since) and starts no
+/// sequential scan of it and at least one scan of idx_transactions_terminal (the
+/// terminal-transaction prune reads it through that index and deletes by TID: its
+/// delete by `transactional_id = ANY (ARRAY(..))` was a sequential scan there, round 16's
+/// finding 2, which the time bound alone caught by a margin of about 1.1). And the same
+/// for a second such backlog seeded after the first is drained, whose first sweep is
+/// planned with reltuples = 0 over the pages of kafka.transactions (a table analyzed with
+/// every row dead and filled again) and must also start at least one scan of
+/// idx_transactions_producer for each of the 10,000 producers its prune examines.
+/// Planned without hash joins, the prune's `NOT EXISTS` against kafka.transactions
+/// became a nested loop over one kept scan of the whole table (one index scan, 50
+/// million row comparisons, 8 s for the batch, sweeps of 5 to 6 s).
 pub async fn test_sweep_prunes_producers_within_its_budget() -> TestResult {
     into_test_result(producer_prune().await)
 }
@@ -997,9 +1002,9 @@ async fn producer_prune() -> SendResult<()> {
         .await
         .map_err(boxed)?;
     let result = async {
-        let first = producer_prune_round(&db, 1, false, PRUNE_PASS_LIMIT).await?;
+        let first = producer_prune_round(&db, 1, PruneStatistics::Shrunk, PRUNE_PASS_LIMIT).await?;
         let limit = PRUNE_PASS_LIMIT.max(first * PRUNE_PASS_FACTOR);
-        producer_prune_round(&db, 2, true, limit).await
+        producer_prune_round(&db, 2, PruneStatistics::Emptied, limit).await
     }
     .await;
     db.batch_execute(
@@ -1013,17 +1018,32 @@ async fn producer_prune() -> SendResult<()> {
     Ok(())
 }
 
+/// The statistics of kafka.transactions a round's first sweep is planned with.
+#[derive(Clone, Copy, PartialEq)]
+enum PruneStatistics {
+    /// reltuples = 3 over 706 pages, the table's own indexes as analyzed: a table
+    /// analyzed when nearly empty and filled since, as round 16's finding 2 found it.
+    /// The terminal-transaction prune's delete by `transactional_id = ANY (ARRAY(..))`
+    /// was then a sequential scan comparing every row with each of 10,000 elements.
+    Shrunk,
+    /// reltuples = 0 over its pages and its indexes as a vacuum of the emptied table
+    /// left them (analyzed with every row dead, then filled again).
+    Emptied,
+}
+
 /// Seed [`EXPIRING_PRODUCERS`] idle producers with a terminal transaction each and
-/// sweep until they are gone, every sweep within [`PRUNE_PASS_LIMIT`]. With
-/// `emptied_statistics` the first sweep runs with reltuples = 0 over the pages of
-/// kafka.transactions and must check its producers against the table by one probe of
-/// idx_transactions_producer each (real statistics are put back after it). The first
-/// sweep may take `first_limit`, the later ones that or [`PRUNE_PASS_FACTOR`] times the
-/// first; returns what the first took.
+/// sweep until they are gone, every sweep within [`PRUNE_PASS_LIMIT`]. The first sweep
+/// runs with the `statistics` of kafka.transactions (real statistics are put back after
+/// it) and must start no sequential scan of the table and at least one scan of
+/// idx_transactions_terminal (the terminal-transaction prune reads the table through
+/// that index and deletes by TID); with [`PruneStatistics::Emptied`] it must also check
+/// its producers against the table by one probe of idx_transactions_producer each. The
+/// first sweep may take `first_limit`, the later ones that or [`PRUNE_PASS_FACTOR`]
+/// times the first; returns what the first took.
 async fn producer_prune_round(
     db: &Client,
     round: u32,
-    emptied_statistics: bool,
+    statistics: PruneStatistics,
     first_limit: Duration,
 ) -> SendResult<Duration> {
     let prefix = unique("prune");
@@ -1076,14 +1096,20 @@ async fn producer_prune_round(
         }
     };
 
-    if emptied_statistics {
-        db.execute(
-            "UPDATE pg_class SET reltuples = 0, relpages = pg_relation_size(oid) / 8192
-             WHERE oid = 'kafka.transactions'::regclass",
-            &[],
-        )
-        .await
-        .map_err(boxed)?;
+    let (reltuples_set, relpages_set) = match statistics {
+        PruneStatistics::Shrunk => ("3", "706"),
+        PruneStatistics::Emptied => ("0", "pg_relation_size(oid) / 8192"),
+    };
+    db.execute(
+        &format!(
+            "UPDATE pg_class SET reltuples = {reltuples_set}, relpages = {relpages_set}
+             WHERE oid = 'kafka.transactions'::regclass"
+        ),
+        &[],
+    )
+    .await
+    .map_err(boxed)?;
+    if statistics == PruneStatistics::Emptied {
         // And its indexes as a vacuum of the emptied table left them.
         db.execute(
             "UPDATE pg_class SET reltuples = 0, relpages = 1
@@ -1098,7 +1124,7 @@ async fn producer_prune_round(
     let mut limit = first_limit;
     let mut first = Duration::ZERO;
     for pass in 1..=60 {
-        let counted = emptied_statistics && pass == 1;
+        let counted = pass == 1;
         if counted {
             db.batch_execute("BEGIN").await.map_err(boxed)?;
         }
@@ -1120,6 +1146,21 @@ async fn producer_prune_round(
                 .await
                 .map(|r| r.get::<_, i64>(0))
                 .map_err(boxed);
+            // And the terminal-transaction prune's: it reads kafka.transactions only
+            // through idx_transactions_terminal and deletes by TID. A sequential scan
+            // of it here is the plan of round 16's finding 2 (every row compared with
+            // each of 10,000 array elements), which the time bound alone catches only by
+            // a thin margin.
+            let seq_scans = db
+                .query_one(
+                    "SELECT coalesce((SELECT seq_scan FROM pg_stat_xact_user_tables
+                                      WHERE relid = 'kafka.transactions'::regclass), 0),
+                            pg_stat_get_xact_numscans('kafka.idx_transactions_terminal'::regclass)",
+                    &[],
+                )
+                .await
+                .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
+                .map_err(boxed);
             let reltuples = db
                 .query_one(
                     "SELECT reltuples FROM pg_class WHERE oid = 'kafka.transactions'::regclass",
@@ -1132,7 +1173,8 @@ async fn producer_prune_round(
                 .await
                 .map_err(boxed)?;
             let (probes, reltuples) = (probes?, reltuples?);
-            if reltuples != 0.0 {
+            let (seq_scans, terminal_scans) = seq_scans?;
+            if (reltuples - reltuples_set.parse::<f32>().map_err(boxed)?).abs() > 0.5 {
                 return Err(format!(
                     "kafka.transactions had reltuples = {reltuples} after the sweep: something \
                      analyzed it, and the sweep did not run with the statistics under test"
@@ -1140,10 +1182,21 @@ async fn producer_prune_round(
                 .into());
             }
             println!(
-                "Round {round}: with reltuples = 0 over the pages of kafka.transactions the \
-                 first sweep started {probes} scans of idx_transactions_producer"
+                "Round {round}: with reltuples = {reltuples_set} over {relpages_set} pages of \
+                 kafka.transactions the first sweep started {probes} scans of \
+                 idx_transactions_producer, \
+                 {terminal_scans} of idx_transactions_terminal and {seq_scans} sequential \
+                 scans of the table"
             );
-            if probes < PRUNE_BATCH {
+            if seq_scans != 0 || terminal_scans == 0 {
+                return Err(format!(
+                    "the terminal-transaction prune read kafka.transactions by {seq_scans} \
+                     sequential scan(s) and {terminal_scans} scan(s) of \
+                     idx_transactions_terminal: not through the index"
+                )
+                .into());
+            }
+            if statistics == PruneStatistics::Emptied && probes < PRUNE_BATCH {
                 return Err(format!(
                     "the producer prune checked a batch of {PRUNE_BATCH} producers against \
                      kafka.transactions with {probes} scans of idx_transactions_producer: not \
