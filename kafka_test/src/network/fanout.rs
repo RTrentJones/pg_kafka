@@ -1403,3 +1403,205 @@ pub async fn test_long_poll_of_a_repeated_partition_is_answered_quickly() -> Tes
     println!("✅ Test PASSED\n");
     Ok(())
 }
+
+/// Partitions of the topic [`test_fetch_of_many_partitions_is_answered_quickly`] and
+/// [`test_list_offsets_of_many_partitions_is_answered_quickly`] read.
+const DISTINCT_PARTITIONS: i32 = 1_000;
+
+/// A topic of [`DISTINCT_PARTITIONS`] partitions whose bounds differ: partition 0 holds one
+/// record; partition 7 three, the first two deleted (log start 2); partition 9 two records
+/// and a third left pending by an open transaction (last stable offset 2). Every other
+/// partition is empty. Returns the topic and the open transaction, which the caller aborts.
+async fn many_partition_topic(
+    ctx: &TestContext,
+    tag: &str,
+) -> DynResult<(String, (String, i64, i16))> {
+    use crate::wire::records::batch;
+    let topic = short_topic(tag, DISTINCT_PARTITIONS).await?;
+    let mut w = Wire::connect().await?;
+    let value = |v: &str| plain_batch(&[Bytes::from(v.to_string())], Compression::None);
+    for (partition, v) in [(7, "a"), (7, "b"), (7, "c"), (9, "a"), (9, "b")] {
+        assert_eq!(w.produce(&topic, partition, value(v), None).await?.0, 0);
+    }
+    assert_eq!(w.delete_records(&topic, 7, 2).await?, (0, 2));
+    let (txn, pid, epoch) = transactional_producer(ctx).await?;
+    assert_eq!(
+        w.add_partitions(&txn, pid, epoch, &[(&topic, &[9])])
+            .await?,
+        vec![(topic.clone(), 9, 0)]
+    );
+    let pending = batch(&["p"], pid, epoch, 0, true, None);
+    assert_eq!(w.produce(&topic, 9, pending, Some(&txn)).await?, (0, 2));
+    Ok((topic, (txn, pid, epoch)))
+}
+
+/// `(high watermark, last stable offset, earliest offset)` of partition `p` of
+/// [`many_partition_topic`].
+fn many_partition_bounds(p: i32) -> (i64, i64, i64) {
+    match p {
+        0 => (1, 1, 0),
+        7 => (3, 3, 2),
+        9 => (3, 2, 0),
+        _ => (0, 0, 0),
+    }
+}
+
+/// A fetched partition: index, error code, `(high watermark, last stable offset, log start)`
+/// and the number of records returned.
+type FetchedPartition = (i32, i16, (i64, i64, i64), usize);
+
+/// Fetch v11 (no wait) of every partition of [`many_partition_topic`], from its earliest
+/// offset, at `isolation_level` (34 KB).
+fn many_partition_fetch(topic: &str, isolation_level: i8) -> FetchRequest {
+    let mut t = FetchTopic::default();
+    t.topic = topic_name(topic);
+    t.partitions = (0..DISTINCT_PARTITIONS)
+        .map(|partition| {
+            let mut p = FetchPartition::default();
+            p.partition = partition;
+            p.fetch_offset = many_partition_bounds(partition).2;
+            p.partition_max_bytes = 1_048_576;
+            p.log_start_offset = -1;
+            p.current_leader_epoch = -1;
+            p.last_fetched_epoch = -1;
+            p
+        })
+        .collect();
+    let mut req = FetchRequest::default();
+    req.replica_id = BrokerId(-1);
+    req.max_wait_ms = 0;
+    req.min_bytes = 1;
+    req.max_bytes = 52_428_800;
+    req.isolation_level = isolation_level;
+    req.session_epoch = -1;
+    req.topics = vec![t];
+    req
+}
+
+/// A Fetch of 1,000 distinct partitions of one topic, at both isolation levels: their offset
+/// bounds are read together. Reading each partition's bounds in a statement of its own (one
+/// index descent per partition of `kafka.messages` for each of the lowest, highest and lowest
+/// pending offsets, and a plan started for each) held the DB thread some 0.7 ms per partition
+/// (an unauthenticated client can create a topic of 10,000 partitions: 9 s), and one default
+/// Java consumer of such a topic raised every other client's latency to its Fetch's.
+pub async fn test_fetch_of_many_partitions_is_answered_quickly() -> TestResult {
+    println!("=== Test: Fetch of {DISTINCT_PARTITIONS} distinct partitions ===\n");
+    let (ctx, probe) = setup("fd").await?;
+    let (target, (txn, pid, epoch)) = many_partition_topic(&ctx, "fd").await?;
+    for isolation_level in [0, 1] {
+        println!("Fetch at isolation level {isolation_level}...");
+        let req = many_partition_fetch(&target, isolation_level);
+        let m = measure(&probe, 11, &req).await?;
+        let answers: Vec<FetchedPartition> = m
+            .response
+            .responses
+            .iter()
+            .flat_map(|t| t.partitions.iter())
+            .map(|p| {
+                let records = p.records.as_ref().map_or(0, |r| {
+                    crate::wire::records::batch_headers(r)
+                        .iter()
+                        .map(|&(_, _, count)| usize::try_from(count).unwrap_or(0))
+                        .sum()
+                });
+                (
+                    p.partition_index,
+                    p.error_code,
+                    (p.high_watermark, p.last_stable_offset, p.log_start_offset),
+                    records,
+                )
+            })
+            .collect();
+        let expected: Vec<FetchedPartition> = (0..DISTINCT_PARTITIONS)
+            .map(|p| {
+                let records = match (p, isolation_level) {
+                    (0 | 7, _) => 1,
+                    (9, 0) => 3,
+                    (9, _) => 2,
+                    _ => 0,
+                };
+                (p, 0, many_partition_bounds(p), records)
+            })
+            .collect();
+        println!(
+            "  {} entries; partitions 0, 7, 9: {:?} {:?} {:?}",
+            answers.len(),
+            answers.first(),
+            answers.get(7),
+            answers.get(9)
+        );
+        assert_not_stalled(&m);
+        assert_eq!(answers, expected, "isolation level {isolation_level}");
+    }
+    let mut w = Wire::connect().await?;
+    assert_eq!(w.end_txn(&txn, pid, epoch, false).await?, 0);
+    drop_topics(&ctx, &target).await?;
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+/// ListOffsets v7 of 1,000 distinct partitions of one topic: the latest offset at both
+/// isolation levels and the earliest. As for [`test_fetch_of_many_partitions_is_answered_quickly`]:
+/// one statement per partition (and, for read_committed, one planned anew each time) held the
+/// DB thread 0.3-1.9 ms per partition.
+pub async fn test_list_offsets_of_many_partitions_is_answered_quickly() -> TestResult {
+    println!("=== Test: ListOffsets of {DISTINCT_PARTITIONS} distinct partitions ===\n");
+    let (ctx, probe) = setup("lod").await?;
+    let (target, (txn, pid, epoch)) = many_partition_topic(&ctx, "ld").await?;
+    for (timestamp, isolation_level) in [(-1, 0), (-1, 1), (-2, 0)] {
+        println!("ListOffsets of timestamp {timestamp} at isolation level {isolation_level}...");
+        let mut t = ListOffsetsTopic::default();
+        t.name = topic_name(&target);
+        t.partitions = (0..DISTINCT_PARTITIONS)
+            .map(|partition| {
+                let mut p = ListOffsetsPartition::default();
+                p.partition_index = partition;
+                p.timestamp = timestamp;
+                p.current_leader_epoch = -1;
+                p
+            })
+            .collect();
+        let mut req = ListOffsetsRequest::default();
+        req.replica_id = BrokerId(-1);
+        req.isolation_level = isolation_level;
+        req.topics = vec![t];
+        let m = measure(&probe, 7, &req).await?;
+        let answers: Vec<(i32, i16, i64)> = m
+            .response
+            .topics
+            .iter()
+            .flat_map(|t| t.partitions.iter())
+            .map(|p| (p.partition_index, p.error_code, p.offset))
+            .collect();
+        let expected: Vec<(i32, i16, i64)> = (0..DISTINCT_PARTITIONS)
+            .map(|p| {
+                let (hwm, lso, earliest) = many_partition_bounds(p);
+                let offset = match (timestamp, isolation_level) {
+                    (-2, _) => earliest,
+                    (_, 0) => hwm,
+                    _ => lso,
+                };
+                (p, 0, offset)
+            })
+            .collect();
+        println!(
+            "  {} entries; partitions 0, 7, 9: {:?} {:?} {:?}",
+            answers.len(),
+            answers.first(),
+            answers.get(7),
+            answers.get(9)
+        );
+        assert_not_stalled(&m);
+        assert_eq!(
+            answers, expected,
+            "timestamp {timestamp}, isolation {isolation_level}"
+        );
+    }
+    let mut w = Wire::connect().await?;
+    assert_eq!(w.end_txn(&txn, pid, epoch, false).await?, 0);
+    drop_topics(&ctx, &target).await?;
+    ctx.cleanup().await?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
