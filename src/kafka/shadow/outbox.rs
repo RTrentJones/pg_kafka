@@ -1663,7 +1663,7 @@ impl ShadowDb for SpiShadowDb {
         match result {
             Ok(configs) => Some(configs),
             Err(e) => {
-                tracing::warn!("Shadow: failed to read kafka.shadow_config: {e:?}");
+                tracing::warn!("Shadow: failed to read kafka.shadow_config: {e}");
                 None
             }
         }

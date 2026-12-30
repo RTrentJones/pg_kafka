@@ -599,7 +599,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         }
         if let Err(e) = self.db.insert_outbox_rows(&rows) {
             tracing::warn!(
-                "Shadow: failed to write {} outbox row(s) for topic_id={topic_id} partition={partition_id}: {e:?}",
+                "Shadow: failed to write {} outbox row(s) for topic_id={topic_id} partition={partition_id}: {e}",
                 rows.len()
             );
             return;
@@ -1115,7 +1115,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 held.extend(applied.held);
             }
             Err(e) => {
-                tracing::warn!("Shadow: failed to apply delivery acks (retried): {:?}", e);
+                tracing::warn!("Shadow: failed to apply delivery acks (retried): {e}");
                 delivered_ok = false;
             }
         }
@@ -1147,7 +1147,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 held.extend(applied.held);
             }
             Err(e) => {
-                tracing::warn!("Shadow: failed to apply failure acks (retried): {:?}", e);
+                tracing::warn!("Shadow: failed to apply failure acks (retried): {e}");
                 failed_ok = false;
             }
         }
@@ -1155,10 +1155,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         match self.db.apply_not_attempted(&not_attempted) {
             Ok(applied) => held.extend(applied.held),
             Err(e) => {
-                tracing::warn!(
-                    "Shadow: failed to apply not-attempted acks (retried): {:?}",
-                    e
-                );
+                tracing::warn!("Shadow: failed to apply not-attempted acks (retried): {e}");
                 not_attempted_ok = false;
             }
         }
