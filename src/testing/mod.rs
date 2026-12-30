@@ -1,6 +1,8 @@
 //! Test doubles and fixtures for unit tests that cannot use the PostgreSQL runtime.
 //!
 //! - [`mocks::MockKafkaStore`]: a storage double with mockall expectations.
+//! - [`bounds::BoundsRecorder`]: a `MockKafkaStore` that records the batched offset-bounds
+//!   reads.
 //! - [`expect_topics`]: answer the store's batched topic lookups from a per-name function.
 //! - [`TestEnv`]: the coordinator and broker metadata a [`HandlerContext`] borrows.
 //! - [`cpu_time`]: how long a closure ran on the CPU, for tests that bound a cost.
@@ -13,6 +15,7 @@
 
 #![cfg(test)]
 
+pub mod bounds;
 pub mod heap;
 pub mod mocks;
 

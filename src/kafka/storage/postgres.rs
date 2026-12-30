@@ -64,6 +64,7 @@ fn select_cached<'conn>(
 
 const INT4OID: PgBuiltInOids = PgBuiltInOids::INT4OID;
 const INT8OID: PgBuiltInOids = PgBuiltInOids::INT8OID;
+const INT4ARRAYOID: PgBuiltInOids = PgBuiltInOids::INT4ARRAYOID;
 
 /// Map any error of storage operation `op` to `KafkaError::Internal("<op> failed: ...")`.
 fn internal(op: &'static str) -> impl FnOnce(KafkaError) -> KafkaError {

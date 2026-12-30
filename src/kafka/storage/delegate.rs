@@ -226,10 +226,9 @@ macro_rules! delegate_log_store {
         fn get_partition_bounds(
             &self,
             topic_id: i32,
-            partition_id: i32,
-            isolation_level: $crate::kafka::storage::IsolationLevel,
-        ) -> $crate::kafka::error::Result<$crate::kafka::storage::PartitionBounds> {
-            $via::get_partition_bounds(topic_id, partition_id, isolation_level)
+            partition_ids: &[i32],
+        ) -> $crate::kafka::error::Result<Vec<$crate::kafka::storage::PartitionBounds>> {
+            $via::get_partition_bounds(topic_id, partition_ids)
         }
         fn get_offset_for_timestamp(
             &self,
@@ -322,10 +321,9 @@ macro_rules! delegate_log_store {
         fn get_partition_bounds(
             &self,
             topic_id: i32,
-            partition_id: i32,
-            isolation_level: $crate::kafka::storage::IsolationLevel,
-        ) -> $crate::kafka::error::Result<$crate::kafka::storage::PartitionBounds> {
-            $via::get_partition_bounds(&self.$field, topic_id, partition_id, isolation_level)
+            partition_ids: &[i32],
+        ) -> $crate::kafka::error::Result<Vec<$crate::kafka::storage::PartitionBounds>> {
+            $via::get_partition_bounds(&self.$field, topic_id, partition_ids)
         }
         fn get_offset_for_timestamp(
             &self,

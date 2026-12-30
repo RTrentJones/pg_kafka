@@ -515,33 +515,33 @@ pub trait LogStore {
     /// Last stable offset
     fn get_last_stable_offset(&self, topic_id: i32, partition_id: i32) -> Result<i64>;
 
-    /// All offset bounds a Fetch response reports for one partition, in one storage
-    /// round trip: high watermark, last stable offset (the same for both isolation levels, as
-    /// Kafka reports it; `isolation_level` does not change any bound), earliest offset and
-    /// durable log start. Each field matches the corresponding single-value method
-    /// (`get_high_watermark`, `get_last_stable_offset`, `get_earliest_offset`,
-    /// `get_log_start_offset`).
+    /// All offset bounds a Fetch or ListOffsets response reports for `partition_ids` of one
+    /// topic, in that order (a repeated id is answered at each of its positions), in one
+    /// storage round trip: high watermark, last stable offset (reported whatever the
+    /// isolation level, as Kafka reports it), earliest offset and durable log start. Each
+    /// field matches the corresponding single-value method (`get_high_watermark`,
+    /// `get_last_stable_offset`, `get_earliest_offset`, `get_log_start_offset`).
     ///
-    /// The default composes those methods (four statements). `PostgresStore`
-    /// overrides it with a single statement, and `ShadowStore` forwards it; the
-    /// mockall `MockKafkaStore` deliberately keeps this default so expectations set
-    /// on the single-value methods keep driving handler tests.
+    /// The default composes those methods (four statements per partition). `PostgresStore`
+    /// overrides it with a single statement for all the partitions, and `ShadowStore`
+    /// forwards it; the mockall `MockKafkaStore` deliberately keeps this default so
+    /// expectations set on the single-value methods keep driving handler tests.
     fn get_partition_bounds(
         &self,
         topic_id: i32,
-        partition_id: i32,
-        _isolation_level: IsolationLevel,
-    ) -> Result<PartitionBounds> {
-        let high_watermark = self.get_high_watermark(topic_id, partition_id)?;
-        let last_stable_offset = self.get_last_stable_offset(topic_id, partition_id)?;
-        let earliest_offset = self.get_earliest_offset(topic_id, partition_id)?;
-        let log_start_offset = self.get_log_start_offset(topic_id, partition_id)?;
-        Ok(PartitionBounds {
-            high_watermark,
-            last_stable_offset,
-            earliest_offset,
-            log_start_offset,
-        })
+        partition_ids: &[i32],
+    ) -> Result<Vec<PartitionBounds>> {
+        partition_ids
+            .iter()
+            .map(|&partition_id| {
+                Ok(PartitionBounds {
+                    high_watermark: self.get_high_watermark(topic_id, partition_id)?,
+                    last_stable_offset: self.get_last_stable_offset(topic_id, partition_id)?,
+                    earliest_offset: self.get_earliest_offset(topic_id, partition_id)?,
+                    log_start_offset: self.get_log_start_offset(topic_id, partition_id)?,
+                })
+            })
+            .collect()
     }
 
     /// Find the earliest offset whose record timestamp is at or after `timestamp_ms` (CONF-7,

@@ -496,3 +496,237 @@ fn test_list_offsets_unknown_partition() {
         (ERROR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1)
     );
 }
+
+// ========== Batched offset bounds ==========
+
+/// A mock of one topic "t" (id 1) of 4 partitions whose bounds differ by partition:
+/// high watermark 10 + p, last stable offset 5 + p, earliest and log start p.
+fn bounds_by_partition() -> MockKafkaStore {
+    let mut mock = MockKafkaStore::new();
+    mock.expect_get_topic_metadata().returning(|_| {
+        Ok(vec![TopicMetadata {
+            name: "t".to_string(),
+            id: 1,
+            partition_count: 4,
+        }])
+    });
+    mock.expect_get_high_watermark()
+        .returning(|_, p| Ok(10 + i64::from(p)));
+    mock.expect_get_last_stable_offset()
+        .returning(|_, p| Ok(5 + i64::from(p)));
+    mock.expect_get_earliest_offset()
+        .returning(|_, p| Ok(i64::from(p)));
+    mock.expect_get_log_start_offset()
+        .returning(|_, p| Ok(i64::from(p)));
+    mock
+}
+
+fn fetch_entry(partition_index: i32, fetch_offset: i64) -> PartitionFetchData {
+    PartitionFetchData {
+        partition_index,
+        fetch_offset,
+        partition_max_bytes: 1024,
+    }
+}
+
+/// A Fetch reads the bounds of a topic's partitions in one call, of the partitions the
+/// topic has, in request order, and reports each partition's own.
+#[test]
+fn fetch_reads_a_topics_bounds_together() {
+    let mut mock = bounds_by_partition();
+    mock.expect_fetch_records_with_isolation().times(0);
+    let store = crate::testing::bounds::BoundsRecorder::new(mock);
+    let env = TestEnv::new();
+    let ctx = env.ctx(&store);
+    // Every fetch offset is at its partition's readable end: nothing to read.
+    let topic_data = vec![TopicFetchData {
+        name: "t".to_string(),
+        partitions: vec![
+            fetch_entry(3, 13),
+            fetch_entry(9, 0),
+            fetch_entry(0, 10),
+            fetch_entry(2, 12),
+        ],
+    }];
+    let response = fetch::handle_fetch(&ctx, topic_data, IsolationLevel::ReadUncommitted).unwrap();
+    assert_eq!(store.calls(), vec![(1, vec![3, 0, 2])]);
+    let answers: Vec<(i32, i16, i64, i64, i64)> = response.responses[0]
+        .partitions
+        .iter()
+        .map(|p| {
+            (
+                p.partition_index,
+                p.error_code,
+                p.high_watermark,
+                p.last_stable_offset,
+                p.log_start_offset,
+            )
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        vec![
+            (3, ERROR_NONE, 13, 8, 3),
+            (9, ERROR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1),
+            (0, ERROR_NONE, 10, 5, 0),
+            (2, ERROR_NONE, 12, 7, 2),
+        ]
+    );
+}
+
+/// A failed bounds read is the error of every partition of the topic it was for; a
+/// partition the topic does not have is still UNKNOWN_TOPIC_OR_PARTITION.
+#[test]
+fn fetch_bounds_failure_errors_the_topics_partitions() {
+    let mut mock = MockKafkaStore::new();
+    mock.expect_get_topic_metadata().returning(|_| {
+        Ok(vec![TopicMetadata {
+            name: "t".to_string(),
+            id: 1,
+            partition_count: 4,
+        }])
+    });
+    mock.expect_get_high_watermark()
+        .returning(|_, _| Err(KafkaError::Internal("boom".into())));
+    mock.expect_fetch_records_with_isolation().times(0);
+    let env = TestEnv::new();
+    let ctx = env.ctx(&mock);
+    let topic_data = vec![TopicFetchData {
+        name: "t".to_string(),
+        partitions: vec![fetch_entry(1, 0), fetch_entry(7, 0), fetch_entry(0, 0)],
+    }];
+    let response = fetch::handle_fetch(&ctx, topic_data, IsolationLevel::ReadCommitted).unwrap();
+    let codes: Vec<(i32, i16, i64)> = response.responses[0]
+        .partitions
+        .iter()
+        .map(|p| (p.partition_index, p.error_code, p.high_watermark))
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            (1, ERROR_UNKNOWN_SERVER_ERROR, -1),
+            (7, ERROR_UNKNOWN_TOPIC_OR_PARTITION, -1),
+            (0, ERROR_UNKNOWN_SERVER_ERROR, -1),
+        ]
+    );
+}
+
+/// ListOffsets reads the bounds of every partition of a topic whose answer needs them
+/// (EARLIEST, LATEST, a record found by timestamp) in one call, in request order, and
+/// none for a partition answered without them.
+#[test]
+fn list_offsets_reads_a_topics_bounds_together() {
+    for (isolation, latest) in [
+        (IsolationLevel::ReadUncommitted, 12),
+        (IsolationLevel::ReadCommitted, 7),
+    ] {
+        let mut mock = bounds_by_partition();
+        // Partition 1 has a record at offset 9 by timestamp, partition 3 none.
+        mock.expect_get_offset_for_timestamp()
+            .returning(|_, p, _| Ok((p == 1).then_some((9, 4_000))));
+        let store = crate::testing::bounds::BoundsRecorder::new(mock);
+        let env = TestEnv::new();
+        let ctx = env.ctx(&store);
+        let entry = |partition_index, timestamp| ListOffsetsPartitionData {
+            partition_index,
+            current_leader_epoch: -1,
+            timestamp,
+        };
+        let topics = vec![ListOffsetsTopicData {
+            name: "t".to_string(),
+            partitions: vec![
+                entry(2, -1),
+                entry(3, 1_000),
+                entry(1, 1_000),
+                entry(5, -1),
+                entry(0, -2),
+            ],
+        }];
+        let response = fetch::handle_list_offsets(&ctx, topics, isolation).unwrap();
+        assert_eq!(store.calls(), vec![(1, vec![2, 1, 0])], "{isolation:?}");
+        let answers: Vec<(i32, i16, i64, i64)> = response.topics[0]
+            .partitions
+            .iter()
+            .map(|p| (p.partition_index, p.error_code, p.offset, p.timestamp))
+            .collect();
+        // Partition 1's record (offset 9) is below its high watermark (11) but not its
+        // last stable offset (6).
+        let found = if isolation == IsolationLevel::ReadCommitted {
+            (-1, -1)
+        } else {
+            (9, 4_000)
+        };
+        assert_eq!(
+            answers,
+            vec![
+                (2, ERROR_NONE, latest, -1),
+                (3, ERROR_NONE, -1, -1),
+                (1, ERROR_NONE, found.0, found.1),
+                (5, ERROR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1),
+                (0, ERROR_NONE, 0, -1),
+            ],
+            "{isolation:?}"
+        );
+    }
+}
+
+/// A ListOffsets that needs one partition's bounds reads only the offset it reports (one
+/// statement that costs a third of the whole bounds'), not the batched bounds.
+#[test]
+fn list_offsets_of_one_partition_reads_only_its_offset() {
+    for (timestamp, isolation, offset) in [
+        (-1, IsolationLevel::ReadUncommitted, 12),
+        (-1, IsolationLevel::ReadCommitted, 7),
+        (-2, IsolationLevel::ReadCommitted, 2),
+    ] {
+        let mut mock = MockKafkaStore::new();
+        mock.expect_get_topic_metadata().returning(|_| {
+            Ok(vec![TopicMetadata {
+                name: "t".to_string(),
+                id: 1,
+                partition_count: 4,
+            }])
+        });
+        let (hwm, lso, earliest) = match (timestamp, isolation) {
+            (-2, _) => (0, 0, 1),
+            (_, IsolationLevel::ReadCommitted) => (0, 1, 0),
+            _ => (1, 0, 0),
+        };
+        mock.expect_get_high_watermark()
+            .times(hwm)
+            .returning(|_, p| Ok(10 + i64::from(p)));
+        mock.expect_get_last_stable_offset()
+            .times(lso)
+            .returning(|_, p| Ok(5 + i64::from(p)));
+        mock.expect_get_earliest_offset()
+            .times(earliest)
+            .returning(|_, p| Ok(i64::from(p)));
+        mock.expect_get_log_start_offset().times(0);
+        let store = crate::testing::bounds::BoundsRecorder::new(mock);
+        let env = TestEnv::new();
+        let ctx = env.ctx(&store);
+        let topics = vec![ListOffsetsTopicData {
+            name: "t".to_string(),
+            partitions: vec![
+                ListOffsetsPartitionData {
+                    partition_index: 2,
+                    current_leader_epoch: -1,
+                    timestamp,
+                },
+                ListOffsetsPartitionData {
+                    partition_index: 8,
+                    current_leader_epoch: -1,
+                    timestamp,
+                },
+            ],
+        }];
+        let response = fetch::handle_list_offsets(&ctx, topics, isolation).unwrap();
+        assert!(store.calls().is_empty(), "{timestamp} {isolation:?}");
+        let p = &response.topics[0].partitions;
+        assert_eq!(
+            (p[0].error_code, p[0].offset, p[1].error_code),
+            (ERROR_NONE, offset, ERROR_UNKNOWN_TOPIC_OR_PARTITION),
+            "{timestamp} {isolation:?}"
+        );
+    }
+}

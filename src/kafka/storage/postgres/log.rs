@@ -8,7 +8,9 @@
 //! `GREATEST(next_offset, MAX(partition_offset) + 1)`: the second term covers rows
 //! written before their partition had a counter row.
 
-use super::{internal, internal_unless, select_cached, PostgresStore, INT4OID, INT8OID};
+use super::{
+    internal, internal_unless, select_cached, PostgresStore, INT4ARRAYOID, INT4OID, INT8OID,
+};
 use crate::kafka::error::{KafkaError, Result};
 use crate::kafka::messages::Record;
 use crate::kafka::storage::{
@@ -26,6 +28,27 @@ const LOG_END_OFFSET_SQL: &str = "SELECT GREATEST(
          COALESCE((SELECT MAX(partition_offset) + 1 FROM kafka.messages
                    WHERE topic_id = $1 AND partition_id = $2), 0)
      ) AS log_end_offset";
+
+/// The raw bounds of partitions `$2` (an array) of topic `$1`, one row per array element
+/// with its 1-based `position`: the counter row (`next_offset`, `log_start_offset`, NULL
+/// without one) and the lowest, highest and lowest pending `partition_offset` (each an
+/// index descent per leaf: the offset key, or `idx_messages_txn_pending`). One plan for any
+/// number of partitions, so its start (which opens every leaf and index) is paid once.
+/// Every value is a correlated probe of a primary key or index, never a join: a generic plan
+/// expects 100 array elements and could hash all of `kafka.partition_offsets` for them.
+const PARTITION_BOUNDS_SQL: &str = "SELECT a.position,
+         (SELECT po.next_offset FROM kafka.partition_offsets po
+          WHERE po.topic_id = $1 AND po.partition_id = a.partition_id) AS next_offset,
+         (SELECT po.log_start_offset FROM kafka.partition_offsets po
+          WHERE po.topic_id = $1 AND po.partition_id = a.partition_id) AS log_start_offset,
+         (SELECT MIN(m.partition_offset) FROM kafka.messages m
+          WHERE m.topic_id = $1 AND m.partition_id = a.partition_id) AS min_offset,
+         (SELECT MAX(m.partition_offset) FROM kafka.messages m
+          WHERE m.topic_id = $1 AND m.partition_id = a.partition_id) AS max_offset,
+         (SELECT MIN(m.partition_offset) FROM kafka.messages m
+          WHERE m.topic_id = $1 AND m.partition_id = a.partition_id
+            AND m.txn_state = 'pending') AS min_pending_offset
+     FROM unnest($2::int4[]) WITH ORDINALITY AS a(partition_id, position)";
 
 /// A fetch query: the rows of one partition from `$3` in offset order, at most `$4` of
 /// them, each with the running total of the bytes it adds to a Fetch response
@@ -602,56 +625,66 @@ impl PostgresStore {
     }
 
     pub(super) fn get_log_start_offset(topic_id: i32, partition_id: i32) -> Result<i64> {
+        // Every Produce reports it for each partition it wrote: a kept plan.
         Spi::connect(|client| {
-            Ok(client
-                .select(
-                    "SELECT COALESCE((SELECT log_start_offset FROM kafka.partition_offsets
-                                      WHERE topic_id = $1 AND partition_id = $2), 0)
-                            AS log_start_offset",
-                    None,
-                    &[topic_id.into(), partition_id.into()],
-                )?
-                .first()
-                .get_by_name("log_start_offset")?
-                .unwrap_or(0))
+            Ok(select_cached(
+                client,
+                "SELECT COALESCE((SELECT log_start_offset FROM kafka.partition_offsets
+                                  WHERE topic_id = $1 AND partition_id = $2), 0)
+                        AS log_start_offset",
+                &[INT4OID, INT4OID],
+                &[topic_id.into(), partition_id.into()],
+            )?
+            .first()
+            .get_by_name("log_start_offset")?
+            .unwrap_or(0))
         })
         .map_err(internal("get_log_start_offset"))
     }
 
-    /// Every bound a Fetch reports, in one statement of primary-key (or
-    /// idx_messages_txn_pending) probes; [`PartitionBounds::from_raw`] combines them
-    /// exactly as the single-value methods do.
+    /// Every bound a Fetch or ListOffsets reports for `partition_ids` of one topic, in one
+    /// statement ([`PARTITION_BOUNDS_SQL`]) whatever their number; [`PartitionBounds::from_raw`]
+    /// combines each partition's values exactly as the single-value methods do. A statement
+    /// per partition cost the DB thread some 0.7 ms each (starting the plan of three scans of
+    /// every leaf); in one statement the plan starts once and each partition costs its index
+    /// descents (about 13 us with 7 leaves).
     pub(super) fn get_partition_bounds(
         topic_id: i32,
-        partition_id: i32,
-        _isolation_level: IsolationLevel,
-    ) -> Result<PartitionBounds> {
+        partition_ids: &[i32],
+    ) -> Result<Vec<PartitionBounds>> {
+        if partition_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         Spi::connect(|client| {
             let table = select_cached(
                 client,
-                "SELECT
-                     (SELECT next_offset FROM kafka.partition_offsets
-                      WHERE topic_id = $1 AND partition_id = $2) AS next_offset,
-                     (SELECT log_start_offset FROM kafka.partition_offsets
-                      WHERE topic_id = $1 AND partition_id = $2) AS log_start_offset,
-                     (SELECT MIN(partition_offset) FROM kafka.messages
-                      WHERE topic_id = $1 AND partition_id = $2) AS min_offset,
-                     (SELECT MAX(partition_offset) FROM kafka.messages
-                      WHERE topic_id = $1 AND partition_id = $2) AS max_offset,
-                     (SELECT MIN(partition_offset) FROM kafka.messages
-                      WHERE topic_id = $1 AND partition_id = $2
-                        AND txn_state = 'pending') AS min_pending_offset",
-                &[INT4OID, INT4OID],
-                &[topic_id.into(), partition_id.into()],
+                PARTITION_BOUNDS_SQL,
+                &[INT4OID, INT4ARRAYOID],
+                &[topic_id.into(), partition_ids.to_vec().into()],
             )?;
-            let row = table.first();
-            Ok(PartitionBounds::from_raw(
-                row.get_by_name("next_offset")?,
-                row.get_by_name("log_start_offset")?,
-                row.get_by_name("min_offset")?,
-                row.get_by_name("max_offset")?,
-                row.get_by_name("min_pending_offset")?,
-            ))
+            let mut bounds = vec![None; partition_ids.len()];
+            for row in table {
+                let position: i64 = row.get_by_name("position")?.unwrap_or(0);
+                let slot = usize::try_from(position - 1)
+                    .ok()
+                    .and_then(|i| bounds.get_mut(i))
+                    .ok_or_else(|| {
+                        KafkaError::Internal(format!("partition bounds: unexpected row {position}"))
+                    })?;
+                *slot = Some(PartitionBounds::from_raw(
+                    row.get_by_name("next_offset")?,
+                    row.get_by_name("log_start_offset")?,
+                    row.get_by_name("min_offset")?,
+                    row.get_by_name("max_offset")?,
+                    row.get_by_name("min_pending_offset")?,
+                ));
+            }
+            bounds
+                .into_iter()
+                .map(|b| {
+                    b.ok_or_else(|| KafkaError::Internal("partition bounds: missing row".into()))
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .map_err(internal("get_partition_bounds"))
     }
@@ -712,25 +745,27 @@ impl PostgresStore {
         crate::pg_debug!(
             "PostgresStore::get_last_stable_offset: topic_id={topic_id}, partition_id={partition_id}"
         );
+        // Through a kept plan: planned anew, the statement expands every leaf three times
+        // (some 12 ms with 7 leaves), many times what it costs to run.
         Spi::connect(|client| {
-            Ok(client
-                .select(
-                    "SELECT COALESCE(
-                         (SELECT MIN(partition_offset) FROM kafka.messages
-                          WHERE topic_id = $1 AND partition_id = $2 AND txn_state = 'pending'),
-                         GREATEST(
-                             COALESCE((SELECT next_offset FROM kafka.partition_offsets
-                                       WHERE topic_id = $1 AND partition_id = $2), 0),
-                             COALESCE((SELECT MAX(partition_offset) + 1 FROM kafka.messages
-                                       WHERE topic_id = $1 AND partition_id = $2), 0)
-                         )
-                     ) AS lso",
-                    None,
-                    &[topic_id.into(), partition_id.into()],
-                )?
-                .first()
-                .get_by_name("lso")?
-                .unwrap_or(0))
+            Ok(select_cached(
+                client,
+                "SELECT COALESCE(
+                     (SELECT MIN(partition_offset) FROM kafka.messages
+                      WHERE topic_id = $1 AND partition_id = $2 AND txn_state = 'pending'),
+                     GREATEST(
+                         COALESCE((SELECT next_offset FROM kafka.partition_offsets
+                                   WHERE topic_id = $1 AND partition_id = $2), 0),
+                         COALESCE((SELECT MAX(partition_offset) + 1 FROM kafka.messages
+                                   WHERE topic_id = $1 AND partition_id = $2), 0)
+                     )
+                 ) AS lso",
+                &[INT4OID, INT4OID],
+                &[topic_id.into(), partition_id.into()],
+            )?
+            .first()
+            .get_by_name("lso")?
+            .unwrap_or(0))
         })
         .map_err(internal("get_last_stable_offset"))
     }

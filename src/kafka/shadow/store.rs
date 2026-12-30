@@ -1521,15 +1521,16 @@ impl<S: KafkaStore, D: ShadowDb> LogStore for ShadowStore<S, D> {
     fn get_partition_bounds(
         &self,
         topic_id: i32,
-        partition_id: i32,
-        isolation_level: IsolationLevel,
-    ) -> Result<crate::kafka::storage::PartitionBounds> {
+        partition_ids: &[i32],
+    ) -> Result<Vec<crate::kafka::storage::PartitionBounds>> {
         // The same suppression as the single-value bound methods above.
         if self.suppress_external_primary_reads(topic_id) {
-            return Ok(crate::kafka::storage::PartitionBounds::default());
+            return Ok(vec![
+                crate::kafka::storage::PartitionBounds::default();
+                partition_ids.len()
+            ]);
         }
-        self.inner
-            .get_partition_bounds(topic_id, partition_id, isolation_level)
+        self.inner.get_partition_bounds(topic_id, partition_ids)
     }
 
     fn get_offset_for_timestamp(

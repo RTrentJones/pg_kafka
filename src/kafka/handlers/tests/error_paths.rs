@@ -168,13 +168,15 @@ fn list_offsets_storage_failures_are_reported_per_partition() {
         assert_eq!(p.error_code, ERROR_UNKNOWN_SERVER_ERROR);
     }
 
-    // A failed read errors only its partition.
+    // A failed timestamp lookup errors only its partition.
     let mut store = MockKafkaStore::new();
     metadata_ok_or_fail(&mut store);
-    store
-        .expect_get_earliest_offset()
-        .returning(|_, _| Err(boom()));
+    store.expect_get_earliest_offset().returning(|_, _| Ok(3));
     store.expect_get_high_watermark().returning(|_, _| Ok(7));
+    store
+        .expect_get_last_stable_offset()
+        .returning(|_, _| Ok(7));
+    store.expect_get_log_start_offset().returning(|_, _| Ok(0));
     store
         .expect_get_offset_for_timestamp()
         .returning(|_, _, _| Err(boom()));
@@ -189,10 +191,42 @@ fn list_offsets_storage_failures_are_reported_per_partition() {
     .unwrap();
 
     let ok = &resp.topics[0].partitions;
-    assert_eq!(ok[0].error_code, ERROR_UNKNOWN_SERVER_ERROR); // earliest failed
-    assert_eq!(ok[1].error_code, ERROR_NONE);
-    assert_eq!(ok[1].offset, 7);
+    assert_eq!((ok[0].error_code, ok[0].offset), (ERROR_NONE, 3));
+    assert_eq!((ok[1].error_code, ok[1].offset), (ERROR_NONE, 7));
     assert_eq!(ok[2].error_code, ERROR_UNKNOWN_SERVER_ERROR); // timestamp failed
+
+    // The bounds of a topic's partitions are read together: a failed read errors every
+    // partition whose answer needs them, and nothing else.
+    let mut store = MockKafkaStore::new();
+    metadata_ok_or_fail(&mut store);
+    store
+        .expect_get_high_watermark()
+        .returning(|_, _| Err(boom()));
+    store
+        .expect_get_offset_for_timestamp()
+        .returning(|_, _, _| Ok(None));
+    let resp = with_ctx(&store, |ctx| {
+        handle_list_offsets(
+            ctx,
+            vec![list_topic("ok", &[(0, -2), (1, -1), (2, 1_000), (9, -1)])],
+            crate::kafka::storage::IsolationLevel::ReadUncommitted,
+        )
+    })
+    .unwrap();
+    let answers: Vec<(i16, i64)> = resp.topics[0]
+        .partitions
+        .iter()
+        .map(|p| (p.error_code, p.offset))
+        .collect();
+    assert_eq!(
+        answers,
+        vec![
+            (ERROR_UNKNOWN_SERVER_ERROR, -1),
+            (ERROR_UNKNOWN_SERVER_ERROR, -1),
+            (ERROR_NONE, -1), // no record at the timestamp: no bounds needed
+            (ERROR_UNKNOWN_TOPIC_OR_PARTITION, -1),
+        ]
+    );
 }
 
 /// Kafka 3.7 answers every entry of a partition a ListOffsets request names more than
