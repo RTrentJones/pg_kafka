@@ -28,7 +28,9 @@ To ensure all PRs must pass tests before merging:
        - `E2E pg14`, `E2E pg15`, `E2E pg16`, `E2E pg17`, `E2E pg18`
        - `Interop (Java clients, differential vs Kafka)`
        - `SPI change needs E2E test` (from `.github/workflows/spi-e2e-guard.yml`; pull requests only)
-     - Codecov reports `codecov/project` and `codecov/patch` as separate statuses once Step 3 is done
+     - Once Step 3 is done Codecov posts a `codecov/patch` status (see Step 3: `codecov/project`
+       has never been posted on this repository); neither is in the list above, so neither
+       blocks a merge by itself
    - ✅ **Require branches to be up to date before merging**
    - ✅ **Do not allow bypassing the above settings**
 4. Click **Create** or **Save changes**
@@ -36,8 +38,15 @@ To ensure all PRs must pass tests before merging:
 ## Step 3: Set Up Code Coverage Reporting
 
 The `Test Suite` job uploads `lcov.info` with `codecov/codecov-action@v5` and `fail_ci_if_error: true`,
-so a failed upload fails CI. Coverage gating is configured in `codecov.yml`: project coverage passes
-at 78% and above (target 80%, threshold 2%), patch coverage at 85% and above (target 90%, threshold 5%).
+so a failed upload fails CI. `codecov.yml` configures two statuses: project coverage passing at 78%
+and above (target 80%, threshold 2%) and patch coverage at 85% and above (target 90%, threshold 5%).
+What actually reports is `codecov/patch` alone: no `codecov/project` status (or check run) has been
+posted on any commit or pull request of this repository (checked over the last 40 pull requests and 60
+commits of `main`, December 2026), although the file validates (`curl --data-binary @codecov.yml
+https://codecov.io/validate`) and the patch status from the same upload arrives. The cause is not
+visible from the repository (Codecov's per-repository settings and any organization-level YAML are
+not readable without the owner's login); check those first if the project status is wanted. Until
+then the project figure is only the number on codecov.io and the badge, and nothing fails on it.
 
 ### Option A: Codecov (as configured)
 
@@ -63,7 +72,7 @@ If you prefer Coveralls over Codecov:
    - Replace the Codecov upload step with:
      ```yaml
      - name: Upload coverage to Coveralls
-       uses: coverallsapp/github-action@v2
+       uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
        with:
          github-token: ${{ secrets.GITHUB_TOKEN }}
          path-to-lcov: lcov.info
@@ -101,8 +110,8 @@ If you prefer Coveralls over Codecov:
 4. Create a pull request on GitHub targeting `main` (CI only runs for pushes to `main` and pull requests
    into `main`)
 
-5. Verify that the checks listed in Step 2 run (plus the `codecov/project` and `codecov/patch`
-   statuses)
+5. Verify that the checks listed in Step 2 run (plus the `codecov/patch` status; see Step 3 for
+   `codecov/project`)
 
 6. Check that the PR cannot be merged until all checks pass
 

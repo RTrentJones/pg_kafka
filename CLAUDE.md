@@ -87,8 +87,9 @@ the test binaries: the `*_BIN` variables, or `--build`, without which it refuses
 
 ## Code Coverage and the QA-1 Rule
 
-Codecov gates project coverage at 78% (target 80% less its 2% threshold) and patch coverage at 85%
-(target 90% less 5%) (`codecov.yml`).
+`codecov.yml` sets project coverage at 78% (target 80% less its 2% threshold) and patch coverage at
+85% (target 90% less 5%); only the `codecov/patch` status is actually posted (`codecov/project` never
+has been) and neither is in the required checks `.github/SETUP.md` lists (its Step 3).
 
 Code that needs a live Postgres (SPI) or the tokio listener is invisible to unit coverage.
 `codecov.yml` lists it: `ignore:` entries (SPI/async/generated through and through) and
