@@ -146,9 +146,10 @@ ways:
   its startup check: it disables only the orphan sweep) and logs one WARNING when it
   starts, `pg_kafka: the worker runs as role 'pgkafka_worker', which lacks
   kafka.shadow_metrics:DELETE (...)`; then `Shadow metrics: rows of deleted topics not
-  removed from kafka.shadow_metrics ...` (sparsely, retrying with a backoff of up to 5
-  minutes), and the rows of deleted topics stay. Forwarding, acks, the counts of existing
-  topics and every other statement of the worker are unaffected. (Builds before the
+  removed from kafka.shadow_metrics (retried): permission denied for table shadow_metrics
+  (42501)` (sparsely, retrying with a backoff of up to 5 minutes), and the rows of deleted
+  topics stay. Forwarding, acks, the counts of existing topics and every other statement
+  of the worker are unaffected. (Builds before the
   privilege was made optional refused the role switch instead, with `lacks
   kafka.shadow_metrics:DELETE; the worker keeps the bootstrap superuser`, and ran
   everything as the superuser.) No manual cleanup is needed after the grant: the next
