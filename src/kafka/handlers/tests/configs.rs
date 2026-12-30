@@ -11,6 +11,8 @@ use crate::testing::{expect_topics, TestEnv};
 
 const RESOURCE_TYPE_TOPIC: i8 = 2;
 const RESOURCE_TYPE_BROKER: i8 = 4;
+const RESOURCE_TYPE_BROKER_LOGGER: i8 = 8;
+const RESOURCE_TYPE_CLIENT_METRICS: i8 = 16;
 const OP_SET: i8 = 0;
 const OP_DELETE: i8 = 1;
 const OP_APPEND: i8 = 2;
@@ -1143,6 +1145,21 @@ fn test_incremental_alter_configs_unknown_operation_fails_the_request() {
             "operation {op}"
         );
     }
+    // A CLIENT_METRICS resource reaches Kafka's controller, which fails the request for its
+    // operation as for a topic's; a BROKER resource's it refuses on the resource alone
+    // (checked against a 3.7.0 broker).
+    let typed = |kind: i8, op: i8| (kind, "1".to_string(), resource("1", op, Some("1")).2);
+    assert_eq!(
+        answers(vec![typed(16, 9), resource("t", OP_SET, Some("5"))]),
+        [(ERROR_UNKNOWN_SERVER_ERROR, false); 2]
+    );
+    assert_eq!(
+        answers(vec![typed(4, 9), resource("ghost", OP_SET, Some("5"))]),
+        [
+            (ERROR_INVALID_REQUEST, true),
+            (ERROR_UNKNOWN_TOPIC_OR_PARTITION, true)
+        ]
+    );
     // Without a value the resource is malformed first, and the rest of the request is served.
     assert_eq!(
         answers(vec![
@@ -1160,8 +1177,11 @@ fn test_incremental_alter_configs_unknown_operation_fails_the_request() {
 /// (`ConfigAdminManager.preprocess`: a resource named twice, a key named twice, a SET without
 /// a value, an unknown resource type) keeps its INVALID_REQUEST and message when the rest of
 /// the request fails as a whole (checked against a 3.7.0 broker); pg_kafka answered every
-/// resource UNKNOWN_SERVER_ERROR. A BROKER resource reaches the controller in Kafka and fails
-/// with the rest.
+/// resource UNKNOWN_SERVER_ERROR. Kafka's broker answers a BROKER_LOGGER resource itself, so
+/// pg_kafka's refusal of one is kept too; a BROKER or CLIENT_METRICS resource reaches the
+/// controller in Kafka and fails with the rest. Unless one of the broker's own refusals has a
+/// message longer than a protocol string: then Kafka cannot encode its response and answers
+/// every resource UNKNOWN_SERVER_ERROR with a null message.
 #[test]
 fn test_incremental_alter_configs_failure_keeps_preprocess_refusals() {
     let max = kafka_protocol::protocol::types::MAX_STRING_LENGTH;
@@ -1226,6 +1246,17 @@ fn test_incremental_alter_configs_failure_keeps_preprocess_refusals() {
                 resource(RESOURCE_TYPE_BROKER, "1", &[("a", OP_SET, set)]),
                 failed.clone(),
             ),
+            // Kafka's broker answers a BROKER_LOGGER resource itself (0, 40 or 42): it keeps
+            // that answer, as pg_kafka keeps its own refusal. A CLIENT_METRICS resource
+            // reaches the controller and fails with the rest.
+            (
+                resource(RESOURCE_TYPE_BROKER_LOGGER, "1", &[("a", OP_SET, set)]),
+                refused("pg_kafka only supports TOPIC resources"),
+            ),
+            (
+                resource(RESOURCE_TYPE_CLIENT_METRICS, "m", &[("a", OP_SET, set)]),
+                failed.clone(),
+            ),
         ];
         for (kept, want) in cases {
             assert_eq!(
@@ -1241,6 +1272,56 @@ fn test_incremental_alter_configs_failure_keeps_preprocess_refusals() {
             [twice.clone(), twice, failed.clone()]
         );
     }
+    // A refusal of the broker's own whose message is longer than a protocol string fails
+    // the response as a whole in Kafka (it cannot encode it): every resource is
+    // UNKNOWN_SERVER_ERROR with a null message, the other refusals of the broker's own
+    // included. "Null value not supported for : " is 31 bytes; at 32,767 bytes the message
+    // is kept.
+    let null_key = |len: usize| {
+        resource(
+            RESOURCE_TYPE_TOPIC,
+            "v",
+            &[(&"k".repeat(len), OP_SET, None)],
+        )
+    };
+    let overlong = null_key(max - 30);
+    let dup_keys = resource(
+        RESOURCE_TYPE_TOPIC,
+        "t",
+        &[("retention.ms", OP_SET, set), ("retention.ms", OP_SET, set)],
+    );
+    let once = resource(RESOURCE_TYPE_TOPIC, "t", &[("retention.ms", OP_SET, set)]);
+    for resources in [
+        vec![overlong.clone()],
+        vec![dup_keys.clone(), overlong.clone()],
+        vec![resource(7, "1", &[("a", OP_SET, set)]), overlong.clone()],
+        vec![
+            resource(RESOURCE_TYPE_BROKER_LOGGER, "1", &[("a", OP_SET, set)]),
+            overlong.clone(),
+        ],
+        vec![once.clone(), once.clone(), overlong.clone()],
+        vec![once.clone(), overlong.clone()],
+        vec![
+            overlong.clone(),
+            resource(RESOURCE_TYPE_TOPIC, "u", &[("retention.ms", 9, set)]),
+        ],
+        vec![
+            overlong.clone(),
+            resource(RESOURCE_TYPE_TOPIC, &over, &[("retention.ms", OP_SET, set)]),
+        ],
+    ] {
+        let n = resources.len();
+        assert_eq!(answers(resources), vec![failed.clone(); n]);
+    }
+    let at_limit = format!("Null value not supported for : {}", "k".repeat(max - 31));
+    assert_eq!(at_limit.len(), max);
+    assert_eq!(
+        answers(vec![
+            null_key(max - 31),
+            resource(RESOURCE_TYPE_TOPIC, "u", &[("retention.ms", 9, set)])
+        ]),
+        [(ERROR_INVALID_REQUEST, Some(at_limit)), failed.clone()]
+    );
     // Alone, an unknown type is refused with Kafka's message; a BROKER resource with
     // pg_kafka's own.
     assert_eq!(
