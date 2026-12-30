@@ -46,7 +46,8 @@ pub async fn listener_pid(db: &Client) -> SendResult<Option<i32>> {
     Ok(rows.first().map(|r| r.get(0)))
 }
 
-/// Wait until a listener (other than `not` if given) runs and answers a produce.
+/// Wait until a listener (other than `not` if given) runs and answers a produce. The
+/// produce goes to a topic of this call's own, auto-created, which is deleted again.
 pub async fn wait_for_serving_listener(
     db: &Client,
     not: Option<i32>,
@@ -54,10 +55,10 @@ pub async fn wait_for_serving_listener(
 ) -> SendResult<i32> {
     let deadline = Instant::now() + within;
     let producer = quick_producer("5000")?;
+    let topic = unique("worker-probe");
     loop {
         if let Some(pid) = listener_pid(db).await? {
             if Some(pid) != not {
-                let topic = format!("worker-probe-{}", std::process::id());
                 let ok = producer
                     .send(
                         FutureRecord::<(), _>::to(&topic)
@@ -68,6 +69,8 @@ pub async fn wait_for_serving_listener(
                     .await
                     .is_ok();
                 if ok {
+                    drop(producer);
+                    delete_probe_topic(&topic).await;
                     return Ok(pid);
                 }
             }
@@ -76,6 +79,34 @@ pub async fn wait_for_serving_listener(
             return Err(format!("no serving pg_kafka_listener within {within:?}").into());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Delete the probe topic `name` in a session of its own, so a caller's open transaction
+/// or SET ROLE is not involved, with a 2 s lock_timeout: the callers restart the
+/// listener, hold locks or drop the extension around this. Best effort: a failure is
+/// printed, never returned (the probe already answered).
+///
+/// Only the topic row is deleted; its record goes by the foreign key's cascade, whose
+/// statement is planned in this fresh session with the topic id known, so it reads each
+/// leaf of kafka.messages through its index and fetches no other topic's rows. Callers
+/// such as `transaction::pending_reads::worker_reads` count the rows read from a leaf
+/// around this call: a `DELETE FROM kafka.messages WHERE topic_id IN (SELECT ...)`
+/// scanned every leaf whole (200,000 rows of theirs).
+async fn delete_probe_topic(name: &str) {
+    let deleted = async {
+        let db = session().await?;
+        db.batch_execute("SET lock_timeout = '2s'")
+            .await
+            .map_err(boxed)?;
+        db.execute("DELETE FROM kafka.topics WHERE name = $1", &[&name])
+            .await
+            .map_err(boxed)?;
+        SendResult::Ok(())
+    }
+    .await;
+    if let Err(e) = deleted {
+        eprintln!("⚠️  could not delete the listener probe topic {name}: {e}");
     }
 }
 

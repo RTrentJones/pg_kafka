@@ -173,9 +173,7 @@ where
     B: std::future::Future<Output = TestResult> + 'a,
 {
     let db = ctx.db();
-    let mut hold = MaintenanceHold::take(db)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut hold = MaintenanceHold::take(db).await.map_err(|e| e.to_string())?;
     let outcome: Outcome = AssertUnwindSafe(body(ctx))
         .catch_unwind()
         .await
@@ -337,7 +335,10 @@ pub async fn test_time_partition_retention_waits_for_pending_transaction() -> Te
     println!("=== Test: Time-Partition Retention Waits For a Pending Transaction ===\n");
     let ctx = TestContext::new().await?;
     let txn_id = format!("part-txn-{}", uuid::Uuid::new_v4());
-    held(&ctx, &[&txn_id], |ctx| waits_for_pending_transaction(ctx, &txn_id)).await
+    held(&ctx, &[&txn_id], |ctx| {
+        waits_for_pending_transaction(ctx, &txn_id)
+    })
+    .await
 }
 
 async fn waits_for_pending_transaction(ctx: &TestContext, txn_id: &str) -> TestResult {

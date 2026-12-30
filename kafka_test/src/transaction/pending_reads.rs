@@ -1,7 +1,7 @@
 //! What ending a transaction reads: only its own producer's pending rows.
 
 use crate::common::{create_transactional_producer, TestResult};
-use crate::part::MAINTENANCE_LOCK_KEY;
+use crate::part::leaves::{past_leaf, MaintenanceHold};
 use crate::worker::{
     boxed, into_test_result, listener_pid, session, unique, wait_for_serving_listener, SendResult,
 };
@@ -57,20 +57,16 @@ async fn ending_reads() -> SendResult<()> {
     // The worker's partition maintenance and retention sweep skip while another session
     // holds the maintenance lock, so none of their probes of the foreign leaf lands in
     // the window.
-    let result = match db
-        .execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-    {
-        Ok(_) => match foreign_leaf(&db).await {
-            Ok(leaf) => steps(&db, foreign_topic, &leaf).await,
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(boxed(e)),
+    let (result, unlocked) = match MaintenanceHold::take(&db).await {
+        Ok(mut hold) => {
+            let result = match foreign_leaf(&db, &hold).await {
+                Ok(leaf) => steps(&db, foreign_topic, &leaf).await,
+                Err(e) => Err(e),
+            };
+            (result, hold.release(&db).await)
+        }
+        Err(e) => (Err(e), Ok(())),
     };
-    let unlocked = db
-        .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed);
     let cleaned = async {
         db.execute(
             "DELETE FROM kafka.messages WHERE topic_id = $1",
@@ -104,23 +100,14 @@ async fn ending_reads() -> SendResult<()> {
 /// what the transaction ends read.
 const FOREIGN_LEAF: &str = "messages_p19980601_030000";
 
-/// Create [`FOREIGN_LEAF`] and return its name, schema-qualified.
-async fn foreign_leaf(db: &Client) -> SendResult<String> {
-    db.execute(
-        "SELECT kafka.create_message_partition(timestamptz '1998-06-01 03:00+00',
-                                               timestamptz '1998-06-01 04:00+00')",
-        &[],
-    )
-    .await
-    .map_err(boxed)?;
-    let leaf = format!("kafka.{FOREIGN_LEAF}");
-    let found: bool = db
-        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&leaf])
-        .await
-        .map_err(boxed)?
-        .get(0);
-    if !found {
-        return Err(format!("{leaf} was not created").into());
+/// Create [`FOREIGN_LEAF`] (asking again while its creation gives up its lock wait:
+/// [`past_leaf`]) and return its name, schema-qualified.
+async fn foreign_leaf(db: &Client, hold: &MaintenanceHold) -> SendResult<String> {
+    let leaf = past_leaf(db, hold, "1998-06-01 03:00+00", 0, 1).await?;
+    if leaf != format!("kafka.{FOREIGN_LEAF}") {
+        return Err(
+            format!("the leaf of 1998-06-01 03:00 is {leaf}, not kafka.{FOREIGN_LEAF}").into(),
+        );
     }
     Ok(leaf)
 }

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use tokio_postgres::Client;
 
 /// How long the writer's transaction stays open after the sweep started: well inside
-/// the drop's 2 s lock_timeout, so the drop waits for it and then goes on.
+/// the drop's 2 s lock_timeout, so a sweep that tried the drop under REPEATABLE READ
+/// (the defect) would wait for the writer and then go on with a stale snapshot.
 const WRITER_HOLD: Duration = Duration::from_millis(1000);
 /// When the sweep starts, after the writer's INSERT.
 const SWEEP_START: Duration = Duration::from_millis(300);
@@ -20,13 +21,15 @@ const WORKER_SWEEP_WAIT: Duration = Duration::from_secs(75);
 /// table locks, but the check reads the transaction's snapshot: under REPEATABLE READ
 /// or SERIALIZABLE that snapshot predates the lock wait, so a row committed while the
 /// drop waited for the writer was invisible to it and dropped with the leaf, after the
-/// writer had been told it was stored.
+/// writer had been told it was stored. A sweep at REPEATABLE READ or SERIALIZABLE now
+/// skips its drops (with a WARNING) and never waits for a leaf's locks; only a READ
+/// COMMITTED sweep drops.
 ///
 /// Asserts: with the worker's sweep held off by the maintenance lock, a past one-hour
-/// leaf, empty when a REPEATABLE READ sweep starts, and a row of it committed while
-/// that sweep waits for its drop locks: the sweep drops nothing and the row is kept.
-/// With the row deleted, a REPEATABLE READ sweep still does not drop the empty leaf,
-/// and a READ COMMITTED one does.
+/// leaf, empty to others when a REPEATABLE READ sweep starts while a writer holds an
+/// uncommitted row of it that it commits 1 s later: the sweep drops nothing and the row
+/// is kept. With the row deleted, a REPEATABLE READ sweep still does not drop the empty
+/// leaf, and a READ COMMITTED one does.
 pub async fn test_sweep_keeps_rows_committed_during_a_repeatable_read_drop() -> TestResult {
     into_test_result(repeatable_read_drop().await)
 }

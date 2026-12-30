@@ -3,7 +3,7 @@
 
 use super::pending_reads::worker_reads;
 use crate::common::TestResult;
-use crate::part::MAINTENANCE_LOCK_KEY;
+use crate::part::leaves::{past_leaf, MaintenanceHold};
 use crate::wire::records::fetched_values;
 use crate::wire::Wire;
 use crate::worker::{boxed, into_test_result, session, unique, SendResult};
@@ -58,17 +58,13 @@ async fn lso_reads() -> SendResult<()> {
         .map_err(boxed)?
         .get(0);
     let leaf = format!("kafka.{LEAF}");
-    let result = match db
-        .execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-    {
-        Ok(_) => steps(&db, &topic, topic_id, &leaf).await,
-        Err(e) => Err(boxed(e)),
+    let (result, unlocked) = match MaintenanceHold::take(&db).await {
+        Ok(mut hold) => {
+            let result = steps(&db, &hold, &topic, topic_id, &leaf).await;
+            (result, hold.release(&db).await)
+        }
+        Err(e) => (Err(e), Ok(())),
     };
-    let unlocked = db
-        .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed);
     let cleaned = async {
         db.execute(
             "DELETE FROM kafka.messages WHERE topic_id = $1",
@@ -95,14 +91,18 @@ async fn lso_reads() -> SendResult<()> {
     Ok(())
 }
 
-async fn steps(db: &Client, topic: &str, topic_id: i32, leaf: &str) -> SendResult<()> {
-    db.execute(
-        "SELECT kafka.create_message_partition(timestamptz '1998-09-01 05:00+00',
-                                               timestamptz '1998-09-01 06:00+00')",
-        &[],
-    )
-    .await
-    .map_err(boxed)?;
+async fn steps(
+    db: &Client,
+    hold: &MaintenanceHold,
+    topic: &str,
+    topic_id: i32,
+    leaf: &str,
+) -> SendResult<()> {
+    // Asked again while its creation gives up its lock wait ([`past_leaf`]).
+    let created = past_leaf(db, hold, "1998-09-01 05:00+00", 0, 1).await?;
+    if created != leaf {
+        return Err(format!("the leaf of 1998-09-01 05:00 is {created}, not {leaf}").into());
+    }
     // A negative producer id: never issued, and no transaction owns it, so the row stays
     // pending.
     db.execute(
