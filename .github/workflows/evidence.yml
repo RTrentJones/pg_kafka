@@ -34,6 +34,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          # The job has contents: write; nothing it runs (npm packages, the harnesses) gets
+          # the token from .git/config. The publish step passes it explicitly.
+          persist-credentials: false
 
       - uses: ./.github/actions/free-disk-space
 
@@ -76,7 +79,7 @@ jobs:
       - name: Recording tooling (kcat alias + svg-term)
         run: |
           command -v kcat >/dev/null 2>&1 || sudo ln -sf "$(command -v kafkacat)" /usr/local/bin/kcat
-          npm install -g svg-term-cli
+          npm install -g svg-term-cli@2.1.1
 
       - name: Generate evidence
         env:
