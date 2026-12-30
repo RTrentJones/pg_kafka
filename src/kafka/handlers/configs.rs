@@ -42,7 +42,13 @@ use std::collections::{HashMap, HashSet};
 const RESOURCE_TYPE_TOPIC: i8 = 2;
 /// The other config resource types Kafka 3.7 knows (`ConfigResource.Type`): BROKER,
 /// BROKER_LOGGER and CLIENT_METRICS. Any other id is an unknown type.
-const KNOWN_NON_TOPIC_RESOURCE_TYPES: [i8; 3] = [4, 8, 16];
+const KNOWN_NON_TOPIC_RESOURCE_TYPES: [i8; 3] =
+    [4, RESOURCE_TYPE_BROKER_LOGGER, RESOURCE_TYPE_CLIENT_METRICS];
+/// BROKER_LOGGER, the resource type Kafka 3.7's broker alters itself (its log levels)
+/// without forwarding it to the controller.
+const RESOURCE_TYPE_BROKER_LOGGER: i8 = 8;
+/// CLIENT_METRICS, whose resources Kafka 3.7's controller validates as it does topics'.
+const RESOURCE_TYPE_CLIENT_METRICS: i8 = 16;
 
 /// Kafka `ConfigSource`: dynamic per-topic override.
 const CONFIG_SOURCE_DYNAMIC_TOPIC: i8 = 1;
@@ -315,8 +321,11 @@ enum Refusal {
     Resource(i16, String),
     /// Refused INVALID_REQUEST with this message by Kafka 3.7's broker before the request
     /// reaches the controller (`ConfigAdminManager.preprocess`): a resource named twice, a
-    /// key named twice, a SET, APPEND or SUBTRACT without a value, an unknown resource type.
-    /// Such a resource keeps its answer when the rest of the request fails as a whole.
+    /// key named twice, a SET, APPEND or SUBTRACT without a value, an unknown resource type;
+    /// and a BROKER_LOGGER resource, which Kafka's broker answers itself and pg_kafka refuses.
+    /// Such a resource keeps its answer when the controller's part of the request fails as
+    /// a whole. A message longer than a protocol string fails the broker's response itself:
+    /// every resource is answered UNKNOWN_SERVER_ERROR with a null message.
     Preprocess(String),
     /// Kafka 3.7 fails the request as a whole: every resource is answered
     /// UNKNOWN_SERVER_ERROR with a null message and nothing is applied.
@@ -347,10 +356,13 @@ impl Refusal {
 /// UNKNOWN_SERVER_ERROR with a null message, when a resource names an operation that is
 /// none of SET, DELETE, APPEND and SUBTRACT, or when a resource's error message would be
 /// longer than a protocol string (32,767 bytes; the messages quote the client's topic name,
-/// config names and values). Kafka cannot encode such a response at any version. The
-/// resources its broker refused before forwarding the rest ([`Refusal::Preprocess`]) keep
-/// their INVALID_REQUEST. Nothing of a failed request is applied (Kafka applies the
-/// resources it accepted and still reports them failed).
+/// config names and values). Kafka cannot encode such a response at any version. Kafka has
+/// two such failures. When the message is one its broker answers before forwarding the rest
+/// to the controller ([`Refusal::Preprocess`]), the broker's response cannot be encoded and
+/// every resource is failed. Otherwise the controller's part fails: the resources the broker
+/// answered itself ([`Refusal::Preprocess`]) keep their answers and the rest are failed.
+/// Nothing of a failed request is applied (Kafka applies the resources it accepted and
+/// still reports them failed).
 pub fn handle_incremental_alter_configs(
     ctx: &HandlerContext,
     resources: crate::kafka::messages::AlterConfigsResources,
@@ -395,13 +407,17 @@ pub fn handle_incremental_alter_configs(
             plan_alterations(resource, configs)
         })
         .collect();
-    let request_failed = planned.iter().any(|plan| match plan {
-        Err(Refusal::Request) => true,
-        Err(Refusal::Resource(_, message) | Refusal::Preprocess(message)) => {
-            !fits_protocol_string(message)
-        }
-        Ok(_) => false,
-    });
+    // The broker's own response cannot be encoded: every resource fails.
+    let broker_failed = planned.iter().any(
+        |plan| matches!(plan, Err(Refusal::Preprocess(message)) if !fits_protocol_string(message)),
+    );
+    // The controller's part fails: the broker's own answers are kept.
+    let request_failed = broker_failed
+        || planned.iter().any(|plan| match plan {
+            Err(Refusal::Request) => true,
+            Err(Refusal::Resource(_, message)) => !fits_protocol_string(message),
+            Err(Refusal::Preprocess(_)) | Ok(_) => false,
+        });
 
     let responses = resources
         .into_iter()
@@ -411,9 +427,10 @@ pub fn handle_incremental_alter_configs(
                 .with_resource_type(resource_type)
                 .with_resource_name(StrBytes::from_string(resource_name.clone()));
             if request_failed {
-                // A resource refused before the request was forwarded keeps its answer.
+                // A resource the broker answered itself keeps its answer, unless the
+                // broker's response is what failed.
                 match plan {
-                    Err(Refusal::Preprocess(message)) if fits_protocol_string(&message) => {
+                    Err(Refusal::Preprocess(message)) if !broker_failed => {
                         resp.error_code = ERROR_INVALID_REQUEST;
                         resp.error_message = Some(StrBytes::from_string(message));
                     }
@@ -478,7 +495,10 @@ struct PlannedChange {
 ///    ([`malformed_alterations`]);
 /// 2. a resource type Kafka does not know (not TOPIC, BROKER, BROKER_LOGGER or
 ///    CLIENT_METRICS): INVALID_REQUEST "Unknown resource type <id>"; then a resource that is
-///    not a TOPIC: INVALID_REQUEST (pg_kafka has no other config store);
+///    not a TOPIC: INVALID_REQUEST (pg_kafka has no other config store; a BROKER_LOGGER
+///    resource as Kafka's broker answers it, [`Refusal::Preprocess`]), except that a
+///    CLIENT_METRICS resource with an operation that is none of the four fails the whole
+///    request, as a topic's does;
 /// 3. an operation that is none of the four: the whole request fails ([`Refusal::Request`]);
 /// 4. an APPEND or SUBTRACT to a key that is not a LIST config: INVALID_CONFIG;
 /// 5. the topic name: the empty name INVALID_REQUEST "Default topic resources are not
@@ -504,15 +524,27 @@ fn plan_alterations(
     if kind != RESOURCE_TYPE_TOPIC && !KNOWN_NON_TOPIC_RESOURCE_TYPES.contains(&kind) {
         return Err(Refusal::Preprocess(format!("Unknown resource type {kind}")));
     }
-    if kind != RESOURCE_TYPE_TOPIC {
-        return Err(Refusal::invalid_request(
-            "pg_kafka only supports TOPIC resources",
-        ));
+    let unknown_operation = || {
+        configs
+            .iter()
+            .any(|(_, op, _)| !(OP_SET..=OP_SUBTRACT).contains(op))
+    };
+    // Kafka's controller fails the request for a CLIENT_METRICS resource's operation as for
+    // a topic's (a BROKER resource's it refuses on that resource alone).
+    if kind == RESOURCE_TYPE_CLIENT_METRICS && unknown_operation() {
+        return Err(Refusal::Request);
     }
-    if configs
-        .iter()
-        .any(|(_, op, _)| !(OP_SET..=OP_SUBTRACT).contains(op))
-    {
+    if kind != RESOURCE_TYPE_TOPIC {
+        let message = "pg_kafka only supports TOPIC resources".to_string();
+        // Kafka's broker answers a BROKER_LOGGER resource itself; the others reach the
+        // controller.
+        return Err(if kind == RESOURCE_TYPE_BROKER_LOGGER {
+            Refusal::Preprocess(message)
+        } else {
+            Refusal::invalid_request(message)
+        });
+    }
+    if unknown_operation() {
         return Err(Refusal::Request);
     }
     if let Some((key, op, _)) = configs.iter().find(|(key, op, _)| {

@@ -694,8 +694,11 @@ pub async fn test_create_topics_answers_an_existing_topic_first() -> TestResult 
 /// What Kafka 3.7 keeps when a request fails as a whole (checked against a 3.7.0 broker):
 /// an IncrementalAlterConfigs resource its broker refused before forwarding the request
 /// (a resource named twice, a key named twice, a SET without a value, a resource type it
-/// does not know, "Unknown resource type <id>") keeps INVALID_REQUEST and its message while
-/// the rest are UNKNOWN_SERVER_ERROR; and a failed CreateTopics lists every entry of the
+/// does not know, "Unknown resource type <id>") or answered itself (a BROKER_LOGGER resource,
+/// which pg_kafka refuses with its own message) keeps its answer while the rest are
+/// UNKNOWN_SERVER_ERROR, unless one of those answers has a message longer than a protocol
+/// string: then every resource is UNKNOWN_SERVER_ERROR with a null message, as Kafka cannot
+/// encode its response; and a failed CreateTopics lists every entry of the
 /// request, a repeated name as often as it is given. A CreateTopics that does not fail
 /// answers a repeated name once, after the other topics.
 pub async fn test_whole_request_failures_keep_what_kafka_keeps() -> TestResult {
@@ -721,6 +724,16 @@ pub async fn test_whole_request_failures_keep_what_kafka_keeps() -> TestResult {
     );
     let null_value = resource(&topic, &[("retention.ms", SET, None)]);
     let once = resource(&topic, &[("retention.ms", SET, Some("1"))]);
+    // "Null value not supported for : <key>": 31 bytes before the key.
+    let third = ctx.unique_topic("whole-fail-c").await;
+    let null_key = |len: usize| resource(&third, &[(&"k".repeat(len), SET, None)]);
+    let null_overlong = null_key(MAX_STRING - 30);
+    let null_at_limit = null_key(MAX_STRING - 31);
+    let at_limit_message = format!(
+        "Null value not supported for : {}",
+        "k".repeat(MAX_STRING - 31)
+    );
+    assert_eq!(at_limit_message.len(), MAX_STRING);
     for version in 0..=1 {
         for failing in [&bad_op, &too_long] {
             for (label, resources, want) in [
@@ -765,6 +778,21 @@ pub async fn test_whole_request_failures_keep_what_kafka_keeps() -> TestResult {
                     vec![unknown_type(4), failing.clone()],
                     vec![failed.clone(), failed.clone()],
                 ),
+                // Kafka's broker answers a BROKER_LOGGER resource itself and keeps that
+                // answer; a CLIENT_METRICS resource reaches the controller.
+                (
+                    "BROKER_LOGGER resource",
+                    vec![unknown_type(8), failing.clone()],
+                    vec![
+                        refused("pg_kafka only supports TOPIC resources"),
+                        failed.clone(),
+                    ],
+                ),
+                (
+                    "CLIENT_METRICS resource",
+                    vec![unknown_type(16), failing.clone()],
+                    vec![failed.clone(), failed.clone()],
+                ),
             ] {
                 let got = alter(version, resources, false).await?;
                 println!("  v{version} {label}: {got:?}");
@@ -775,6 +803,58 @@ pub async fn test_whole_request_failures_keep_what_kafka_keeps() -> TestResult {
             alter(version, vec![unknown_type(3)], false).await?,
             vec![refused("Unknown resource type 3")],
             "v{version}: an unknown type alone"
+        );
+        // A refusal of the broker's own whose message is over a protocol string: Kafka
+        // cannot encode its response and answers every resource UNKNOWN_SERVER_ERROR with
+        // a null message, the other refusals of its own included. (When another resource
+        // was forwarded to the controller, a 3.7.0 broker sends no response at all and the
+        // client times out; pg_kafka answers it the same way.)
+        for (label, mut resources) in [
+            ("alone", vec![]),
+            ("duplicate keys", vec![dup_keys.clone()]),
+            ("resource type 7", vec![unknown_type(7)]),
+            ("BROKER_LOGGER resource", vec![unknown_type(8)]),
+            ("resource named twice", vec![once.clone(), once.clone()]),
+            ("an operation 9", vec![bad_op.clone()]),
+            ("a too-long topic name", vec![too_long.clone()]),
+            ("a valid SET", vec![once.clone()]),
+        ] {
+            resources.push(null_overlong.clone());
+            let n = resources.len();
+            let got = alter(version, resources, false).await?;
+            println!("  v{version} over-long null-value message, {label}: {got:?}");
+            assert_eq!(got, vec![failed.clone(); n], "v{version} {label}");
+        }
+        // A CLIENT_METRICS resource's unknown operation fails the request in Kafka's
+        // controller, as a topic's does; a BROKER resource's is refused on that resource.
+        let mut metrics_op = unknown_type(16);
+        metrics_op.configs[0].config_operation = 9;
+        let got = alter(version, vec![metrics_op, once.clone()], false).await?;
+        assert_eq!(
+            got,
+            vec![failed.clone(); 2],
+            "v{version} CLIENT_METRICS operation 9"
+        );
+        let mut broker_op = unknown_type(4);
+        broker_op.configs[0].config_operation = 9;
+        let got = alter(version, vec![broker_op, null_value.clone()], false).await?;
+        assert_eq!(
+            got,
+            vec![
+                refused("pg_kafka only supports TOPIC resources"),
+                refused("Null value not supported for : retention.ms")
+            ],
+            "v{version} BROKER operation 9"
+        );
+        // At 32,767 bytes the message is sent.
+        let got = alter(version, vec![null_at_limit.clone(), bad_op.clone()], false).await?;
+        assert_eq!(
+            got,
+            vec![
+                (error_codes::INVALID_REQUEST, Some(at_limit_message.clone())),
+                failed.clone()
+            ],
+            "v{version} a null-value message of 32,767 bytes"
         );
     }
     assert_eq!(db_topic_retention(ctx.db(), &topic).await?, None);
