@@ -95,6 +95,7 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         metrics_locks::test_shadow_backlog_is_settled_with_shadow_mode_off: sequential, // Mutates shadow_mode_enabled, test_forward_ack_delay_ms
         metrics_locks::test_shadow_metrics_rows_go_with_their_topic: sequential,
         metrics_time::test_shadow_last_forwarded_at_follows_a_dst_change: sequential, // Mutates TimeZone
+        metrics_time::test_shadow_out_of_range_last_forwarded_at_stalls_no_count: sequential,
         metrics_catchup::test_shadow_metrics_catch_up_does_not_stall_requests: sequential, // Locks kafka.shadow_metrics; timing
         // Outbox under stress and failure
         outbox_robustness::test_shadow_max_retries_refuses_zero: sequential,

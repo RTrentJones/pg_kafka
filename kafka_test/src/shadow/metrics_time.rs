@@ -6,14 +6,14 @@
 //! a later delivery has an earlier local time.
 
 use crate::common::{create_db_client, create_producer, TestResult};
-use crate::setup::TestContext;
+use crate::setup::{SystemGucGuard, TestContext};
 use rdkafka::producer::FutureRecord;
 use std::time::{Duration, Instant};
 use tokio_postgres::Client;
 
 use super::external_client::verify_external_kafka_ready;
 use super::helpers::{enable_shadow_mode, SyncMode};
-use super::metrics_locks::{config, set_guc, topic_id, wait_forwarded};
+use super::metrics_locks::{config, topic_id, wait_forwarded};
 
 type DynError = Box<dyn std::error::Error>;
 
@@ -53,7 +53,10 @@ async fn send(producer: &rdkafka::producer::FutureProducer, topic: &str) -> Test
 /// one, so for up to an hour the column kept the last delivery before the change.
 ///
 /// The worker's `TimeZone` is set to a POSIX zone, UTC in standard time and UTC+1 in
-/// summer time, whose summer time ends 12 s after the test starts. Asserts: (1) a
+/// summer time, whose summer time starts at 00:00 the day before and ends 12 s after
+/// the test starts (a rule over the turn of the year when it ends on 1 January, so the
+/// test runs at any time of the year), and restored by a guard however the test ends
+/// (a runner timeout included). Asserts: (1) a
 /// record delivered before the change is stored as UTC+1 (the worker uses the zone);
 /// (2) a record delivered after the change is stored as UTC, an hour below the first.
 pub async fn test_shadow_last_forwarded_at_follows_a_dst_change() -> TestResult {
@@ -70,7 +73,10 @@ pub async fn test_shadow_last_forwarded_at_follows_a_dst_change() -> TestResult 
     println!("Step 1: warmed up; the partition has a kafka.shadow_metrics row");
 
     // The change: a whole second CHANGE_AFTER_SECS ahead (UTC), written in the rule as
-    // the summer (UTC+1) local time it happens at; summer time starts on 1 January.
+    // the summer (UTC+1) local time it happens at, on its zero-based day of the year
+    // (`n`, counting 29 February). Summer time starts at 00:00 standard time the day
+    // before (day 364 of the year before for a change on 1 January: a rule spanning the
+    // turn of the year, as in the southern hemisphere), at least 23 hours before it.
     let row = db
         .query_one(
             "SELECT x::text, (extract(doy FROM x + interval '1 hour')::int - 1),
@@ -83,13 +89,14 @@ pub async fn test_shadow_last_forwarded_at_follows_a_dst_change() -> TestResult 
     let change_utc: String = row.get(0);
     let day: i32 = row.get(1);
     let at: String = row.get(2);
-    if day == 0 && at.as_str() < "01:00:00" {
-        return Err("summer time of the test's zone starts on 1 January: rerun after 01:00".into());
-    }
-    let zone = format!("KTS0KTD,0/0,{day}/{at}");
+    let start = (day + 364) % 365;
+    let zone = format!("KTS0KTD,{start}/0,{day}/{at}");
 
+    let guard = SystemGucGuard::set(db, "TimeZone", &zone)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("TimeZone could not be set")?;
     let result = async {
-        set_guc(db, "timezone", Some(&zone)).await?;
         let check = create_db_client().await?;
         let offset: f64 = check
             .query_one(
@@ -157,10 +164,82 @@ pub async fn test_shadow_last_forwarded_at_follows_a_dst_change() -> TestResult 
     .await
     .map_err(|e| e.to_string());
 
-    set_guc(db, "timezone", None).await?;
+    guard.restore().await.map_err(|e| e.to_string())?;
     result?;
 
     ctx.cleanup().await?;
     println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+/// A `last_forwarded_at` at the far end of the `TIMESTAMP` range (an operator's
+/// `UPDATE`) stalls no count.
+///
+/// The statement that adds the counts read the stored local time a day later through
+/// the time zone (`last_forwarded_at + interval '1 day'`), which raised "timestamp out of
+/// range" for a value in the range's last day. That ERROR failed the whole write, every
+/// partition of it, on every attempt: no count of any topic reached the table again.
+///
+/// Asserts, with partition 0 of topic A set to `294276-12-31 12:00`: 5 records
+/// delivered to A and 5 to another topic B are counted (`messages_forwarded` 6 each,
+/// with the warm-up record) within 10 s, and A's `last_forwarded_at` keeps the stored
+/// value (no delivery is later).
+pub async fn test_shadow_out_of_range_last_forwarded_at_stalls_no_count() -> TestResult {
+    println!("=== Test: an out-of-range last_forwarded_at stalls no count ===\n");
+    let ctx = TestContext::new().await?;
+    // The topics are removed whatever the outcome (a row left at the range's end would
+    // fail an unfixed worker's every write).
+    let result = out_of_range(&ctx).await.map_err(|e| e.to_string());
+    ctx.cleanup().await?;
+    result?;
+    println!("✅ Test PASSED\n");
+    Ok(())
+}
+
+async fn out_of_range(ctx: &TestContext) -> Result<(), DynError> {
+    const FAR: &str = "294276-12-31 12:00:00";
+    verify_external_kafka_ready().await?;
+    let db = ctx.db();
+    let a = ctx.unique_topic("metrics-far-a").await;
+    let b = ctx.unique_topic("metrics-far-b").await;
+    enable_shadow_mode(db, &a, &config(SyncMode::Async)).await?;
+    enable_shadow_mode(db, &b, &config(SyncMode::Async)).await?;
+    let a_id = topic_id(db, &a).await?;
+    let b_id = topic_id(db, &b).await?;
+    let producer = create_producer()?;
+    send(&producer, &a).await?;
+    send(&producer, &b).await?;
+    wait_forwarded(db, a_id, 1, Duration::from_secs(15), "warm-up A").await?;
+    wait_forwarded(db, b_id, 1, Duration::from_secs(15), "warm-up B").await?;
+    db.execute(
+        "UPDATE kafka.shadow_metrics SET last_forwarded_at = $2::text::timestamp
+         WHERE topic_id = $1 AND partition_id = 0",
+        &[&a_id, &FAR],
+    )
+    .await?;
+    println!("Step 1: A's last_forwarded_at set to {FAR}");
+
+    for _ in 0..5 {
+        send(&producer, &a).await?;
+        send(&producer, &b).await?;
+    }
+    wait_forwarded(db, b_id, 6, Duration::from_secs(10), "B beside A").await?;
+    wait_forwarded(db, a_id, 6, Duration::from_secs(10), "A").await?;
+    println!("Step 2: the deliveries of both topics were counted");
+    let stored: String = db
+        .query_one(
+            "SELECT last_forwarded_at::text FROM kafka.shadow_metrics
+             WHERE topic_id = $1 AND partition_id = 0",
+            &[&a_id],
+        )
+        .await?
+        .get(0);
+    if stored != FAR {
+        return Err(format!(
+            "A's last_forwarded_at moved to {stored}: no delivery is later than {FAR}"
+        )
+        .into());
+    }
+    println!("Step 3: A's last_forwarded_at kept {stored}");
     Ok(())
 }
