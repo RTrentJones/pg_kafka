@@ -1758,12 +1758,21 @@ const PROBE_SETTINGS: [(&str, &str); 8] = [
 /// that no other producer_ids row holds the key, a query of kafka.producer_ids itself).
 /// That is what they are kept for: the statements' own plans no longer depend on them
 /// (rows deleted by TID, each check below a candidate a scalar subquery), but a trigger
-/// query does. Without the settings, with the statistics of kafka.producer_ids at
-/// reltuples 3 over 706 pages and 40,000 idle producers without transactions, that
-/// re-check read the whole table once for each producer deleted: one statement of the
-/// prune made 10,002 sequential scans of kafka.producer_ids and took 20 to 29 s, against
-/// 1.3 to 1.8 s under the settings (PG18, interleaved), and the cost grows with the
-/// table. What they cost: for an empty child table an index probe costs more than
+/// query does. Without the settings that re-check can read the whole of
+/// kafka.producer_ids once for each producer deleted. It takes two things together:
+/// statistics that call the table small (reltuples 3 over 706 pages: analyzed nearly
+/// empty, then filled), under which an equality probe is estimated to read a third of
+/// the primary key, and a primary key large next to the table's heap, which pruned
+/// producers leave behind (a btree keeps its pages when its rows go). With 50,000 rows
+/// (626 heap pages) the plan is an index probe with the key those rows make (247 pages)
+/// and a sequential scan once the key has about 930 pages (PG18); with stale statistics
+/// alone the settings change nothing (the round-18 review: 1.2 to 1.6 s either way).
+/// With both, one statement of the prune over 40,000 idle producers without
+/// transactions made 10,002 sequential scans of kafka.producer_ids and took 20 to 29 s
+/// against 1.3 to 1.8 s under the settings (PG18, interleaved; with a 9,963-page key
+/// over 589 heap pages, 18.5 s against 1.25 s; in the E2E test's statement with an
+/// 8,472-page key, 31.5 s against 1.3 to 2.1 s), and the cost grows with the table.
+/// What they cost: for an empty child table an index probe costs more than
 /// reading its empty heap (about 60 against 25 µs a trigger call on PG18: a bare DELETE
 /// of 10,000 transactions whose child tables are all empty takes 1.9 s under the
 /// settings and 0.75 s without), and the round-17 review measured one statement of each
