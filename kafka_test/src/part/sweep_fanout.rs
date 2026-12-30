@@ -532,6 +532,11 @@ const STALE_STATS_PRODUCERS: i64 = 40_000;
 /// under the stale statistics too (with its transactions still there, no seeded producer
 /// is a candidate yet).
 const STALE_STATS_IDLE_PRODUCERS: i64 = 10_000;
+/// How many times the control one statement under stale statistics may take, plus
+/// [`STALE_STATS_SLACK`].
+const STALE_STATS_SLOWDOWN: u32 = 10;
+/// Added to that bound.
+const STALE_STATS_SLACK: Duration = Duration::from_secs(5);
 /// The tables whose statistics the test makes stale, and that no prune may read whole.
 const PRUNED_TABLES: [&str; 2] = ["transactions", "producer_ids"];
 
@@ -564,14 +569,16 @@ async fn seq_scans_in_transaction(sweeper: &Client) -> SendResult<Vec<(String, i
 /// with 100,000 in both tables.
 ///
 /// The test makes that state itself, so it does not depend on what earlier tests left:
-/// autovacuum off for both tables, ANALYZE before the rows are seeded, then 40,000
+/// autovacuum off for both tables, kafka.producer_ids_pkey grown past 3/4 of the heap's
+/// pages (250,000 ids inserted, deleted and vacuumed: [`bloat_producer_ids_pkey`],
+/// asserted), ANALYZE before the rows are seeded, then 40,000
 /// producers idle for 30 years, each with a terminal transaction as old, and 10,000 idle
 /// as long without one, and reltuples = 3, relpages = 706 forced on both tables. Asserts:
 /// one statement of each prune (a sweep at pass budget 0) then starts no sequential scan
 /// on any table of the prunes, deletes transactions and the 10,000 producers without one
 /// (each checked by the foreign keys that reference kafka.producer_ids: without the
 /// prunes' planner settings, a sequential scan of kafka.producer_ids per deleted id), and
-/// takes no more than three times (plus 1 s) what the next one takes
+/// takes no more than ten times (plus 5 s) what the next one takes
 /// after ANALYZE (the control, same run, same rows); and so does a third with the
 /// statistics of a kafka.transactions emptied, analyzed and filled again (reltuples = 0
 /// over its pages: every scan of it estimated at one row; the plan that state gave a
@@ -606,11 +613,59 @@ async fn stale_statistics() -> SendResult<()> {
     result
 }
 
+/// Producer ids inserted, deleted and vacuumed away before the test seeds its own, to grow
+/// kafka.producer_ids_pkey (as pruned producers do over time: the heap's pages are reused,
+/// the index keeps its leaf pages).
+const PKEY_BLOAT_IDS: i64 = 250_000;
+
+/// Grow kafka.producer_ids_pkey past 3/4 of the heap's pages. The foreign keys that
+/// reference kafka.producer_ids re-check every pruned producer id
+/// (`SELECT 1 FROM ONLY kafka.producer_ids x WHERE producer_id = $1 FOR KEY SHARE`, a
+/// generic plan cached by the RI trigger). Under the forced stale statistics the planner
+/// prices that by the index's size against the heap's: with an index as small as a fresh
+/// cluster's it reads the index anyway, and only once the index is that large (one step
+/// of 250,000 ids: 933 index pages next to 626 of the heap) does it pick a sequential
+/// scan of kafka.producer_ids per deleted id (31.5 s for one statement, against 0.34 s
+/// with the prunes' planner settings), which only those settings prevent.
+async fn bloat_producer_ids_pkey(db: &Client) -> SendResult<()> {
+    db.execute(
+        "INSERT INTO kafka.producer_ids (producer_id, client_id, created_at, last_active_at)
+         SELECT -3000000000000 - g, 'stale-stats-pkey-bloat', now(), now()
+         FROM generate_series(1, $1::bigint) AS g",
+        &[&PKEY_BLOAT_IDS],
+    )
+    .await
+    .map_err(boxed)?;
+    db.execute(
+        "DELETE FROM kafka.producer_ids WHERE client_id = 'stale-stats-pkey-bloat'",
+        &[],
+    )
+    .await
+    .map_err(boxed)?;
+    db.batch_execute("VACUUM kafka.producer_ids")
+        .await
+        .map_err(boxed)
+}
+
+/// (heap pages, primary key pages) of kafka.producer_ids.
+async fn producer_ids_pages(db: &Client) -> SendResult<(i64, i64)> {
+    let row = db
+        .query_one(
+            "SELECT pg_relation_size('kafka.producer_ids') / 8192,
+                    pg_relation_size('kafka.producer_ids_pkey') / 8192",
+            &[],
+        )
+        .await
+        .map_err(boxed)?;
+    Ok((row.get(0), row.get(1)))
+}
+
 async fn stale_statistics_with(db: &Client, sweeper: &Client, prefix: &str) -> SendResult<()> {
     sweeper
         .batch_execute("SET statement_timeout = '180s'")
         .await
         .map_err(boxed)?;
+    bloat_producer_ids_pkey(db).await?;
     // Statistics of the tables as they are before the rows arrive.
     db.batch_execute("ANALYZE kafka.transactions, kafka.producer_ids")
         .await
@@ -645,6 +700,16 @@ async fn stale_statistics_with(db: &Client, sweeper: &Client, prefix: &str) -> S
         .map_err(boxed)
     };
 
+    let (heap, pkey) = producer_ids_pages(db).await?;
+    println!("   kafka.producer_ids: {heap} heap pages, {pkey} primary key pages");
+    if pkey * 4 < heap * 3 {
+        return Err(format!(
+            "kafka.producer_ids_pkey has {pkey} pages next to {heap} of the heap: under \
+             3/4 of them, the foreign keys' re-check of kafka.producer_ids would read its \
+             index whatever the prunes' settings, and the test would not see a seq scan"
+        )
+        .into());
+    }
     db.execute(
         "UPDATE pg_class SET reltuples = 3, relpages = 706
          WHERE oid = ANY (ARRAY['kafka.transactions'::regclass, 'kafka.producer_ids'::regclass])",
@@ -706,7 +771,11 @@ async fn stale_statistics_with(db: &Client, sweeper: &Client, prefix: &str) -> S
         )
         .into());
     }
-    let limit = control * 3 + Duration::from_secs(1);
+    // The seq-scan check above is what tells the plans apart; this bound only catches a
+    // statement that is slow some other way. Wide enough for a loaded host (3.3 s against
+    // a 1 s control seen in a full run), far below what a lost plan costs (31.5 s for one
+    // statement re-checking kafka.producer_ids by sequential scan).
+    let limit = control * STALE_STATS_SLOWDOWN + STALE_STATS_SLACK;
     if took > limit {
         return Err(format!(
             "one statement of each prune took {took:?} under stale statistics, {control:?} \
