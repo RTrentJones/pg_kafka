@@ -103,6 +103,9 @@ jobs:
           files: lcov.info
           # The `unit` flag codecov.yml configures.
           flags: unit
+          # The Codecov CLI the action downloads (and checks against its signed SHA-256 sum):
+          # pinned, not `latest`.
+          version: v11.4.0
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: true
 
@@ -273,7 +276,7 @@ jobs:
         if: failure()
         run: |
           scripts/ci-pg.sh log "$RUNNER_TEMP/pg" | tail -300
-          ss -tlnp | grep -E '9092|1909[3-5]' || echo "no pg_kafka listener"
+          ss -tlnp | grep -E '9092|1909[3-8]' || echo "no pg_kafka listener"
 
       - name: Stop PostgreSQL
         if: always()
@@ -305,23 +308,28 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      # The tarball is cached, not the extracted tree, and checked on every run (a cache
+      # hit included) before it is extracted; the key carries the digest, so a cache saved
+      # under another digest (or before the check existed) is never restored.
       - name: Cache the Kafka distribution
         id: cache-kafka
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/kafka_2.13-${{ env.KAFKA_VERSION }}
-          key: kafka-2.13-${{ env.KAFKA_VERSION }}
+          path: ${{ runner.temp }}/kafka-dl/kafka_2.13-${{ env.KAFKA_VERSION }}.tgz
+          key: kafka-2.13-${{ env.KAFKA_VERSION }}-tgz-sha512-${{ env.KAFKA_SHA512 }}
       - name: Download Kafka ${{ env.KAFKA_VERSION }}
         if: steps.cache-kafka.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/kafka-dl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kafka-dl/kafka_2.13-$KAFKA_VERSION.tgz" \
+            "https://archive.apache.org/dist/kafka/$KAFKA_VERSION/kafka_2.13-$KAFKA_VERSION.tgz"
+      - name: Verify and extract Kafka ${{ env.KAFKA_VERSION }}
         # Checked against the SHA-512 Apache publishes beside the release
         # (kafka_2.13-3.7.0.tgz.sha512); a change of KAFKA_VERSION needs its digest.
         run: |
-          tgz="$RUNNER_TEMP/kafka_2.13-$KAFKA_VERSION.tgz"
-          curl -fsSL --retry 3 -o "$tgz" \
-            "https://archive.apache.org/dist/kafka/$KAFKA_VERSION/kafka_2.13-$KAFKA_VERSION.tgz"
+          tgz="$RUNNER_TEMP/kafka-dl/kafka_2.13-$KAFKA_VERSION.tgz"
           echo "$KAFKA_SHA512  $tgz" | sha512sum -c -
           tar -xzf "$tgz" -C "$RUNNER_TEMP"
-          rm "$tgz"
       - name: Install the extension
         run: cargo pgrx install --release --pg-config "$PG_CONFIG"
       - name: Start PostgreSQL with pg_kafka preloaded

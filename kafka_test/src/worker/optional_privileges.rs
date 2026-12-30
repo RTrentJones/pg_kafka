@@ -59,6 +59,10 @@ async fn missing_optional_privilege() -> SendResult<()> {
     )
     .await
     .map_err(boxed)?;
+    let mut guard = RevokedGrants {
+        armed: true,
+        orphan_topic,
+    };
     db.batch_execute(&format!(
         "REVOKE DELETE ON kafka.shadow_metrics FROM {WORKER_ROLE}"
     ))
@@ -68,6 +72,9 @@ async fn missing_optional_privilege() -> SendResult<()> {
     // Put everything back whatever happened, and restart the worker so it checks its
     // privileges again.
     let restored = restore(&db).await;
+    if restored.is_ok() {
+        guard.armed = false;
+    }
     result?;
     restored?;
 
@@ -87,6 +94,57 @@ async fn missing_optional_privilege() -> SendResult<()> {
     }
     println!("✅ the worker keeps its role without the optional privilege");
     Ok(())
+}
+
+/// The grants this test revokes, put back by its drop unless disarmed: when the test
+/// ends before [`restore`] did it (a panic, the runner aborting the test at its timeout,
+/// an early return before the restore), the drop grants DELETE on kafka.shadow_metrics
+/// and INSERT on kafka.topics to the worker role again, deletes the orphan row and ends
+/// the listener so its restart checks its privileges afresh. It does so on a thread of
+/// its own with its own runtime and connection, and waits for it, so the next test
+/// starts with the grants back.
+struct RevokedGrants {
+    armed: bool,
+    orphan_topic: i32,
+}
+
+impl Drop for RevokedGrants {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let orphan_topic = self.orphan_topic;
+        let restore = std::thread::spawn(move || -> Result<(), String> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(async move {
+                    let db = session().await.map_err(|e| e.to_string())?;
+                    db.batch_execute(&format!(
+                        "GRANT DELETE ON kafka.shadow_metrics TO {WORKER_ROLE};
+                         GRANT INSERT ON kafka.topics TO {WORKER_ROLE};
+                         DELETE FROM kafka.shadow_metrics WHERE topic_id = {orphan_topic};
+                         SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                         WHERE backend_type = 'pg_kafka_listener'"
+                    ))
+                    .await
+                    .map_err(|e| e.to_string())
+                })
+        });
+        match restore.join() {
+            Ok(Ok(())) => eprintln!(
+                "⚠️  optional_privileges: the test ended early; the worker role's grants \
+                 were restored and the listener restarted"
+            ),
+            Ok(Err(e)) => eprintln!(
+                "⚠️  optional_privileges: restoring the worker role's grants failed: {e} \
+                 (GRANT DELETE ON kafka.shadow_metrics and INSERT ON kafka.topics TO \
+                 {WORKER_ROLE} by hand)"
+            ),
+            Err(_) => eprintln!("⚠️  optional_privileges: the grant restore panicked"),
+        }
+    }
 }
 
 async fn while_revoked(db: &Client, orphan_topic: i32) -> SendResult<()> {

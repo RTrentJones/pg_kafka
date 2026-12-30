@@ -1,7 +1,7 @@
 //! What ending a transaction reads: only its own producer's pending rows.
 
 use crate::common::{create_transactional_producer, TestResult};
-use crate::part::MAINTENANCE_LOCK_KEY;
+use crate::part::leaves::{past_leaf, MaintenanceHold};
 use crate::worker::{
     boxed, into_test_result, listener_pid, session, unique, wait_for_serving_listener, SendResult,
 };
@@ -57,20 +57,25 @@ async fn ending_reads() -> SendResult<()> {
     // The worker's partition maintenance and retention sweep skip while another session
     // holds the maintenance lock, so none of their probes of the foreign leaf lands in
     // the window.
-    let result = match db
-        .execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-    {
-        Ok(_) => match foreign_leaf(&db).await {
-            Ok(leaf) => steps(&db, foreign_topic, &leaf).await,
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(boxed(e)),
+    // The test's own topic (auto-created by its producers) and transactional ids, removed
+    // with the rest below whatever happens.
+    let own = unique("pending-own");
+    let ids = [
+        unique("pending-commit"),
+        unique("pending-abort"),
+        unique("pending-fenced"),
+        unique("pending-timeout"),
+    ];
+    let (result, unlocked) = match MaintenanceHold::take(&db).await {
+        Ok(mut hold) => {
+            let result = match foreign_leaf(&db, &hold).await {
+                Ok(leaf) => steps(&db, foreign_topic, &leaf, &own, &ids).await,
+                Err(e) => Err(e),
+            };
+            (result, hold.release(&db).await)
+        }
+        Err(e) => (Err(e), Ok(())),
     };
-    let unlocked = db
-        .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed);
     let cleaned = async {
         db.execute(
             "DELETE FROM kafka.messages WHERE topic_id = $1",
@@ -88,6 +93,15 @@ async fn ending_reads() -> SendResult<()> {
         db.execute("DELETE FROM kafka.topics WHERE id = $1", &[&foreign_topic])
             .await
             .map_err(boxed)?;
+        db.execute("DELETE FROM kafka.topics WHERE name = $1", &[&own])
+            .await
+            .map_err(boxed)?;
+        db.execute(
+            "DELETE FROM kafka.transactions WHERE transactional_id = ANY($1)",
+            &[&ids.to_vec()],
+        )
+        .await
+        .map_err(boxed)?;
         SendResult::Ok(())
     }
     .await;
@@ -104,28 +118,25 @@ async fn ending_reads() -> SendResult<()> {
 /// what the transaction ends read.
 const FOREIGN_LEAF: &str = "messages_p19980601_030000";
 
-/// Create [`FOREIGN_LEAF`] and return its name, schema-qualified.
-async fn foreign_leaf(db: &Client) -> SendResult<String> {
-    db.execute(
-        "SELECT kafka.create_message_partition(timestamptz '1998-06-01 03:00+00',
-                                               timestamptz '1998-06-01 04:00+00')",
-        &[],
-    )
-    .await
-    .map_err(boxed)?;
-    let leaf = format!("kafka.{FOREIGN_LEAF}");
-    let found: bool = db
-        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&leaf])
-        .await
-        .map_err(boxed)?
-        .get(0);
-    if !found {
-        return Err(format!("{leaf} was not created").into());
+/// Create [`FOREIGN_LEAF`] (asking again while its creation gives up its lock wait:
+/// [`past_leaf`]) and return its name, schema-qualified.
+async fn foreign_leaf(db: &Client, hold: &MaintenanceHold) -> SendResult<String> {
+    let leaf = past_leaf(db, hold, "1998-06-01 03:00+00", 0, 1).await?;
+    if leaf != format!("kafka.{FOREIGN_LEAF}") {
+        return Err(
+            format!("the leaf of 1998-06-01 03:00 is {leaf}, not kafka.{FOREIGN_LEAF}").into(),
+        );
     }
     Ok(leaf)
 }
 
-async fn steps(db: &Client, foreign_topic: i32, leaf: &str) -> SendResult<()> {
+async fn steps(
+    db: &Client,
+    foreign_topic: i32,
+    leaf: &str,
+    topic: &str,
+    ids: &[String; 4],
+) -> SendResult<()> {
     // Negative producer ids: never issued by the sequence, and no transaction owns them.
     db.execute(
         "INSERT INTO kafka.messages (topic_id, partition_id, partition_offset, value,
@@ -160,13 +171,6 @@ async fn steps(db: &Client, foreign_topic: i32, leaf: &str) -> SendResult<()> {
          {FOREIGN_PRODUCERS} other producers"
     );
 
-    let topic = unique("pending-own");
-    let ids = [
-        unique("pending-commit"),
-        unique("pending-abort"),
-        unique("pending-fenced"),
-        unique("pending-timeout"),
-    ];
     // Before any producer connects: ending the worker drops their connections.
     let before = worker_reads(db, leaf).await?;
     println!(
@@ -174,26 +178,26 @@ async fn steps(db: &Client, foreign_topic: i32, leaf: &str) -> SendResult<()> {
         before.rows_read, before.inserted
     );
     let mut producers = Vec::new();
-    for id in &ids {
+    for id in ids {
         let p = create_transactional_producer(id).map_err(boxed)?;
         p.init_transactions(Duration::from_secs(10))
             .map_err(boxed)?;
         producers.push(p);
     }
-    write_transaction(&producers[0], &topic).await?;
+    write_transaction(&producers[0], topic).await?;
     producers[0]
         .commit_transaction(Duration::from_secs(10))
         .map_err(boxed)?;
-    write_transaction(&producers[1], &topic).await?;
+    write_transaction(&producers[1], topic).await?;
     producers[1]
         .abort_transaction(Duration::from_secs(10))
         .map_err(boxed)?;
-    write_transaction(&producers[2], &topic).await?;
+    write_transaction(&producers[2], topic).await?;
     let fencer = create_transactional_producer(&ids[2]).map_err(boxed)?;
     fencer
         .init_transactions(Duration::from_secs(10))
         .map_err(boxed)?;
-    write_transaction(&producers[3], &topic).await?;
+    write_transaction(&producers[3], topic).await?;
     db.execute(
         "UPDATE kafka.transactions
          SET started_at = NOW() - INTERVAL '90 seconds', timeout_ms = 1000
@@ -295,11 +299,27 @@ pub(crate) struct WorkerReads {
 }
 
 /// The worker flushes its statistics only when it exits, so it is ended first (and
-/// waited for to serve again). The counters are then read until two readings a second
-/// apart agree: statistics reach the views late (PostgreSQL 14's collector lags behind
-/// a busy server, and a backend may defer its flush), so reads from before the window,
-/// such as an earlier test's DELETE of its rows, would otherwise land inside it.
+/// waited for to serve again); the calling session's own are flushed before. The
+/// counters are then read until two readings a second apart agree: statistics reach the
+/// views late (PostgreSQL 14's collector lags behind a busy server, and a backend may
+/// defer its flush), so reads from before the window, such as an earlier test's DELETE of
+/// its rows, would otherwise land inside it.
 pub(crate) async fn worker_reads(db: &Client, leaf: &str) -> SendResult<WorkerReads> {
+    // The caller's own session read the leaf before (its whole-partition answers, its
+    // seeding), and PostgreSQL 15+ flushes a backend's statistics at most once a second,
+    // else up to 10 s later once idle: unflushed, they could miss this reading and land in
+    // the next, as 200,000 reads the worker never made. Flushed now, at this statement's
+    // end. (PostgreSQL 14's collector has no such call; the readings below settle it.)
+    let version: i32 = db
+        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .await
+        .map_err(boxed)?
+        .get(0);
+    if version >= 150_000 {
+        db.batch_execute("SELECT pg_stat_force_next_flush()")
+            .await
+            .map_err(boxed)?;
+    }
     let old = listener_pid(db).await?;
     if let Some(pid) = old {
         db.execute("SELECT pg_terminate_backend($1)", &[&pid])

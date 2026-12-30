@@ -2,6 +2,7 @@
 //!
 //! Provides TestContext for test isolation with automatic cleanup via RAII.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
@@ -24,6 +25,8 @@ pub struct TestContext {
     topics_created: Arc<Mutex<Vec<String>>>,
     /// Consumer groups created during this test
     groups_created: Arc<Mutex<Vec<String>>>,
+    /// Set by [`TestContext::cleanup`]: the drop then has nothing left to do.
+    cleaned: Arc<AtomicBool>,
 }
 
 impl TestContext {
@@ -46,6 +49,7 @@ impl TestContext {
             db_client: Arc::new(client),
             topics_created: Arc::new(Mutex::new(Vec::new())),
             groups_created: Arc::new(Mutex::new(Vec::new())),
+            cleaned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -90,19 +94,13 @@ impl TestContext {
         // silently swallowed (`let _ =`), so leaked rows between runs are visible
         // in the test output. Still best-effort: a cleanup failure prints a
         // warning rather than failing the test that already passed.
+        // The topic row alone: its records (and every other row of it) go by the foreign
+        // keys' cascades, which read each leaf of kafka.messages through its index for
+        // this topic id. A `DELETE FROM kafka.messages WHERE topic_id IN (SELECT ...)`
+        // read every leaf whole, and a test that counts the rows read from a leaf of its
+        // own (offset_management::timestamp_index) saw an earlier test's cleanup read its
+        // 200,000 rows.
         for topic in topics.iter() {
-            if let Err(e) = self
-                .db_client
-                .execute(
-                    "DELETE FROM kafka.messages WHERE topic_id IN
-                     (SELECT id FROM kafka.topics WHERE name = $1)",
-                    &[topic],
-                )
-                .await
-            {
-                eprintln!("⚠️  cleanup: failed to delete messages for '{topic}': {e}");
-            }
-
             if let Err(e) = self
                 .db_client
                 .execute("DELETE FROM kafka.topics WHERE name = $1", &[topic])
@@ -125,6 +123,7 @@ impl TestContext {
             }
         }
 
+        self.cleaned.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -136,6 +135,11 @@ impl TestContext {
 
 impl Drop for TestContext {
     fn drop(&mut self) {
+        // Already done by an explicit cleanup: a second pass, spawned to run beside the
+        // next test, would only add statements to its window.
+        if self.cleaned.load(Ordering::SeqCst) {
+            return;
+        }
         // Attempt cleanup in a blocking context
         // This is best-effort - some resources may not be cleaned if the runtime is shutting down
         let topics = self.topics_created.clone();
@@ -158,14 +162,8 @@ impl Drop for TestContext {
                 let topics = topics.lock().await;
                 let groups = groups.lock().await;
 
+                // As in cleanup: the topic row, its records by the cascade.
                 for topic in topics.iter() {
-                    let _ = db
-                        .execute(
-                            "DELETE FROM kafka.messages WHERE topic_id IN
-                             (SELECT id FROM kafka.topics WHERE name = $1)",
-                            &[topic],
-                        )
-                        .await;
                     let _ = db
                         .execute("DELETE FROM kafka.topics WHERE name = $1", &[topic])
                         .await;

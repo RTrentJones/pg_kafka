@@ -1190,18 +1190,81 @@ async fn unseed_offset_heavy_groups(ctx: &TestContext, topic: &str) -> DynResult
     Ok(())
 }
 
+/// What the lookup a group request of `groups` cannot avoid costs the database: the
+/// statement `groups_with_offsets` (`storage/postgres/offsets.rs`) runs, one index probe
+/// per distinct group and table with sequential scans off, run from the test's own session
+/// and timed. Work on this machine under its present load, measured in the same run as the
+/// request.
+async fn group_lookup_cost(ctx: &TestContext, groups: &[String]) -> DynResult<Duration> {
+    let groups = groups.to_vec();
+    ctx.db()
+        .batch_execute("BEGIN; SET LOCAL enable_seqscan = off")
+        .await?;
+    let started = Instant::now();
+    let found = ctx
+        .db()
+        .query(
+            "SELECT g.group_id
+             FROM (SELECT DISTINCT u.group_id FROM unnest($1::text[]) AS u(group_id)) g
+             WHERE EXISTS (SELECT 1 FROM kafka.consumer_offsets c
+                           WHERE c.group_id = g.group_id OFFSET 0)
+                OR EXISTS (SELECT 1 FROM kafka.txn_pending_offsets p
+                           WHERE p.group_id = g.group_id OFFSET 0)",
+            &[&groups],
+        )
+        .await;
+    let took = started.elapsed();
+    ctx.db().batch_execute("ROLLBACK").await?;
+    assert!(found?.is_empty(), "the control's groups are unknown");
+    Ok(took)
+}
+
+/// What a request naming many groups may hold the DB thread for, as a multiple of
+/// [`group_lookup_cost`]: the lookup itself, the request's other statements and its
+/// answer. A semi-join that hashed every offset row took 115 ms where the probes take
+/// 35 ms, and one round trip per group far longer.
+const GROUP_LOOKUP_ALLOWANCE: u32 = 2;
+
+/// Send `request` (naming `groups`) at `version`, up to [`ATTEMPTS`] times, each time
+/// bounded by [`stall_bound`] with [`GROUP_LOOKUP_ALLOWANCE`] times the
+/// [`group_lookup_cost`] of its groups, measured right before: a bound relative to a
+/// control of the same run rather than [`STALL_FLOOR`] alone, which the request's
+/// unavoidable lookup comes close to on a four-core machine (43 to 52 ms).
+async fn measure_group_request<R: Request>(
+    ctx: &TestContext,
+    probe: &str,
+    version: i16,
+    groups: &[String],
+    request: &R,
+) -> DynResult<Measured<R::Response>> {
+    let mut wire = Wire::connect().await?;
+    let mut best = None;
+    for attempt in 0..ATTEMPTS {
+        let control = group_lookup_cost(ctx, groups).await?;
+        println!("  the lookup of {} groups takes {control:?}", groups.len());
+        let bound = stall_bound(probe, control * GROUP_LOOKUP_ALLOWANCE).await?;
+        if keep_best(
+            &mut best,
+            measure_once(&mut wire, probe, version, request, attempt, bound).await?,
+        ) {
+            break;
+        }
+    }
+    Ok(best.expect("at least one attempt"))
+}
+
 /// DeleteGroups v0 of 13,000 distinct unknown groups (182 KB): each GROUP_ID_NOT_FOUND.
 pub async fn test_delete_groups_of_many_groups_is_answered_quickly() -> TestResult {
     println!("=== Test: DeleteGroups of 13,000 distinct unknown groups ===\n");
     let (ctx, probe) = setup("dg").await?;
     let prefix = short_name("dg");
+    let groups = numbered(&prefix, 13_000);
     let mut req = DeleteGroupsRequest::default();
-    req.groups_names = numbered(&prefix, 13_000)
-        .iter()
-        .map(|g| GroupId(s(g)))
-        .collect();
+    req.groups_names = groups.iter().map(|g| GroupId(s(g))).collect();
     let heavy = seed_offset_heavy_groups(&ctx, "dg").await?;
-    let m = measure(&probe, 0, &req).await.map_err(|e| e.to_string());
+    let m = measure_group_request(&ctx, &probe, 0, &groups, &req)
+        .await
+        .map_err(|e| e.to_string());
     // Remove the 600,000 rows before any assertion can leave them behind.
     unseed_offset_heavy_groups(&ctx, &heavy).await?;
     let m = m?;
@@ -1219,13 +1282,13 @@ pub async fn test_describe_groups_of_many_groups_is_answered_quickly() -> TestRe
     println!("=== Test: DescribeGroups of 13,000 distinct unknown groups ===\n");
     let (ctx, probe) = setup("dsg").await?;
     let prefix = short_name("ds");
+    let groups = numbered(&prefix, 13_000);
     let mut req = DescribeGroupsRequest::default();
-    req.groups = numbered(&prefix, 13_000)
-        .iter()
-        .map(|g| GroupId(s(g)))
-        .collect();
+    req.groups = groups.iter().map(|g| GroupId(s(g))).collect();
     let heavy = seed_offset_heavy_groups(&ctx, "dsg").await?;
-    let m = measure(&probe, 0, &req).await.map_err(|e| e.to_string());
+    let m = measure_group_request(&ctx, &probe, 0, &groups, &req)
+        .await
+        .map_err(|e| e.to_string());
     // Remove the 600,000 rows before any assertion can leave them behind.
     unseed_offset_heavy_groups(&ctx, &heavy).await?;
     let m = m?;

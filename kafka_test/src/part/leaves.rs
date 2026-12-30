@@ -7,9 +7,14 @@
 //! for a drop that waits 2 s on a leaf the test holds, during which the test's own DDL
 //! gives up its lock wait. A test that makes past leaves therefore takes a
 //! [`MaintenanceHold`] first: the worker's pass only tries the maintenance advisory lock
-//! and skips while a session holds it, and an on-demand sweep (or
-//! `kafka.drop_message_partition`) in the holding session re-enters it. Release it
-//! before the test runs a sweep or a drop in another session: those wait for it.
+//! and skips while a session holds it, and an on-demand sweep,
+//! `kafka.drop_message_partition` or partition maintenance in the holding session
+//! re-enters it. Release it before the test runs one of those in another session: an
+//! on-demand sweep (`pg_kafka_run_retention_sweep`) queues for the lock until it is
+//! released, while `kafka.drop_message_partition` and `kafka.ensure_message_partitions`
+//! (`pg_kafka_run_partition_maintenance`) only poll for it, for the session's
+//! `lock_timeout` (2 s when that is 0), and then give up: the drop returns
+//! `dropped = false`, the maintenance pass skips with a WARNING.
 
 use super::MAINTENANCE_LOCK_KEY;
 use crate::worker::{boxed, SendResult};
@@ -19,14 +24,14 @@ use tokio_postgres::Client;
 /// The maintenance advisory lock, held at session level by the session it was taken in
 /// until [`release`](MaintenanceHold::release)d or that session ends (so an early return
 /// through `?` cannot leave it held once the test's session is dropped).
-pub(super) struct MaintenanceHold {
+pub(crate) struct MaintenanceHold {
     held: bool,
 }
 
 impl MaintenanceHold {
     /// Take the lock in `db`'s session. Waits for a pass in progress (the worker's or
     /// an on-demand one) to commit, so none overlaps what follows.
-    pub(super) async fn take(db: &Client) -> SendResult<Self> {
+    pub(crate) async fn take(db: &Client) -> SendResult<Self> {
         db.execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
             .await
             .map_err(boxed)?;
@@ -34,7 +39,7 @@ impl MaintenanceHold {
     }
 
     /// Release the lock in `db`, the session that took it; a no-op once released.
-    pub(super) async fn release(&mut self, db: &Client) -> SendResult<()> {
+    pub(crate) async fn release(&mut self, db: &Client) -> SendResult<()> {
         if self.held {
             db.execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
                 .await
@@ -53,7 +58,7 @@ impl MaintenanceHold {
 /// table locks within 2 s (it warns and leaves the leaf to the next maintenance pass):
 /// a worker transaction or an on-demand sweep of another session that holds
 /// kafka.messages that long. The leaf is then asked for again, for up to a minute.
-pub(super) async fn past_leaf(
+pub(crate) async fn past_leaf(
     db: &Client,
     _hold: &MaintenanceHold,
     base: &str,

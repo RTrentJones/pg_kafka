@@ -132,12 +132,40 @@ async fn long_id_prune_with(db: &Client, sweeper: &Client) -> SendResult<()> {
     result
 }
 
+/// One sweep on `sweeper` (global retention off, aborted grace 1 h); returns the terminal
+/// transactions it reports it deleted.
+async fn terminal_pruned(sweeper: &Client) -> SendResult<i64> {
+    sweeper
+        .query(
+            "SELECT category, deleted FROM pg_kafka_run_retention_sweep(0, 3600)",
+            &[],
+        )
+        .await
+        .map_err(boxed)?
+        .iter()
+        .find(|r| r.get::<_, &str>(0) == "terminal_transactions")
+        .map(|r| r.get::<_, i64>(1))
+        .ok_or_else(|| "the sweep reported no terminal_transactions row".into())
+}
+
 async fn long_id_prune_of(
     db: &Client,
     sweeper: &Client,
     prefix: &str,
     topic: i32,
 ) -> SendResult<()> {
+    // Terminal transactions past the prune window that other tests or runs left would
+    // share the control statements' batches (and their count): prune them first.
+    let mut drained = false;
+    for _ in 0..50 {
+        if terminal_pruned(sweeper).await? == 0 {
+            drained = true;
+            break;
+        }
+    }
+    if !drained {
+        return Err("terminal transactions still pruned after 50 sweeps".into());
+    }
     db.execute(
         "WITH p AS (
              INSERT INTO kafka.producer_ids (producer_id, client_id, created_at, last_active_at)
@@ -187,24 +215,25 @@ async fn long_id_prune_of(
     };
     // Control: one statement (a batch of 33 ids) per sweep at pass budget 0, the faster
     // of two (the first reads the rows cold). Each is also checked: what it pruned (no
-    // more than one batch of these ids) and what it took (the per-sweep limit).
+    // more than one batch of these ids, as the sweep itself reports it: what this
+    // statement deleted, whatever else ran between the counts) and what it took (the
+    // per-sweep limit).
     let one_turn = pass_budget(db, "0").await?;
     let mut control = Duration::MAX;
     let mut slowest = Duration::ZERO;
     let mut most_in_one = 0;
+    let mut fewest_of_ours = i64::MAX;
     let mut left = count_left().await?;
     let controls = async {
         for _ in 0..2 {
             let t = Instant::now();
-            sweeper
-                .query("SELECT * FROM pg_kafka_run_retention_sweep(0, 3600)", &[])
-                .await
-                .map_err(boxed)?;
+            let pruned = terminal_pruned(sweeper).await?;
             let took = t.elapsed();
             control = control.min(took);
             slowest = slowest.max(took);
+            most_in_one = most_in_one.max(pruned);
             let now = count_left().await?;
-            most_in_one = most_in_one.max(left - now);
+            fewest_of_ours = fewest_of_ours.min(left - now);
             left = now;
         }
         SendResult::Ok(())
@@ -214,15 +243,17 @@ async fn long_id_prune_of(
     controls?;
     println!(
         "   the two control statements pruned at most {most_in_one} each (one batch: \
-         {LONG_IDS_PER_BATCH}), the slower took {slowest:?}"
+         {LONG_IDS_PER_BATCH}), at least {fewest_of_ours} of ours; the slower took \
+         {slowest:?}"
     );
     // The byte cap, by what one statement did rather than what it cost: without it the
     // first statement takes all 10,000 (1.3 GB and seconds, which the memory and time
     // checks below see only where /proc is readable and the host is slow enough).
-    if most_in_one > LONG_IDS_PER_BATCH || most_in_one == 0 {
+    if most_in_one > LONG_IDS_PER_BATCH || fewest_of_ours == 0 {
         return Err(format!(
             "one statement of the prune at pass budget 0 pruned {most_in_one} transactions \
-             with ~32 KB ids: its batch is {LONG_IDS_PER_BATCH} under the 1 MiB id byte cap"
+             (at least {fewest_of_ours} with ~32 KB ids): its batch is {LONG_IDS_PER_BATCH} \
+             of them under the 1 MiB id byte cap, and at least one"
         )
         .into());
     }

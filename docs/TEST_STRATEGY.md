@@ -235,7 +235,7 @@ categories.
 
 | Metric | Target | Notes |
 |--------|--------|-------|
-| Project Coverage | 80% (gate 78%) | Testable code only; `codecov.yml` threshold 2% |
+| Project Coverage | 80% (78% with the threshold) | Testable code only; `codecov.yml` threshold 2%; its status is never posted (below) |
 | Patch Coverage | 90% (gate 85%) | New/modified code; threshold 5% |
 | Handler Tests | 95%+ | Aspirational; not enforced by `codecov.yml` |
 
@@ -258,12 +258,13 @@ cargo llvm-cov --lib --features pg14 --fail-under-lines 80
 
 ### Coverage Enforcement
 
-Coverage is enforced in CI via **Codecov's commit status checks** (configured in `codecov.yml`): the
-`test` job uploads `lcov.info` (produced by `cargo llvm-cov --lib`), and Codecov computes the two statuses
-that gate the PR — `codecov/project` (target 80%, threshold 2%: passes at 78% and above) and
-`codecov/patch` (target 90% on changed lines, threshold 5%: passes at 85% and above). The
-workflow itself does **not** run a local `--fail-under-lines` gate; the Codecov statuses are the
-enforcement.
+Coverage is checked by **Codecov's commit statuses** (configured in `codecov.yml`): the `test` job
+uploads `lcov.info` (produced by `cargo llvm-cov --lib`), and `codecov.yml` configures two statuses,
+`codecov/project` (target 80%, threshold 2%: passes at 78% and above) and `codecov/patch` (target
+90% on changed lines, threshold 5%: passes at 85% and above). Only `codecov/patch` is actually
+posted: `codecov/project` has never reported on this repository (`.github/SETUP.md` Step 3), and
+neither is in the required checks `.github/SETUP.md` lists for branch protection, so a failing
+status is a signal on the pull request rather than a merge block. The workflow itself does **not** run a local `--fail-under-lines` gate.
 
 See `codecov.yml` for configuration details.
 
@@ -287,5 +288,5 @@ See `docs/PGRX_TESTING_GUIDE.md` for the full testing strategy.
 ---
 
 **Test Count:** see [Test Summary](#test-summary)
-**Coverage Target:** 80% of testable code (gated at 78%)
+**Coverage Target:** 80% of testable code (78% with the threshold; not enforced, see above)
 **All Tests Passing:** ✅

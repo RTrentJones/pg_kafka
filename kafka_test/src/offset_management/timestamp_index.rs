@@ -2,7 +2,7 @@
 
 use crate::common::TestResult;
 use crate::error_codes;
-use crate::part::MAINTENANCE_LOCK_KEY;
+use crate::part::leaves::{past_leaf, MaintenanceHold};
 use crate::transaction::pending_reads::worker_reads;
 use crate::wire::Wire;
 use crate::worker::{boxed, into_test_result, session, unique, SendResult};
@@ -64,20 +64,16 @@ async fn lookups() -> SendResult<()> {
         .get(0);
     // The worker's partition maintenance and retention sweep skip while another session
     // holds the maintenance lock, so none of their probes of the leaf lands in the window.
-    let result = match db
-        .execute("SELECT pg_advisory_lock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-    {
-        Ok(_) => match leaf(&db).await {
-            Ok(leaf) => steps(&db, topic, &name, &leaf).await,
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(boxed(e)),
+    let (result, unlocked) = match MaintenanceHold::take(&db).await {
+        Ok(mut hold) => {
+            let result = match leaf(&db, &hold).await {
+                Ok(leaf) => steps(&db, topic, &name, &leaf).await,
+                Err(e) => Err(e),
+            };
+            (result, hold.release(&db).await)
+        }
+        Err(e) => (Err(e), Ok(())),
     };
-    let unlocked = db
-        .execute("SELECT pg_advisory_unlock($1)", &[&MAINTENANCE_LOCK_KEY])
-        .await
-        .map_err(boxed);
     let cleaned = async {
         db.execute("DELETE FROM kafka.messages WHERE topic_id = $1", &[&topic])
             .await
@@ -107,23 +103,12 @@ async fn lookups() -> SendResult<()> {
 /// count only what the lookups read.
 const LEAF: &str = "messages_p19980301_030000";
 
-/// Create [`LEAF`] and return its name, schema-qualified.
-async fn leaf(db: &Client) -> SendResult<String> {
-    db.execute(
-        "SELECT kafka.create_message_partition(timestamptz '1998-03-01 03:00+00',
-                                               timestamptz '1998-03-01 04:00+00')",
-        &[],
-    )
-    .await
-    .map_err(boxed)?;
-    let leaf = format!("kafka.{LEAF}");
-    let found: bool = db
-        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&leaf])
-        .await
-        .map_err(boxed)?
-        .get(0);
-    if !found {
-        return Err(format!("{leaf} was not created").into());
+/// Create [`LEAF`] (asking again while its creation gives up its lock wait: [`past_leaf`])
+/// and return its name, schema-qualified.
+async fn leaf(db: &Client, hold: &MaintenanceHold) -> SendResult<String> {
+    let leaf = past_leaf(db, hold, "1998-03-01 03:00+00", 0, 1).await?;
+    if leaf != format!("kafka.{LEAF}") {
+        return Err(format!("the leaf of 1998-03-01 03:00 is {leaf}, not kafka.{LEAF}").into());
     }
     Ok(leaf)
 }
