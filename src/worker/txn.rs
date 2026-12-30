@@ -375,10 +375,33 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     } else if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
     } else if let Some(e) = payload.downcast_ref::<CaughtError>() {
-        format!("{e:?}")
+        caught_error_text(e)
     } else {
         "Unknown panic".to_string()
     }
+}
+
+/// A caught Postgres ERROR (or a Rust panic pgrx reported as one) as `message (SQLSTATE)`,
+/// the form the worker's WARNINGs print, rather than the report's Debug dump.
+pub(crate) fn caught_error_text(e: &CaughtError) -> String {
+    let report = match e {
+        CaughtError::PostgresError(r)
+        | CaughtError::ErrorReport(r)
+        | CaughtError::RustPanic { ereport: r, .. } => r,
+    };
+    format!(
+        "{} ({})",
+        report.message(),
+        sqlstate(report.sql_error_code() as i64)
+    )
+}
+
+/// The SQLSTATE of an error code (`MAKE_SQLSTATE` packs its five characters six bits
+/// each, the first lowest).
+pub(crate) fn sqlstate(code: i64) -> String {
+    (0..5)
+        .map(|i| char::from(b'0' + u8::try_from((code >> (6 * i)) & 0x3F).unwrap_or(0)))
+        .collect()
 }
 
 /// Run `f` inside an internal subtransaction and commit or roll back its

@@ -1205,27 +1205,19 @@ impl SpiShadowDb {
     }
 }
 
-/// The SQLSTATE of an error code (`MAKE_SQLSTATE` packs its five characters six bits
-/// each, the first lowest).
-fn sqlstate(code: i64) -> String {
-    (0..5)
-        .map(|i| char::from(b'0' + u8::try_from((code >> (6 * i)) & 0x3F).unwrap_or(0)))
-        .collect()
-}
-
 /// A Postgres ERROR caught as a panic, as `message (SQLSTATE)`, unless it is a lock wait
 /// that ran out (`None`: the caller tells those apart by the error itself).
 fn readable_error(payload: &(dyn std::any::Any + Send)) -> Option<String> {
     use pgrx::pg_sys::panic::CaughtError;
     use pgrx::PgSqlErrorCode;
-    let report = match payload.downcast_ref::<CaughtError>()? {
-        CaughtError::PostgresError(r)
-        | CaughtError::ErrorReport(r)
-        | CaughtError::RustPanic { ereport: r, .. } => r,
-    };
-    let code = report.sql_error_code();
-    (code != PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE)
-        .then(|| format!("{} ({})", report.message(), sqlstate(code as i64)))
+    let error = payload.downcast_ref::<CaughtError>()?;
+    let (CaughtError::PostgresError(report)
+    | CaughtError::ErrorReport(report)
+    | CaughtError::RustPanic {
+        ereport: report, ..
+    }) = error;
+    (report.sql_error_code() != PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE)
+        .then(|| crate::worker::txn::caught_error_text(error))
 }
 
 /// Run the statements of a `kafka.shadow_metrics` write. A Postgres ERROR they raise
@@ -1788,6 +1780,7 @@ mod tests {
 
     #[test]
     fn an_error_code_reads_as_its_sqlstate() {
+        use crate::worker::txn::sqlstate;
         use pgrx::PgSqlErrorCode;
         assert_eq!(
             sqlstate(PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE as i64),
