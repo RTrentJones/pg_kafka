@@ -14,9 +14,11 @@
 //! So its statements run last in the tick, each in a subtransaction of its own under a
 //! 1 ms `lock_timeout`, and how they end never changes when the next tick runs. A write
 //! that did not get its locks, or found every row it was to update held, is tried again
-//! after [`COUNTS_RETRY_PAUSE`]; the counts wait in memory. Whatever is held, the DB
-//! thread spends on it at most a lock wait of about a millisecond, or one write's
-//! probes, a second.
+//! after [`COUNTS_RETRY_PAUSE`]; the counts wait in memory. A row a write found held is
+//! left out of the writes for that pause ([`HeldRows`]), however often the other
+//! partitions' counts are written meanwhile. Whatever is held, the DB thread spends on
+//! it at most a lock wait of about a millisecond a second, or a probe of each held row
+//! a second (about 7 µs a row).
 //!
 //! One write covers at most [`COUNTS_WRITE_CHUNK`] partitions ([`next_counts_chunk`]),
 //! so its cost stays bounded however many partitions have counts: after a long hold
@@ -27,12 +29,18 @@
 //! foreign key to `kafka.topics`, and DeleteTopics does not delete them itself (it would
 //! wait for a held row on the DB thread, inside a client request).
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// How long the counts stay in memory after a write that failed (its lock wait ran out,
 /// or any other error), or that found every row it was to update held, before the next
 /// attempt.
 pub const COUNTS_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Failed writes of the same chunk in a row after which the next write starts after it
+/// (its counts stay in memory, and it comes round again in its turn): a partition whose
+/// counts make the statement fail does not stop the others' being written.
+pub const COUNTS_FAILURES_BEFORE_SKIP: u32 = 3;
 
 /// Most partitions one write of the counts covers (one statement each for the update
 /// and the insert of missing rows), and so one outbox tick. A write costs about 10 to
@@ -89,6 +97,44 @@ fn keep_lowest(keys: &mut Vec<(i32, i32)>, n: usize) {
     }
 }
 
+/// The partitions whose `kafka.shadow_metrics` row a write found held by another
+/// transaction (`FOR UPDATE SKIP LOCKED` skipped it), and until when the writes leave
+/// them out: each held row is probed about once a [`COUNTS_RETRY_PAUSE`], however
+/// many ticks write the other partitions' counts meanwhile. Their counts wait in memory.
+#[derive(Debug, Default)]
+pub struct HeldRows {
+    until: HashMap<(i32, i32), Instant>,
+}
+
+impl HeldRows {
+    /// Forget the pauses that are over at `now`. Cost: one pass over the paused
+    /// partitions (at most those a second's writes found held).
+    pub fn expire(&mut self, now: Instant) {
+        self.until.retain(|_, until| *until > now);
+    }
+
+    /// Whether the writes leave `key` out (as of the last [`expire`](Self::expire)).
+    pub fn paused(&self, key: (i32, i32)) -> bool {
+        self.until.contains_key(&key)
+    }
+
+    /// A write at `now` found the rows of `keys` held.
+    pub fn held(&mut self, keys: impl IntoIterator<Item = (i32, i32)>, now: Instant) {
+        let until = now + COUNTS_RETRY_PAUSE;
+        self.until.extend(keys.into_iter().map(|key| (key, until)));
+    }
+
+    /// Whether no partition is paused.
+    pub fn is_empty(&self) -> bool {
+        self.until.is_empty()
+    }
+
+    /// Forget every pause (the schema was dropped: a re-created topic reuses its id).
+    pub fn clear(&mut self) {
+        self.until.clear();
+    }
+}
+
 /// Least time between two orphan sweeps, and the wait before a sweep that left rows
 /// (held by another transaction, or beyond its batch) runs again. A sweep reads the
 /// whole table, so DeleteTopics requests in a row cost one read per interval.
@@ -137,6 +183,13 @@ impl CountsPause {
         self.failures = self.failures.saturating_add(1);
         self.until = Some(now + COUNTS_RETRY_PAUSE);
         self.failures.is_power_of_two()
+    }
+
+    /// After a failed write: whether the next one starts after the chunk that failed
+    /// (every [`COUNTS_FAILURES_BEFORE_SKIP`]th failure in a row). A failure that the
+    /// chunk did not cause (a lock on the table) only moves the rotation along.
+    pub fn skip_failed_chunk(&self) -> bool {
+        self.failures > 0 && self.failures.is_multiple_of(COUNTS_FAILURES_BEFORE_SKIP)
     }
 }
 
@@ -248,6 +301,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_third_failure_in_a_row_passes_the_chunk() {
+        let t0 = Instant::now();
+        let mut pause = CountsPause::default();
+        assert!(!pause.skip_failed_chunk());
+        let skips: Vec<bool> = (0..7)
+            .map(|_| {
+                pause.failed(t0);
+                pause.skip_failed_chunk()
+            })
+            .collect();
+        assert_eq!(skips, [false, false, true, false, false, true, false]);
+        pause.succeeded();
+        pause.failed(t0);
+        assert!(
+            !pause.skip_failed_chunk(),
+            "a success starts the count again"
+        );
+        pause.all_held(t0);
+        assert!(!pause.skip_failed_chunk());
+    }
+
+    #[test]
+    fn a_held_row_is_left_out_for_one_pause() {
+        let t0 = Instant::now();
+        let mut held = HeldRows::default();
+        assert!(held.is_empty());
+        held.held([(1, 0), (1, 1)], t0);
+        held.expire(t0 + just_before(COUNTS_RETRY_PAUSE));
+        assert!(held.paused((1, 0)) && held.paused((1, 1)));
+        assert!(!held.paused((1, 2)));
+        // Found held again later: its own pause starts then.
+        held.held([(1, 1)], t0 + Duration::from_millis(500));
+        held.expire(t0 + COUNTS_RETRY_PAUSE);
+        assert!(!held.paused((1, 0)), "over");
+        assert!(held.paused((1, 1)));
+        held.expire(t0 + Duration::from_millis(500) + COUNTS_RETRY_PAUSE);
+        assert!(held.is_empty(), "nothing kept once every pause is over");
+        held.held([(2, 0)], t0);
+        held.clear();
+        assert!(held.is_empty());
+    }
+
     fn keys(n: i32) -> Vec<(i32, i32)> {
         (0..n).map(|i| (i / 10, i % 10)).collect()
     }
@@ -295,8 +391,7 @@ mod tests {
         // 10 000 / 1 000 + 1 writes, and none twice before all were reached once.
         let all = keys(10_000);
         let mut pending: std::collections::BTreeSet<(i32, i32)> = all.iter().copied().collect();
-        let mut written: std::collections::HashMap<(i32, i32), usize> =
-            std::collections::HashMap::new();
+        let mut written: HashMap<(i32, i32), usize> = HashMap::new();
         let mut after = None;
         for write in 0..11 {
             pending.extend(all[..1_000].iter().copied());
