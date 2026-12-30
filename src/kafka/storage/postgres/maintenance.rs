@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
+use super::local_settings::with_local_settings;
 use super::producers::{bump_producer_epoch, reset_producer_sequences};
 use super::{internal, PostgresStore};
 use crate::kafka::error::{KafkaError, Result};
@@ -1170,7 +1171,7 @@ enum DeleteTarget<'a> {
 ///
 /// Two statements: the first finds and locks the batch's rows (`FOR UPDATE SKIP
 /// LOCKED`, through the indexes the predicate names) and returns their ctids; the
-/// second deletes exactly those, by TID ([`TID_DELETE_SETTINGS_SQL`]). In one statement
+/// second deletes exactly those, by TID ([`TID_DELETE_SETTINGS`]). In one statement
 /// (`ctid = ANY (ARRAY(subquery))`) the planner did not know the array and was free to
 /// read the leaf another way and test every row against it: under stale statistics it
 /// chose a BRIN bitmap scan of the whole leaf (47 s for one batch on a 990 000-row
@@ -1256,63 +1257,46 @@ fn delete_batch(
     if ctids.is_empty() {
         return Ok(0);
     }
-    let saved: Vec<Option<String>> = client
-        .update(TID_DELETE_SETTINGS_SQL, Some(1), &[])?
-        .first()
-        .get_by_name("saved")?
-        .unwrap_or_default();
-    let table = match target {
-        DeleteTarget::Leaf(_) => client.update(
-            &delete_sql,
-            None,
-            &[ctids.into(), lower.into(), upper.into(), oid.into()],
-        )?,
-        DeleteTarget::Unpartitioned | DeleteTarget::DefaultLeaf => {
-            client.update(&delete_sql, None, &[ctids.into()])?
+    // The settings are put back whatever the delete returns: a Rust error here that a
+    // caller handles must not leave its later statements planned under them.
+    with_local_settings(client, &TID_DELETE_SETTINGS, |client| {
+        let table = match target {
+            DeleteTarget::Leaf(_) => client.update(
+                &delete_sql,
+                None,
+                &[ctids.into(), lower.into(), upper.into(), oid.into()],
+            )?,
+            DeleteTarget::Unpartitioned | DeleteTarget::DefaultLeaf => {
+                client.update(&delete_sql, None, &[ctids.into()])?
+            }
+        };
+        let mut deleted = 0u64;
+        let mut affected = affected;
+        for row in table {
+            deleted += 1;
+            if let Some(affected) = affected.as_deref_mut() {
+                let topic_id: i32 = row.get_by_name("topic_id")?.unwrap_or(0);
+                let partition_id: i32 = row.get_by_name("partition_id")?.unwrap_or(0);
+                let offset: i64 = row.get_by_name("partition_offset")?.unwrap_or(-1);
+                affected.removed(topic_id, partition_id, offset.saturating_add(1));
+            }
         }
-    };
-    let mut deleted = 0u64;
-    let mut affected = affected;
-    for row in table {
-        deleted += 1;
-        if let Some(affected) = affected.as_deref_mut() {
-            let topic_id: i32 = row.get_by_name("topic_id")?.unwrap_or(0);
-            let partition_id: i32 = row.get_by_name("partition_id")?.unwrap_or(0);
-            let offset: i64 = row.get_by_name("partition_offset")?.unwrap_or(-1);
-            affected.removed(topic_id, partition_id, offset.saturating_add(1));
-        }
-    }
-    client.update(RESTORE_TID_DELETE_SETTINGS_SQL, None, &[saved.into()])?;
-    Ok(deleted)
+        Ok(deleted)
+    })
 }
 
 /// The planner settings under which [`delete_batch`]'s delete can only be a TID scan
 /// (every other scan disabled, TID scans enabled whatever the session says), set
-/// transaction-locally; returns the five settings as they were (`saved`), in the order
-/// [`RESTORE_TID_DELETE_SETTINGS_SQL`] puts them back. The delete names the rows by
-/// ctid, so a TID scan reads exactly them; the settings make that the plan whatever
-/// the statistics say about the leaf.
-const TID_DELETE_SETTINGS_SQL: &str = "
-    SELECT ARRAY[o.tid, o.seq, o.bitmap, o.idx, o.ios] AS saved,
-           set_config('enable_tidscan', 'on', true),
-           set_config('enable_seqscan', 'off', true),
-           set_config('enable_bitmapscan', 'off', true),
-           set_config('enable_indexscan', 'off', true),
-           set_config('enable_indexonlyscan', 'off', true)
-    FROM (SELECT current_setting('enable_tidscan') AS tid,
-                 current_setting('enable_seqscan') AS seq,
-                 current_setting('enable_bitmapscan') AS bitmap,
-                 current_setting('enable_indexscan') AS idx,
-                 current_setting('enable_indexonlyscan') AS ios
-          OFFSET 0) o";
-
-/// Put back what [`TID_DELETE_SETTINGS_SQL`] read (`$1`, in its order).
-const RESTORE_TID_DELETE_SETTINGS_SQL: &str = "
-    SELECT set_config('enable_tidscan', $1[1], true),
-           set_config('enable_seqscan', $1[2], true),
-           set_config('enable_bitmapscan', $1[3], true),
-           set_config('enable_indexscan', $1[4], true),
-           set_config('enable_indexonlyscan', $1[5], true)";
+/// transaction-locally around the delete alone ([`with_local_settings`]). The delete
+/// names the rows by ctid, so a TID scan reads exactly them; the settings make that the
+/// plan whatever the statistics say about the leaf.
+const TID_DELETE_SETTINGS: [(&str, &str); 5] = [
+    ("enable_tidscan", "on"),
+    ("enable_seqscan", "off"),
+    ("enable_bitmapscan", "off"),
+    ("enable_indexscan", "off"),
+    ("enable_indexonlyscan", "off"),
+];
 
 /// Drop the found leaves (each re-checked under its lock by
 /// `kafka.drop_message_partition`), one a turn, at most
@@ -1791,30 +1775,7 @@ fn with_probe_settings<T>(
     client: &mut SpiClient<'_>,
     f: impl FnOnce(&mut SpiClient<'_>) -> Result<T>,
 ) -> Result<T> {
-    let names: Vec<&str> = PROBE_SETTINGS.iter().map(|(n, _)| *n).collect();
-    let values: Vec<&str> = PROBE_SETTINGS.iter().map(|(_, v)| *v).collect();
-    let saved: Vec<Option<String>> = client
-        .update(
-            "SELECT array_agg(o.old ORDER BY o.i) AS saved,
-                    count(set_config(o.n, o.v, true))
-             FROM (SELECT u.n, u.v, u.i, current_setting(u.n) AS old
-                   FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS u(n, v, i)
-                   OFFSET 0) o",
-            Some(1),
-            &[names.clone().into(), values.into()],
-        )?
-        .first()
-        .get_by_name("saved")?
-        .unwrap_or_default();
-    let result = f(client);
-    let restored = client.update(
-        "SELECT count(set_config(u.n, u.v, true)) FROM unnest($1::text[], $2::text[]) AS u(n, v)",
-        Some(1),
-        &[names.into(), saved.into()],
-    );
-    let value = result?;
-    restored?;
-    Ok(value)
+    with_local_settings(client, &PROBE_SETTINGS, f)
 }
 
 /// Child rows of one table a prune statement deletes at most: with the parents' own cap

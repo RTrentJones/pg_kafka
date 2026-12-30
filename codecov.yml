@@ -91,6 +91,7 @@ ignore:
 # qa1-guard: "src/kafka/metrics.rs"         # write_batch: the SPI flush of the request metrics
 # qa1-guard: "src/kafka/shadow/outbox.rs"   # SpiShadowDb (the rest is tested with a fake DB)
 # qa1-guard: "src/kafka/shadow/primary.rs"  # is_primary(): SELECT NOT pg_is_in_recovery()
+# qa1-guard: "src/kafka/storage/postgres/local_settings.rs"  # with_local_settings (SPI); its restore-on-every-path core is unit-tested
 
 # Comment configuration for PR reviews
 comment:
