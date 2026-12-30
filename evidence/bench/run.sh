@@ -8,7 +8,7 @@ OUT_DIR="${1:-$PWD}"
 WORK="$(mktemp -d)"
 mkdir -p "$OUT_DIR"
 
-( cd "$HERE" && npm install --no-audit --no-fund --loglevel=error ) || echo "::warning::bench npm install failed"
+( cd "$HERE" && npm ci --no-audit --no-fund --loglevel=error ) || echo "::warning::bench npm ci failed"
 
 # Each bench is wrapped in `timeout` (kafkajs keeps the event loop alive — a lingering client hung
 # the first CI run for 6h; the harness now exits explicitly, this is the belt-and-suspenders).

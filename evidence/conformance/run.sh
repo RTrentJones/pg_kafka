@@ -14,7 +14,7 @@ mkdir -p "$OUT_DIR"
 # Every harness is wrapped in `timeout` so a hung client can never stall the pipeline (a missing
 # client just becomes an all-na row in merge). -k sends SIGKILL if it ignores SIGTERM.
 echo "== kafkajs =="
-( cd "$HERE/kafkajs" && npm install --no-audit --no-fund --loglevel=error \
+( cd "$HERE/kafkajs" && npm ci --no-audit --no-fund --loglevel=error \
   && OUT="$WORK/results-kafkajs.json" timeout -k 10 180 node conformance.mjs ) \
   || echo "::warning::kafkajs harness failed"
 

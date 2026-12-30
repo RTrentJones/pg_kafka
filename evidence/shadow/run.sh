@@ -9,7 +9,7 @@ OUT_DIR="${1:-$PWD}"
 WORK="$(mktemp -d)"
 mkdir -p "$OUT_DIR"
 
-( cd "$HERE" && npm install --no-audit --no-fund --loglevel=error ) || echo "::warning::shadow npm install failed"
+( cd "$HERE" && npm ci --no-audit --no-fund --loglevel=error ) || echo "::warning::shadow npm ci failed"
 
 # Wrapped in `timeout` (belt-and-suspenders — kafkajs keeps the event loop alive; the harness exits
 # explicitly). Six scenarios each reload the bgworker config + drive produce/consume, so allow headroom.

@@ -298,7 +298,7 @@ The `Test Suite` job in `.github/workflows/ci.yml` handles the PGC_POSTMASTER co
 
 | Metric | Target | Notes |
 |--------|--------|-------|
-| Project Coverage | 80% (gate 78%) | Testable code only; `codecov.yml` threshold 2% |
+| Project Coverage | 80% (78% with the threshold) | Testable code only; `codecov.yml` threshold 2%; its status is never posted (TEST_STRATEGY.md) |
 | Patch Coverage | 90% (gate 85%) | New/modified code; threshold 5% |
 | Handler Tests | 95%+ | Aspirational; not enforced by `codecov.yml` |
 
