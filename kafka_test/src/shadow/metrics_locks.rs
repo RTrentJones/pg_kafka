@@ -9,7 +9,7 @@
 //! counts and acks left over when shadow mode is switched off are still settled.
 
 use crate::common::{create_admin_client, create_db_client, create_producer, TestResult};
-use crate::setup::TestContext;
+use crate::setup::{SystemGucGuard, TestContext};
 use rdkafka::admin::AdminOptions;
 use rdkafka::config::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -546,6 +546,10 @@ pub async fn test_shadow_backlog_is_settled_with_shadow_mode_off() -> TestResult
     send("warm".to_string()).await?;
     wait_forwarded(db, id, 1, Duration::from_secs(15), "warm-up").await?;
 
+    // Restored by drop guards however the test ends (a runner timeout included): the
+    // switch to its earlier setting, the ack delay unset.
+    let mut mode_guard = None;
+    let mut delay_guard = None;
     let result = async {
         let holder = create_db_client().await?;
         holder
@@ -562,14 +566,24 @@ pub async fn test_shadow_backlog_is_settled_with_shadow_mode_off() -> TestResult
         }
         wait_delivered(db, id, Duration::from_secs(30)).await?;
         println!("Step 1: 20 records delivered while the partition's metrics row is held");
-        set_guc(db, "pg_kafka.shadow_mode_enabled", Some("off")).await?;
+        mode_guard = Some(
+            SystemGucGuard::set(db, "pg_kafka.shadow_mode_enabled", "off")
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("pg_kafka.shadow_mode_enabled could not be set")?,
+        );
         holder.batch_execute("COMMIT").await?;
         println!("Step 2: shadow mode switched off, then the holder committed");
         wait_forwarded(db, id, 21, Duration::from_secs(5), "with shadow mode off").await?;
         println!("Step 3: the 20 deliveries were counted with shadow mode off");
 
         set_guc(db, "pg_kafka.shadow_mode_enabled", Some("on")).await?;
-        set_guc(db, "pg_kafka.test_forward_ack_delay_ms", Some("3000")).await?;
+        delay_guard = Some(
+            SystemGucGuard::set(db, "pg_kafka.test_forward_ack_delay_ms", "3000")
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("pg_kafka.test_forward_ack_delay_ms could not be set")?,
+        );
         send("late-ack".to_string()).await?;
         // Dispatched (its attempt is open) but not acked yet.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -609,8 +623,12 @@ pub async fn test_shadow_backlog_is_settled_with_shadow_mode_off() -> TestResult
     .await
     .map_err(|e| e.to_string());
 
-    set_guc(db, "pg_kafka.test_forward_ack_delay_ms", None).await?;
-    set_guc(db, "pg_kafka.shadow_mode_enabled", Some("on")).await?;
+    if let Some(guard) = delay_guard {
+        guard.restore().await.map_err(|e| e.to_string())?;
+    }
+    if let Some(guard) = mode_guard {
+        guard.restore().await.map_err(|e| e.to_string())?;
+    }
     result?;
 
     ctx.cleanup().await?;

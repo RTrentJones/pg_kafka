@@ -275,6 +275,12 @@ const DELIVERED_INSTANT_SQL: &str = "('epoch'::timestamptz + a * interval '1 mic
 /// the `NOW()` it replaces was.
 const DELIVERED_AT_SQL: &str = "('epoch'::timestamptz + a * interval '1 microsecond')::timestamp";
 
+/// The local times [`earliest_instant_sql`] reads through the time zone: two days
+/// inside the ends of the `TIMESTAMP` range (4713-11-24 BC to 294276-12-31), so a day's
+/// shift and a zone's offset (at most a day) stay inside it.
+const EARLIEST_SAFE_LOCAL: &str = "timestamp '4713-11-27 00:00:00 BC'";
+const LATEST_SAFE_LOCAL: &str = "timestamp '294276-12-29 00:00:00'";
+
 /// The earliest instant the local time `col` (a `TIMESTAMP` in the session's time zone)
 /// can stand for. When the clocks go back, the local times of the hour before the change
 /// come round again, and Postgres reads such a time as the later of its two instants;
@@ -282,6 +288,19 @@ const DELIVERED_AT_SQL: &str = "('epoch'::timestamptz + a * interval '1 microsec
 /// that offset gives back the same local time, else as Postgres reads it. (`interval
 /// '24 hours'` is a fixed length; `interval '1 day'` added to a `timestamptz` keeps the
 /// local time across a change instead.)
+///
+/// Postgres reads a repeated local time as the later instant, so the day-before
+/// candidate is the one that finds the earlier for an ordinary change; the day-after one
+/// can only do so when the offset of the next day is the larger one again, i.e. when
+/// the clocks went forward again within a day of going back. That takes two changes
+/// within a day; rather than prove that no zone's history in the tz database has them,
+/// it stays: it costs a time zone lookup only when the common case (a later local time)
+/// does not decide.
+///
+/// A value within two days of either end of the `TIMESTAMP` range (an operator's
+/// `UPDATE`, `infinity`) is read as the infinity on its side: the shifted candidates
+/// would fall outside the range, and the ERROR would fail the whole write of the
+/// counts, every partition of its chunk, on every attempt.
 fn earliest_instant_sql(col: &str) -> String {
     let candidate = |shifted: &str, back: &str| {
         format!(
@@ -290,7 +309,10 @@ fn earliest_instant_sql(col: &str) -> String {
         )
     };
     format!(
-        "LEAST({col}::timestamptz, {}, {})",
+        "CASE WHEN {col} NOT BETWEEN {EARLIEST_SAFE_LOCAL} AND {LATEST_SAFE_LOCAL} \
+         THEN CASE WHEN {col} < {EARLIEST_SAFE_LOCAL} THEN timestamptz '-infinity' \
+         ELSE timestamptz 'infinity' END \
+         ELSE LEAST({col}::timestamptz, {}, {}) END",
         candidate("- interval '1 day'", "+ interval '24 hours'"),
         candidate("+ interval '1 day'", "- interval '24 hours'"),
     )
@@ -1183,6 +1205,44 @@ impl SpiShadowDb {
     }
 }
 
+/// The SQLSTATE of an error code (`MAKE_SQLSTATE` packs its five characters six bits
+/// each, the first lowest).
+fn sqlstate(code: i64) -> String {
+    (0..5)
+        .map(|i| char::from(b'0' + u8::try_from((code >> (6 * i)) & 0x3F).unwrap_or(0)))
+        .collect()
+}
+
+/// A Postgres ERROR caught as a panic, as `message (SQLSTATE)`, unless it is a lock wait
+/// that ran out (`None`: the caller tells those apart by the error itself).
+fn readable_error(payload: &(dyn std::any::Any + Send)) -> Option<String> {
+    use pgrx::pg_sys::panic::CaughtError;
+    use pgrx::PgSqlErrorCode;
+    let report = match payload.downcast_ref::<CaughtError>()? {
+        CaughtError::PostgresError(r)
+        | CaughtError::ErrorReport(r)
+        | CaughtError::RustPanic { ereport: r, .. } => r,
+    };
+    let code = report.sql_error_code();
+    (code != PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE)
+        .then(|| format!("{} ({})", report.message(), sqlstate(code as i64)))
+}
+
+/// Run the statements of a `kafka.shadow_metrics` write. A Postgres ERROR they raise
+/// unwinds on (the worker's subtransaction catches it and rolls the step back) with its
+/// message and SQLSTATE as the payload, so the WARNING that reports the step says e.g.
+/// `permission denied for table shadow_metrics (42501)` rather than a dump of the
+/// error's fields. A lock timeout unwinds unchanged.
+fn readable_errors<T>(f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(payload) => match readable_error(payload.as_ref()) {
+            Some(message) => std::panic::resume_unwind(Box::new(message)),
+            None => std::panic::resume_unwind(payload),
+        },
+    }
+}
+
 impl ShadowDb for SpiShadowDb {
     fn shadow_mode_enabled(&self) -> bool {
         crate::config::SHADOW_MODE_ENABLED.get()
@@ -1259,20 +1319,22 @@ impl ShadowDb for SpiShadowDb {
         if deltas.is_empty() {
             return Ok(added);
         }
-        Spi::connect_mut(|client| {
-            let table = client.update(&add_metrics_sql(), None, &metrics_delta_args(deltas))?;
-            for row in table {
-                let key = (
-                    row.get_by_name("topic_id")?.unwrap_or(0),
-                    row.get_by_name("partition_id")?.unwrap_or(0),
-                );
-                if row.get_by_name("missing")?.unwrap_or(false) {
-                    added.missing.push(key);
-                } else {
-                    added.written.push(key);
+        readable_errors(|| {
+            Spi::connect_mut(|client| {
+                let table = client.update(&add_metrics_sql(), None, &metrics_delta_args(deltas))?;
+                for row in table {
+                    let key = (
+                        row.get_by_name("topic_id")?.unwrap_or(0),
+                        row.get_by_name("partition_id")?.unwrap_or(0),
+                    );
+                    if row.get_by_name("missing")?.unwrap_or(false) {
+                        added.missing.push(key);
+                    } else {
+                        added.written.push(key);
+                    }
                 }
-            }
-            Ok(added)
+                Ok(added)
+            })
         })
     }
 
@@ -1281,35 +1343,40 @@ impl ShadowDb for SpiShadowDb {
         if deltas.is_empty() {
             return Ok(Vec::new());
         }
-        Spi::connect_mut(|client| {
-            let table = client.update(&insert_metrics_sql(), None, &metrics_delta_args(deltas))?;
-            let mut settled = Vec::with_capacity(table.len());
-            for row in table {
-                settled.push((
-                    row.get_by_name("topic_id")?.unwrap_or(0),
-                    row.get_by_name("partition_id")?.unwrap_or(0),
-                ));
-            }
-            Ok(settled)
+        readable_errors(|| {
+            Spi::connect_mut(|client| {
+                let table =
+                    client.update(&insert_metrics_sql(), None, &metrics_delta_args(deltas))?;
+                let mut settled = Vec::with_capacity(table.len());
+                for row in table {
+                    settled.push((
+                        row.get_by_name("topic_id")?.unwrap_or(0),
+                        row.get_by_name("partition_id")?.unwrap_or(0),
+                    ));
+                }
+                Ok(settled)
+            })
         })
     }
 
     fn delete_orphan_metrics(&self) -> Result<OrphansDeleted> {
         use pgrx::prelude::*;
-        Spi::connect_mut(|client| {
-            let table = client.update(
-                DELETE_ORPHAN_METRICS_SQL,
-                Some(1),
-                &[ORPHAN_METRICS_BATCH.into()],
-            )?;
-            let row = table.first();
-            let count = |name: &str| -> Result<u64> {
-                let n: i64 = row.get_by_name(name)?.unwrap_or(0);
-                Ok(u64::try_from(n).unwrap_or(0))
-            };
-            Ok(OrphansDeleted {
-                found: count("found")?,
-                deleted: count("deleted")?,
+        readable_errors(|| {
+            Spi::connect_mut(|client| {
+                let table = client.update(
+                    DELETE_ORPHAN_METRICS_SQL,
+                    Some(1),
+                    &[ORPHAN_METRICS_BATCH.into()],
+                )?;
+                let row = table.first();
+                let count = |name: &str| -> Result<u64> {
+                    let n: i64 = row.get_by_name(name)?.unwrap_or(0);
+                    Ok(u64::try_from(n).unwrap_or(0))
+                };
+                Ok(OrphansDeleted {
+                    found: count("found")?,
+                    deleted: count("deleted")?,
+                })
             })
         })
     }
@@ -1596,7 +1663,7 @@ impl ShadowDb for SpiShadowDb {
         match result {
             Ok(configs) => Some(configs),
             Err(e) => {
-                tracing::warn!("Shadow: failed to read kafka.shadow_config: {e:?}");
+                tracing::warn!("Shadow: failed to read kafka.shadow_config: {e}");
                 None
             }
         }
@@ -1717,6 +1784,40 @@ mod tests {
             !returning.contains("SELECT"),
             "no subquery per claimed row in RETURNING: {returning}"
         );
+    }
+
+    #[test]
+    fn an_error_code_reads_as_its_sqlstate() {
+        use pgrx::PgSqlErrorCode;
+        assert_eq!(
+            sqlstate(PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE as i64),
+            "42501"
+        );
+        assert_eq!(
+            sqlstate(PgSqlErrorCode::ERRCODE_LOCK_NOT_AVAILABLE as i64),
+            "55P03"
+        );
+        assert_eq!(
+            sqlstate(PgSqlErrorCode::ERRCODE_DATETIME_FIELD_OVERFLOW as i64),
+            "22008"
+        );
+        // A payload that is no Postgres error is left as it is.
+        assert_eq!(readable_error(&"a plain panic"), None);
+    }
+
+    /// The far ends of the TIMESTAMP range are read as infinity before any shift by a
+    /// day, which would raise an ERROR there (round 18: one row set to 294276-12-31
+    /// failed every write of its chunk).
+    #[test]
+    fn the_earliest_instant_reads_the_ends_of_the_range_as_infinity() {
+        let sql = earliest_instant_sql("c");
+        let guard = sql.find("NOT BETWEEN").expect("the range is checked");
+        let shift = sql
+            .find("interval '1 day'")
+            .expect("the candidates shift a day");
+        assert!(guard < shift, "checked before any shift: {sql}");
+        assert!(sql.contains("timestamptz 'infinity'"));
+        assert!(sql.contains("timestamptz '-infinity'"));
     }
 
     /// `due_parts` finds a partition's first due row with an ordered LATERAL ... LIMIT 1

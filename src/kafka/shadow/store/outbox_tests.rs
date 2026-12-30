@@ -104,7 +104,7 @@ fn drain_at(h: &Harness, now: Instant) -> usize {
 
 /// A while after a write that found every row held: the next write is due.
 fn after_the_pause() -> Instant {
-    Instant::now() + crate::kafka::shadow::metrics_pacing::COUNTS_RETRY_PAUSE
+    Instant::now() + COUNTS_RETRY_PAUSE
 }
 
 /// The requests run so far count as committed (their batch committed), as after the
@@ -1309,16 +1309,17 @@ fn a_held_metrics_row_keeps_its_counts_for_a_later_tick() {
         assert_eq!(s.tracking[&RowKey::new(T, 0, 100)].external_offset, Some(1));
     }
 
-    // Released: a tick that rolls back (its commit never reported) writes the counts,
-    // the next one writes them again (the rollback undid the first write), and the one
-    // after that has nothing left to write.
+    // Released: once the held row's pause is over, a tick that rolls back (its commit
+    // never reported) writes the counts, the next one writes them again (the rollback
+    // undid the first write), and the one after that has nothing left to write.
     h.store.db().state().held_metrics.clear();
+    let later = after_the_pause() + COUNTS_RETRY_PAUSE;
     h.store.drain_forward_acks();
-    assert_eq!(h.store.write_metrics(run_step), None);
+    assert_eq!(h.store.write_metrics_at(later, run_step), None);
     assert!(h.store.db().state().metrics.contains_key(&(T, 0)));
     h.store.db().state().metrics.remove(&(T, 0));
-    drain(&h);
-    drain(&h);
+    drain_at(&h, later);
+    drain_at(&h, later);
     let s = h.store.db().state();
     assert_eq!(s.metrics[&(T, 0)].messages_skipped, skipped);
     assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 1);
@@ -1449,6 +1450,181 @@ fn a_write_that_finds_every_row_held_waits_before_the_next() {
     let s = h.store.db().state();
     assert_eq!(s.metrics_calls.0, calls + 1);
     assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 13, "counted once");
+}
+
+/// Counts for partitions `ps` of topic T waiting in memory, `forwarded` each, and a row
+/// for each in the table.
+fn unwritten_with_rows(h: &Harness, ps: impl IntoIterator<Item = i32>, forwarded: i64) {
+    let mut unwritten = lock(&h.store.unwritten_metrics);
+    let mut s = h.store.db().state();
+    for p in ps {
+        unwritten.insert(
+            (T, p),
+            MetricsDelta {
+                forwarded,
+                ..MetricsDelta::default()
+            },
+        );
+        s.metrics.entry((T, p)).or_default();
+    }
+}
+
+/// Rows held by another transaction beside a partition whose counts keep flowing: the
+/// write that finds them held still settles the free partition, so it is no "every row
+/// held" write, but each held row is probed again only after COUNTS_RETRY_PAUSE, not on
+/// every tick (round 18: re-probed every tick, plain Produce lost 13-31 % of its
+/// throughput). The free partition is written every tick meanwhile, and the held ones'
+/// counts, kept in memory, are written exactly once when the rows are free.
+#[test]
+fn held_rows_beside_flowing_counts_are_probed_once_a_pause() {
+    use crate::kafka::shadow::metrics_pacing::COUNTS_RETRY_PAUSE;
+    let h = async_harness(64);
+    let t0 = Instant::now();
+    // The first write also runs the worker's first orphan sweep; let it.
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 0), t0), None);
+    unwritten_with_rows(&h, 1..=50, 2);
+    h.store
+        .db()
+        .state()
+        .held_metrics
+        .extend((1..=50).map(|p| (T, p)));
+
+    // Twenty ticks inside one pause, each delivering a record of partition 0.
+    for i in 1..=20 {
+        let now = t0 + Duration::from_millis(i * 10);
+        assert_eq!(
+            deliver_at(&h, RowKey::new(T, 0, i64::try_from(i).unwrap()), now),
+            None
+        );
+    }
+    {
+        let s = h.store.db().state();
+        assert_eq!(
+            s.metrics[&(T, 0)].messages_forwarded,
+            21,
+            "written every tick"
+        );
+        for p in 1..=50 {
+            assert_eq!(
+                s.held_metrics_probes.get(&(T, p)).copied(),
+                Some(1),
+                "partition {p}: held, probed once inside the pause"
+            );
+        }
+    }
+    // After the pause they are probed again, once.
+    let t1 = t0 + Duration::from_millis(10) + COUNTS_RETRY_PAUSE;
+    for i in 21..=30 {
+        assert_eq!(deliver_at(&h, RowKey::new(T, 0, i), t1), None);
+    }
+    assert!(h
+        .store
+        .db()
+        .state()
+        .held_metrics_probes
+        .values()
+        .all(|n| *n == 2));
+
+    // Released: written once the pause is over, exactly once.
+    h.store.db().state().held_metrics.clear();
+    let t2 = t1 + COUNTS_RETRY_PAUSE;
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 31), t2), None);
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 32), t2), None);
+    let s = h.store.db().state();
+    assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 33);
+    for p in 1..=50 {
+        assert_eq!(s.metrics[&(T, p)].messages_forwarded, 2, "partition {p}");
+    }
+    drop(s);
+    assert!(lock(&h.store.unwritten_metrics).is_empty());
+}
+
+/// A held row whose write rolled back (the tick's COMMIT failed, or an ERROR) is still
+/// paused: the pause records what the probe saw, not what the tick wrote. A forgotten
+/// schema forgets the pauses (a re-created topic reuses the ids).
+#[test]
+fn a_held_rows_pause_survives_a_rolled_back_tick_and_not_a_dropped_schema() {
+    let h = async_harness(64);
+    let t0 = Instant::now();
+    assert_eq!(deliver_at(&h, RowKey::new(T, 0, 0), t0), None);
+    unwritten_with_rows(&h, [0, 1], 2);
+    h.store.db().state().held_metrics.insert((T, 1));
+    // A tick that rolls back (its commit is never reported): undo its write.
+    let before = h.store.db().state().metrics.clone();
+    h.store.drain_forward_acks();
+    assert_eq!(h.store.write_metrics_at(t0, run_step), None);
+    h.store.db().state().metrics = before;
+    // The next ticks write partition 0 again and leave the held row alone.
+    for ms in 1..=3 {
+        drain_at(&h, t0 + Duration::from_millis(ms));
+    }
+    {
+        let s = h.store.db().state();
+        assert_eq!(s.metrics[&(T, 0)].messages_forwarded, 3, "counted once");
+        assert_eq!(s.held_metrics_probes[&(T, 1)], 1, "probed once");
+    }
+    h.store.forget_dropped_schema();
+    assert!(lock(&h.store.unwritten_metrics).is_empty());
+    unwritten_with_rows(&h, [1], 5);
+    h.store.db().state().held_metrics.clear();
+    drain_at(&h, t0 + Duration::from_millis(4));
+    assert_eq!(
+        h.store.db().state().metrics[&(T, 1)].messages_forwarded,
+        5,
+        "the new schema's partition is not paused"
+    );
+}
+
+/// A chunk whose write keeps failing (a count the statement cannot store makes it
+/// raise an ERROR) is passed after COUNTS_FAILURES_BEFORE_SKIP attempts in a row, its
+/// counts kept in memory: the other partitions' counts are written meanwhile (round 18:
+/// the cursor moved only on success, so the same chunk was retried forever and nothing
+/// else was written). Once the cause is gone, everything is written exactly once.
+#[test]
+fn a_chunk_that_keeps_failing_is_passed_and_keeps_its_counts() {
+    use crate::kafka::shadow::metrics_pacing::COUNTS_FAILURES_BEFORE_SKIP;
+    let h = async_harness(64);
+    let partitions = i32::try_from(COUNTS_WRITE_CHUNK * 2 + COUNTS_WRITE_CHUNK / 2).unwrap();
+    unwritten_with_rows(&h, 0..partitions, 3);
+    h.store.db().state().poisoned_metrics.insert((T, 5));
+    let written = |h: &Harness| -> usize {
+        let s = h.store.db().state();
+        (0..partitions)
+            .filter(|p| s.metrics[&(T, *p)].messages_forwarded == 3)
+            .count()
+    };
+    let mut now = Instant::now();
+    let mut warnings = 0;
+    for _ in 0..COUNTS_FAILURES_BEFORE_SKIP {
+        h.store.drain_forward_acks();
+        warnings += usize::from(h.store.write_metrics_at(now, run_step).is_some());
+        h.store.commit_applied_acks();
+        now += COUNTS_RETRY_PAUSE;
+    }
+    assert_eq!(written(&h), 0, "the first chunk failed");
+    assert!(warnings >= 1, "and was logged");
+    // The rotation goes on past each chunk holding the failing partition: within a
+    // few rounds only the partitions of such a chunk are left.
+    for _ in 0..20 {
+        drain_at(&h, now);
+        now += COUNTS_RETRY_PAUSE;
+    }
+    {
+        let unwritten = lock(&h.store.unwritten_metrics);
+        assert!(unwritten.contains_key(&(T, 5)), "its counts are kept");
+        assert!(
+            unwritten.len() <= COUNTS_WRITE_CHUNK,
+            "the partitions not sharing its chunk are written ({} left)",
+            unwritten.len()
+        );
+        assert!(unwritten.values().all(|d| d.forwarded == 3));
+    }
+    // Fixed: everything is written, once.
+    h.store.db().state().poisoned_metrics.clear();
+    drain_at(&h, now);
+    drain_at(&h, now);
+    assert_eq!(written(&h), usize::try_from(partitions).unwrap());
+    assert!(lock(&h.store.unwritten_metrics).is_empty());
 }
 
 /// One delivery of `key` applied by a committed tick whose metrics write runs at `now`.

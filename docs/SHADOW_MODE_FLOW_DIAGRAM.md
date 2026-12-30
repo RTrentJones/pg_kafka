@@ -382,7 +382,9 @@ own outcome is decided, so the write has no say in when the next tick runs or wh
 is up to three steps, each in a subtransaction of its own under a `lock_timeout` of 1 ms:
 
 1. Add the counts to the partitions' existing rows, each locked `FOR UPDATE SKIP LOCKED`. A row
-   another session holds is skipped and its counts stay in memory until a write finds it free.
+   another session holds is skipped and its counts stay in memory until a write finds it free;
+   the writes leave it out for a second after finding it held, so a held row is probed about
+   once a second however often the other partitions' counts are written.
    A write covers at most 1,000 partitions (about 13 ms on the test host), the next in key order after where the
    last one ended, wrapping round, each partition's counts whole; the others wait in memory for
    the next ticks. So after a long hold over many partitions the catch-up is spread over ticks
@@ -400,20 +402,30 @@ What can be held, and what it costs:
 |-------------------------|-----------|-----------------------|
 | `LOCK TABLE` in ACCESS SHARE, ROW SHARE, ROW EXCLUSIVE or SHARE UPDATE EXCLUSIVE mode (also autovacuum, `ANALYZE`, `REINDEX CONCURRENTLY`) | Not affected (no conflict with the write's ROW EXCLUSIVE) | None |
 | `LOCK TABLE` in SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE or ACCESS EXCLUSIVE mode; `VACUUM FULL`, `ALTER TABLE`, `TRUNCATE`, `REINDEX`; any of them queued behind a reader's open transaction | Step 1 gives up after 1 ms; every count stays in memory | 1 ms per attempt, one attempt a second |
-| A partition's row (`SELECT ... FOR UPDATE`, `UPDATE`, `DELETE` in an open transaction) | That partition is skipped; the others are written | None; a write that found every row it was to update held waits a second before the next, as after a failure |
+| A partition's row (`SELECT ... FOR UPDATE`, `UPDATE`, `DELETE` in an open transaction) | That partition is skipped, and left out of the writes for a second; the others are written | One probe of each held row a second (about 7 ms for 1,000 held rows on the test host); a write that found every row it was to update held waits a second before the next, as after a failure |
 | A row inserted by an open transaction for a partition that has counts and no row yet | Step 2 gives up after 1 ms; the partitions that have a row are written by step 1 | 1 ms per attempt, one attempt a second |
 
 A write that failed (a lock wait that ran out, or any other error) is tried again one second
 later, not at the next tick, and is logged at the 1st, 2nd, 4th, 8th... failure in a row
-(`Shadow metrics: counts not written ...`). So whatever is held on the table, for however long,
-the acks are applied and the records claimed and forwarded as if nothing were, sync-mode responses
+(`Shadow metrics: counts not written ...`, with the error's message and SQLSTATE, or that a lock
+wait ran out). After three failed writes in a row the next one starts after the partitions the
+failing one covered, whose counts stay in memory and come round again in their turn: a partition
+whose counts make the statement fail (none should) holds back only the partitions written with it
+(all of them while there are no more than a write covers). So whatever is held on the table, for
+however long, the acks are applied and the records claimed and forwarded as if nothing were, sync-mode responses
 are released as usual, and the counters catch up, exactly once, within about a second of the
 holder's commit or rollback (more partitions than a write covers: a write a tick, 250 ms, after
 that). `last_forwarded_at` is when the forwarder learned of the partition's latest delivery, not
 when its count reached the table. It is a `TIMESTAMP`, local time in the worker's `TimeZone`, and
 moves only to a later delivery, compared as instants: when the clocks go back, a later delivery
 has an earlier local time, and the column follows it (a stored time from the repeated hour is taken
-as the earlier of the two instants it can stand for).
+as the earlier of the two instants it can stand for). Changing the worker's `TimeZone` while it
+runs (a reload) reinterprets the stored local times: after a change westward (to a zone whose
+offset is lower, e.g. from `Asia/Tokyo` to `UTC`) a stored time reads as a later instant than it
+was, and `last_forwarded_at` does not move until a delivery is later than that, i.e. it stays
+frozen for the difference of the offsets (9 hours in that example); after a change eastward it
+moves at the next delivery. Set `TimeZone` once, or `UPDATE kafka.shadow_metrics SET
+last_forwarded_at = NULL` after a change (the next delivery sets it).
 
 The table has no foreign key to `kafka.topics`, and DeleteTopics does not touch it (a delete inside
 the request would wait for a held row, on the DB thread). The worker removes the rows of deleted

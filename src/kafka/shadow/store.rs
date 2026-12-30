@@ -52,7 +52,9 @@
 
 use super::config::{SyncMode, TopicConfigCache, TopicShadowConfig, WriteMode};
 use super::license::LicenseValidator;
-use super::metrics_pacing::{next_counts_chunk, CountsPause, OrphanSweep, COUNTS_WRITE_CHUNK};
+use super::metrics_pacing::{
+    next_counts_chunk, CountsPause, HeldRows, OrphanSweep, COUNTS_RETRY_PAUSE, COUNTS_WRITE_CHUNK,
+};
 use super::outbox::{
     MetricsDelta, MetricsDeltas, OrphansDeleted, OutboxClaim, ShadowDb, SpiShadowDb,
     OUTBOX_MAX_BACKOFF_MS,
@@ -211,6 +213,9 @@ pub struct ShadowStore<S: KafkaStore, D: ShadowDb = SpiShadowDb> {
     /// Where the last counts write's chunk ended: the next one starts after it
     /// (`metrics_pacing::next_counts_chunk`).
     counts_cursor: Mutex<Option<(i32, i32)>>,
+    /// Partitions whose row a write found held by another transaction: the writes leave
+    /// them out until their pause is over (`metrics_pacing::HeldRows`).
+    held_rows: Mutex<HeldRows>,
     /// When the rows of deleted topics are next removed from `kafka.shadow_metrics`.
     orphan_sweep: Mutex<OrphanSweep>,
     /// The schema epoch: moved by [`forget_dropped_schema`](Self::forget_dropped_schema).
@@ -258,6 +263,11 @@ struct StagedMetrics {
     /// Partitions whose row another transaction holds (the update step skipped it):
     /// their counts wait in memory.
     held: usize,
+    /// The update step took a chunk (set before its statement runs).
+    chunk_taken: bool,
+    /// Where that chunk ends: the cursor moves there when the step succeeds, or after it
+    /// failed `COUNTS_FAILURES_BEFORE_SKIP` times in a row.
+    chunk_last: Option<(i32, i32)>,
     /// What the orphan sweep found, if it ran.
     swept: Option<OrphansDeleted>,
 }
@@ -350,6 +360,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
             staged_metrics: Mutex::new(StagedMetrics::default()),
             counts_pause: Mutex::new(CountsPause::default()),
             counts_cursor: Mutex::new(None),
+            held_rows: Mutex::new(HeldRows::default()),
             orphan_sweep: Mutex::new(OrphanSweep::new(Instant::now())),
             epoch: AtomicU64::new(0),
             reset_pending: AtomicBool::new(false),
@@ -588,7 +599,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         }
         if let Err(e) = self.db.insert_outbox_rows(&rows) {
             tracing::warn!(
-                "Shadow: failed to write {} outbox row(s) for topic_id={topic_id} partition={partition_id}: {e:?}",
+                "Shadow: failed to write {} outbox row(s) for topic_id={topic_id} partition={partition_id}: {e}",
                 rows.len()
             );
             return;
@@ -895,6 +906,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         lock(&self.unwritten_metrics).clear();
         *lock(&self.staged_metrics) = StagedMetrics::default();
         *lock(&self.counts_pause) = CountsPause::default();
+        lock(&self.held_rows).clear();
         self.forget_dead_flags_sync();
         self.acks_only_not_attempted.store(false, Ordering::Relaxed);
         self.reset_pending.store(true, Ordering::Relaxed);
@@ -1103,7 +1115,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 held.extend(applied.held);
             }
             Err(e) => {
-                tracing::warn!("Shadow: failed to apply delivery acks (retried): {:?}", e);
+                tracing::warn!("Shadow: failed to apply delivery acks (retried): {e}");
                 delivered_ok = false;
             }
         }
@@ -1135,7 +1147,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 held.extend(applied.held);
             }
             Err(e) => {
-                tracing::warn!("Shadow: failed to apply failure acks (retried): {:?}", e);
+                tracing::warn!("Shadow: failed to apply failure acks (retried): {e}");
                 failed_ok = false;
             }
         }
@@ -1143,10 +1155,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         match self.db.apply_not_attempted(&not_attempted) {
             Ok(applied) => held.extend(applied.held),
             Err(e) => {
-                tracing::warn!(
-                    "Shadow: failed to apply not-attempted acks (retried): {:?}",
-                    e
-                );
+                tracing::warn!("Shadow: failed to apply not-attempted acks (retried): {e}");
                 not_attempted_ok = false;
             }
         }
@@ -1200,7 +1209,8 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         *lock(&self.staged_metrics) = StagedMetrics::default();
         let mut warnings: Vec<String> = Vec::new();
         if self.counts_write_due(now) {
-            let mut result = run(&mut || self.add_metrics_to_db());
+            let added = run(&mut || self.add_metrics_to_db(now));
+            let mut result = added.clone();
             if result.is_ok() && !lock(&self.staged_metrics).missing.is_empty() {
                 result = run(&mut || self.insert_missing_metrics());
             }
@@ -1214,12 +1224,24 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                     }
                 }
                 Err(e) => {
-                    if lock(&self.counts_pause).failed(now) {
+                    let (log, skip) = {
+                        let mut pause = lock(&self.counts_pause);
+                        (pause.failed(now), pause.skip_failed_chunk())
+                    };
+                    if log {
                         warnings.push(format!(
                             "counts not written to kafka.shadow_metrics (kept in memory, \
                              retried every {} s): {e}",
-                            super::metrics_pacing::COUNTS_RETRY_PAUSE.as_secs()
+                            COUNTS_RETRY_PAUSE.as_secs()
                         ));
+                    }
+                    // The update step failed: after a few failures in a row the next
+                    // write starts after its chunk, which keeps its counts.
+                    if added.is_err() && skip {
+                        let staged = lock(&self.staged_metrics);
+                        if staged.chunk_taken {
+                            *lock(&self.counts_cursor) = staged.chunk_last;
+                        }
                     }
                 }
             }
@@ -1261,21 +1283,30 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
     /// not written yet and the tick's acks'), the next in key order after where the
     /// last write ended (`next_counts_chunk`). Each partition's counts are taken whole;
     /// the others' stay in `unwritten_metrics` (the tick's acks' join them once the
-    /// tick commits) for the next ticks.
-    fn add_metrics_to_db(&self) -> bool {
+    /// tick commits) for the next ticks. Partitions whose row a write found held within
+    /// the last `COUNTS_RETRY_PAUSE` are left out (`held_rows`), so a held row is probed
+    /// about once a pause however often the others are written; the rows this write
+    /// finds held join them.
+    fn add_metrics_to_db(&self, now: Instant) -> bool {
         if !self.db.settings().metrics_enabled {
             lock(&self.unwritten_metrics).clear();
             return true;
         }
         let (deltas, last): (MetricsDeltas, _) = {
+            let mut held_rows = lock(&self.held_rows);
+            held_rows.expire(now);
             let unwritten = lock(&self.unwritten_metrics);
             let staged_acks = lock(&self.staged_acks);
             let acks = staged_acks.as_ref().map(|staged| &staged.metrics);
-            let keys = unwritten.keys().copied().chain(
-                acks.into_iter()
-                    .flat_map(|acks| acks.keys().copied())
-                    .filter(|key| !unwritten.contains_key(key)),
-            );
+            let keys = unwritten
+                .keys()
+                .copied()
+                .chain(
+                    acks.into_iter()
+                        .flat_map(|acks| acks.keys().copied())
+                        .filter(|key| !unwritten.contains_key(key)),
+                )
+                .filter(|key| held_rows.is_empty() || !held_rows.paused(*key));
             let chunk = next_counts_chunk(keys, *lock(&self.counts_cursor), COUNTS_WRITE_CHUNK);
             let deltas = chunk
                 .keys
@@ -1293,9 +1324,27 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
         if deltas.is_empty() {
             return true;
         }
+        {
+            let mut staged = lock(&self.staged_metrics);
+            staged.chunk_taken = true;
+            staged.chunk_last = last;
+        }
         match self.db.add_metrics(&sorted_deltas(&deltas, None)) {
             Ok(added) => {
                 *lock(&self.counts_cursor) = last;
+                if added.written.len() + added.missing.len() < deltas.len() {
+                    // The rows the update skipped are held: leave them out for a pause.
+                    let seen: HashSet<(i32, i32)> = added
+                        .written
+                        .iter()
+                        .chain(&added.missing)
+                        .copied()
+                        .collect();
+                    lock(&self.held_rows).held(
+                        deltas.keys().copied().filter(|key| !seen.contains(key)),
+                        now,
+                    );
+                }
                 let mut staged = lock(&self.staged_metrics);
                 staged.held = deltas
                     .len()
@@ -1306,7 +1355,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 true
             }
             Err(e) => {
-                tracing::warn!("Shadow: failed to write kafka.shadow_metrics (retried): {e:?}");
+                tracing::warn!("Shadow: failed to write kafka.shadow_metrics (retried): {e}");
                 false
             }
         }
@@ -1325,9 +1374,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 true
             }
             Err(e) => {
-                tracing::warn!(
-                    "Shadow: failed to insert kafka.shadow_metrics rows (retried): {e:?}"
-                );
+                tracing::warn!("Shadow: failed to insert kafka.shadow_metrics rows (retried): {e}");
                 false
             }
         }
@@ -1347,7 +1394,7 @@ impl<S: KafkaStore, D: ShadowDb> ShadowStore<S, D> {
                 true
             }
             Err(e) => {
-                tracing::warn!("Shadow: kafka.shadow_metrics orphan sweep failed (retried): {e:?}");
+                tracing::warn!("Shadow: kafka.shadow_metrics orphan sweep failed (retried): {e}");
                 false
             }
         }

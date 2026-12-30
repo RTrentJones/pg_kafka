@@ -29,8 +29,11 @@ const CONTROL_PARTITIONS: i32 = 1_000;
 const TOPICS: i32 = 3;
 const PARTITIONS_PER_TOPIC: i32 = 10_000;
 /// The longest Produce during the measured catch-up may take this many times the
-/// longest during the control's. Before the change the measured catch-up was one
-/// write of 30,000 partitions (about 30 times the control's).
+/// longest of as many Produce requests during and after the control's catch-up (like
+/// with like: the longest of ~1,100 requests against the longest of ~1,100, not of the
+/// 13-98 the control's catch-up alone lasts; that comparison reached 2.7x on correct
+/// code). Before the chunked writes the measured catch-up was one write of 30,000
+/// partitions (95x in round 17).
 const ALLOWED_RATIO: u32 = 3;
 
 fn sampled_config() -> ShadowTopicConfig {
@@ -83,9 +86,9 @@ async fn skipped(db: &Client, ids: &[i32]) -> Result<(i64, i64, i64, i64), DynEr
 
 /// One phase: with `kafka.shadow_metrics` locked, one record to every partition of
 /// `topics`; then the lock is released and Produce requests to `probe` are sent one
-/// after the other until every count is in the table. Returns the longest of them and
-/// how long the catch-up took. Asserts the counts are exact: one row per partition,
-/// each holding 1.
+/// after the other until every count is in the table and at least `min_probes` were
+/// sent. Returns the longest of them, how long the catch-up took and how many were
+/// sent. Asserts the counts are exact: one row per partition, each holding 1.
 async fn catch_up(
     db: &Client,
     bulk: &FutureProducer,
@@ -93,6 +96,7 @@ async fn catch_up(
     probe_topic: &str,
     topics: &[(String, i32, i32)],
     what: &str,
+    min_probes: usize,
 ) -> Result<(Duration, Duration, usize), DynError> {
     let holder = create_db_client().await?;
     holder
@@ -134,7 +138,9 @@ async fn catch_up(
     let mut longest = Duration::ZERO;
     let mut probes = 0usize;
     let mut last_check = Instant::now();
-    let caught_up = loop {
+    let mut took = Vec::new();
+    let mut caught_up = None;
+    while caught_up.is_none() || probes < min_probes {
         let started = Instant::now();
         probe
             .send(
@@ -143,22 +149,23 @@ async fn catch_up(
             )
             .await
             .map_err(|(e, _)| e)?;
+        took.push(started.elapsed());
         longest = longest.max(started.elapsed());
         probes += 1;
-        if last_check.elapsed() >= Duration::from_millis(100) {
+        if caught_up.is_none() && last_check.elapsed() >= Duration::from_millis(100) {
             last_check = Instant::now();
             let (sum, _, _, _) = skipped(db, &ids).await?;
             if sum > expected {
                 return Err(format!("{what}: {sum} counted, {expected} sent").into());
             }
             if sum == expected {
-                break released.elapsed();
-            }
-            if released.elapsed() > Duration::from_secs(120) {
+                caught_up = Some(released.elapsed());
+            } else if released.elapsed() > Duration::from_secs(120) {
                 return Err(format!("{what}: {sum} of {expected} counted after 120 s").into());
             }
         }
-    };
+    }
+    let caught_up = caught_up.unwrap_or_default();
     let (sum, rows, least, most) = skipped(db, &ids).await?;
     if (sum, rows, least, most) != (expected, expected, 1, 1) {
         return Err(format!(
@@ -167,9 +174,11 @@ async fn catch_up(
         )
         .into());
     }
+    took.sort_unstable();
     println!(
-        "  {what}: counted in {caught_up:?}; {probes} Produce requests meanwhile, the \
-         longest {longest:?}"
+        "  {what}: counted in {caught_up:?}; {probes} Produce requests from the release, \
+         the longest {longest:?}, p99 {:?}",
+        took[took.len() * 99 / 100]
     );
     Ok((longest, caught_up, probes))
 }
@@ -182,15 +191,16 @@ async fn catch_up(
 /// 30,000 partitions took about half a second, every request behind it waiting. Now a
 /// write covers a bounded chunk of partitions and the rest follow in later ticks.
 ///
-/// Phases: a control whose catch-up is one chunk ([`CONTROL_PARTITIONS`] partitions of
-/// one topic) and a catch-up 30 times its size (3 topics of 10,000 partitions). In
+/// Phases: a catch-up of 30 chunks (3 topics of 10,000 partitions), then a control
+/// whose catch-up is one chunk ([`CONTROL_PARTITIONS`] partitions of one topic). In
 /// each, with the table locked `IN SHARE MODE`, one sampled-out record is sent to every
 /// partition, the lock is released, and Produce requests to a plain topic are sent one
-/// after the other until the counts are in the table.
+/// after the other until the counts are in the table; in the control, also until as
+/// many were sent as during the large catch-up, so the two maxima are over equal counts.
 ///
 /// Asserts: the longest Produce during the large catch-up at most 3 times the longest
-/// during the control's; in both, one row per partition holding `messages_skipped` 1
-/// (never more counted than sent, checked every 100 ms).
+/// of as many in the control; in both, one row per partition holding
+/// `messages_skipped` 1 (never more counted than sent, checked every 100 ms).
 pub async fn test_shadow_metrics_catch_up_does_not_stall_requests() -> TestResult {
     println!("=== Test: the counts write after a long hold does not stall requests ===\n");
     let ctx = TestContext::new().await?;
@@ -232,13 +242,14 @@ async fn run(ctx: &TestContext) -> Result<(), DynError> {
     }
     println!("Step 1: topics created ({CONTROL_PARTITIONS} + {TOPICS} x {PARTITIONS_PER_TOPIC} partitions)");
 
+    let (longest, _, probes) =
+        catch_up(db, &bulk, &probe, &probe_topic, &large, "large", 0).await?;
     let control = [(control_name, control_id, CONTROL_PARTITIONS)];
     let (control_longest, _, _) =
-        catch_up(db, &bulk, &probe, &probe_topic, &control, "control").await?;
-    let (longest, _, _) = catch_up(db, &bulk, &probe, &probe_topic, &large, "large").await?;
+        catch_up(db, &bulk, &probe, &probe_topic, &control, "control", probes).await?;
     println!(
         "Step 2: longest Produce {longest:?} during the large catch-up, {control_longest:?} \
-         during the control's ({:.1}x)",
+         over as many during the control's ({:.1}x)",
         longest.as_secs_f64() / control_longest.as_secs_f64()
     );
     if longest > control_longest * ALLOWED_RATIO {

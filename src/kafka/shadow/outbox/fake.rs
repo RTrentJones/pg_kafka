@@ -96,6 +96,12 @@ pub struct State {
     pub metrics_calls: (usize, usize, usize),
     /// The most partitions one `add_metrics` or `insert_metrics` call was given.
     pub metrics_largest_write: usize,
+    /// How many times `add_metrics` was given each partition whose row was held then
+    /// (each one a probe of a held row).
+    pub held_metrics_probes: HashMap<(i32, i32), usize>,
+    /// Partitions whose counts make `add_metrics` fail whole (as a value no column can
+    /// hold makes the statement raise an ERROR).
+    pub poisoned_metrics: std::collections::HashSet<(i32, i32)>,
     /// What `current_transaction_id` returns.
     pub current_xid: u32,
     /// Xids `transaction_committed` reports as committed.
@@ -348,9 +354,16 @@ impl ShadowDb for InMemoryShadowDb {
         if s.metrics_table_locked {
             return Err(lock_not_available());
         }
+        if deltas
+            .iter()
+            .any(|(partition, _)| s.poisoned_metrics.contains(partition))
+        {
+            return Err(KafkaError::Internal("timestamp out of range".to_string()));
+        }
         let mut added = MetricsAdded::default();
         for (partition, d) in deltas {
             if s.held_metrics.contains(partition) {
+                *s.held_metrics_probes.entry(*partition).or_default() += 1;
                 continue;
             }
             let Some(m) = s.metrics.get_mut(partition) else {
