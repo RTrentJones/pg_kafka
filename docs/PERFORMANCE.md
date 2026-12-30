@@ -333,6 +333,20 @@ layout, uniqueness, least-privilege DDL and upgrade. Costs to keep in mind:
   broker. Planning such a
   statement expands every leaf, so the hot read statements run through kept prepared plans
   (`select_cached` in `storage/postgres.rs`).
+- A Fetch, and a ListOffsets of EARLIEST or LATEST, reads the offset bounds of all the
+  partitions it names of one topic in one statement (`get_partition_bounds`): starting a plan
+  that probes every leaf costs the DB thread about 0.2 ms per scan of `kafka.messages` it holds,
+  whatever it then reads, so a statement per partition (three such scans) held it about 0.7 ms
+  per partition, 0.8 s for a Fetch of 1,000 empty partitions and 9 s for 10,000 (one default Java
+  consumer of a 1,000-partition topic raised every other client's latency to its Fetch's). In
+  one statement each partition costs only its index descents: with 5-7 leaves a Fetch of 1,000
+  partitions holds the DB thread 13-30 ms and of 10,000 110-190 ms, a ListOffsets of 1,000
+  10-31 ms, at either isolation level; it grows with partitions x leaves. A ListOffsets that
+  needs one partition's offset reads only it (one scan), and a Fetch of one partition costs
+  what it did (0.85-1.0 ms of worker CPU per request against 0.96-0.98 ms before). Not
+  bounded yet: a ListOffsets by timestamp (or MAX_TIMESTAMP) still runs its lookup per
+  partition, planned with its arguments (see below), about 0.5 ms per partition: 0.5 s for
+  1,000 partitions.
 - ListOffsets by timestamp and MAX_TIMESTAMP (-3) read through `idx_messages_timestamp`
   (`topic_id, partition_id, timestamp_ms, partition_offset`, partial on non-aborted rows with a
   timestamp), so MAX_TIMESTAMP and a lookup past the last timestamp (offsetsForTimes(now)) are
