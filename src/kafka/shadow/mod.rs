@@ -44,6 +44,7 @@ pub(crate) mod error;
 pub(crate) mod forwarder_task;
 pub(crate) mod inflight;
 pub(crate) mod license;
+pub(crate) mod metrics_pacing;
 pub(crate) mod outbox;
 pub(crate) mod primary;
 pub(crate) mod producer;
@@ -223,6 +224,12 @@ pub enum ForwardRequest {
     Record(ForwardRecord),
     /// Hold a sync-mode produce response until its records are delivered.
     Hold(SyncHold),
+    /// The schema the earlier requests came from was dropped (DROP EXTENSION, or
+    /// a re-created extension): the forwarder drops every forward, fence and hold
+    /// they left, and stamps the acks it sends from now on with this schema
+    /// epoch. A re-created extension reuses row keys (`kafka.topics.id` starts
+    /// again), so nothing of the old schema may be matched to a new row.
+    Reset(u64),
 }
 
 /// How one forward attempt ended.
@@ -247,11 +254,31 @@ pub struct ForwardAck {
     pub row: RowKey,
     /// How the attempt ended.
     pub outcome: ForwardOutcome,
+    /// The schema epoch of the last [`ForwardRequest::Reset`] the forwarder
+    /// processed before sending the ack (0 before any). The DB thread ignores an
+    /// ack of another epoch: it answers a forward of a dropped schema.
+    pub epoch: u64,
+    /// When the forwarder made the ack: for a delivery, when it learned of it. This,
+    /// not the time the DB thread writes the count, is
+    /// `kafka.shadow_metrics.last_forwarded_at` (an ack can wait for a held row).
+    pub at: std::time::SystemTime,
 }
 
 impl ForwardAck {
     pub fn new(row: RowKey, outcome: ForwardOutcome) -> Self {
-        Self { row, outcome }
+        Self {
+            row,
+            outcome,
+            epoch: 0,
+            at: std::time::SystemTime::now(),
+        }
+    }
+
+    /// [`at`](Self::at) in microseconds since the Unix epoch.
+    pub fn at_micros(&self) -> i64 {
+        self.at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
     }
 }
 

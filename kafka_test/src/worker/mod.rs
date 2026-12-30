@@ -5,12 +5,17 @@
 //! tables, terminate the listener worker, or DROP/CREATE the extension.
 //!
 //! Shared requirements (like the `auth` category): the test process runs on the
-//! database host as a superuser. Two tests read the server log through the listener
+//! database host as a superuser. Three tests read the server log through the listener
 //! worker's stderr (`/proc/<pid>/fd/2`, only when that is a regular file) and two copy
 //! the frozen 0.0.0 install script (`sql/upgrade-test/pg_kafka--0.0.0.sql`) into the
 //! server's extension directory, exactly as `scripts/check-upgrade.sh` does.
 
+mod background_waits;
+mod cancel;
+mod debug_log;
 mod lifecycle;
+mod optional_privileges;
+mod same_version;
 
 use crate::common::{create_db_client, get_bootstrap_servers, TestResult};
 use rdkafka::config::ClientConfig;
@@ -41,7 +46,8 @@ pub async fn listener_pid(db: &Client) -> SendResult<Option<i32>> {
     Ok(rows.first().map(|r| r.get(0)))
 }
 
-/// Wait until a listener (other than `not` if given) runs and answers a produce.
+/// Wait until a listener (other than `not` if given) runs and answers a produce. The
+/// produce goes to a topic of this call's own, auto-created, which is deleted again.
 pub async fn wait_for_serving_listener(
     db: &Client,
     not: Option<i32>,
@@ -49,10 +55,10 @@ pub async fn wait_for_serving_listener(
 ) -> SendResult<i32> {
     let deadline = Instant::now() + within;
     let producer = quick_producer("5000")?;
+    let topic = unique("worker-probe");
     loop {
         if let Some(pid) = listener_pid(db).await? {
             if Some(pid) != not {
-                let topic = format!("worker-probe-{}", std::process::id());
                 let ok = producer
                     .send(
                         FutureRecord::<(), _>::to(&topic)
@@ -63,6 +69,8 @@ pub async fn wait_for_serving_listener(
                     .await
                     .is_ok();
                 if ok {
+                    drop(producer);
+                    delete_probe_topic(&topic).await;
                     return Ok(pid);
                 }
             }
@@ -71,6 +79,34 @@ pub async fn wait_for_serving_listener(
             return Err(format!("no serving pg_kafka_listener within {within:?}").into());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Delete the probe topic `name` in a session of its own, so a caller's open transaction
+/// or SET ROLE is not involved, with a 2 s lock_timeout: the callers restart the
+/// listener, hold locks or drop the extension around this. Best effort: a failure is
+/// printed, never returned (the probe already answered).
+///
+/// Only the topic row is deleted; its record goes by the foreign key's cascade, whose
+/// statement is planned in this fresh session with the topic id known, so it reads each
+/// leaf of kafka.messages through its index and fetches no other topic's rows. Callers
+/// such as `transaction::pending_reads::worker_reads` count the rows read from a leaf
+/// around this call: a `DELETE FROM kafka.messages WHERE topic_id IN (SELECT ...)`
+/// scanned every leaf whole (200,000 rows of theirs).
+async fn delete_probe_topic(name: &str) {
+    let deleted = async {
+        let db = session().await?;
+        db.batch_execute("SET lock_timeout = '2s'")
+            .await
+            .map_err(boxed)?;
+        db.execute("DELETE FROM kafka.topics WHERE name = $1", &[&name])
+            .await
+            .map_err(boxed)?;
+        SendResult::Ok(())
+    }
+    .await;
+    if let Err(e) = deleted {
+        eprintln!("⚠️  could not delete the listener probe topic {name}: {e}");
     }
 }
 
@@ -203,7 +239,17 @@ pub fn tests() -> Vec<crate::registry::TestDef> {
         lifecycle::test_commit_failure_answered_without_restart: sequential,
         lifecycle::test_old_schema_degrades_gracefully: sequential,
         lifecycle::test_old_schema_refuses_clients_until_update: sequential,
+        same_version::test_same_version_schema_warning_names_recreation: sequential,
+        same_version::test_same_version_schema_without_txn_partitions_written_is_not_served: sequential,
         lifecycle::test_extension_ddl_loop_under_load: sequential,
+        debug_log::test_pg_debug_logs_when_debug1_is_logged: sequential, // changes log_min_messages
+        cancel::test_cancel_does_not_restart_the_worker: sequential, // signals the listener
+        cancel::test_cancel_during_config_reload_keeps_the_worker: sequential, // ALTER SYSTEM, signals
+        cancel::test_failed_config_reread_is_retried: sequential, // ALTER SYSTEM
+        background_waits::test_metrics_flush_skips_held_rows: sequential,
+        background_waits::test_worker_maintenance_waits_briefly_behind_a_reader: sequential,
+        background_waits::test_metrics_rewritten_after_extension_recreated: sequential,
+        optional_privileges::test_missing_optional_privilege_keeps_the_worker_role: sequential, // REVOKE, restarts the listener
     ]
 }
 

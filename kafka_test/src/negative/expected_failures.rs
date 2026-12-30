@@ -19,8 +19,9 @@ pub async fn test_sasl_password_guc_is_superuser_only() -> TestResult {
     let ctx = TestContext::new().await?;
     let db = ctx.db();
 
-    // Create a throwaway non-superuser role (idempotent across re-runs). The name must NOT start
-    // with `pg_` — PostgreSQL reserves that prefix and rejects CREATE ROLE for it.
+    // Create a throwaway non-superuser role (idempotent across re-runs, and dropped again on
+    // every path below). The name must NOT start with `pg_` — PostgreSQL reserves that
+    // prefix and rejects CREATE ROLE for it.
     db.batch_execute(
         "DO $$ BEGIN
            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sec8_unpriv_probe') THEN
@@ -29,7 +30,17 @@ pub async fn test_sasl_password_guc_is_superuser_only() -> TestResult {
          END $$;",
     )
     .await?;
+    let result = sasl_gucs_refused_to(db).await.map_err(|e| e.to_string());
+    let dropped = db
+        .batch_execute("RESET ROLE; DROP ROLE IF EXISTS sec8_unpriv_probe")
+        .await;
+    result?;
+    dropped?;
+    Ok(())
+}
 
+/// The SASL username and password GUCs, read as the superuser and as sec8_unpriv_probe.
+async fn sasl_gucs_refused_to(db: &tokio_postgres::Client) -> TestResult {
     // Sanity: as the (superuser) test role, reading the GUC succeeds. Use simple_query — SHOW/SET
     // are utility statements that the extended (prepared) protocol can reject.
     db.simple_query("SHOW pg_kafka.shadow_sasl_password")

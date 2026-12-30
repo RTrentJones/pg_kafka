@@ -165,7 +165,13 @@ fn main() {
     fetch.max_wait_ms = 100;
     seed!("produce", produce, [3, 9]);
     seed!("fetch", fetch, [4, 11]);
+    // v3 with the default, empty client software name and version is refused with
+    // INVALID_REQUEST (KIP-511, as Kafka 3.7); a named client takes the path real clients do.
     seed!("api_versions", ApiVersionsRequest::default(), [0, 3]);
+    let mut api_versions = ApiVersionsRequest::default();
+    api_versions.client_software_name = StrBytes::from_static_str("pgkafka-fuzz");
+    api_versions.client_software_version = StrBytes::from_static_str("1.0.0");
+    seed!("api_versions_named", api_versions, [3]);
     seed!("metadata", MetadataRequest::default(), [0, 12]);
     seed!("list_offsets", ListOffsetsRequest::default(), [1, 7]);
     seed!("offset_commit", OffsetCommitRequest::default(), [2, 8]);
@@ -241,6 +247,10 @@ fn main() {
     ] {
         write(&root.join("record_batch"), name, &batch(c, 4));
     }
-    write(&root.join("record_batch"), "varint-shift", &shifted_varint_batch(4, 64));
+    write(
+        &root.join("record_batch"),
+        "varint-shift",
+        &shifted_varint_batch(4, 64),
+    );
     println!("wrote {} request seeds", frames.len());
 }

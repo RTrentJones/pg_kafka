@@ -22,12 +22,14 @@ runs:
     - name: Install PostgreSQL ${{ inputs.pg }} (pgdg) and build dependencies
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y postgresql-common
+        # Only Ubuntu's archive and pgdg: third-party lists of the runner image are moved
+        # aside, so their outages cannot fail the update (apt.postgresql.org.sh runs one too).
+        "$GITHUB_WORKSPACE/.github/scripts/apt-update.sh"
+        sudo apt-get -o Acquire::Retries=3 install -y postgresql-common
         sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
         # -server-dev-N has the headers + pg_config bindgen needs; `cargo pgrx init` also
         # runs initdb, which lives in the server package.
-        sudo apt-get install -y "postgresql-${{ inputs.pg }}" "postgresql-server-dev-${{ inputs.pg }}" \
+        sudo apt-get -o Acquire::Retries=3 install -y "postgresql-${{ inputs.pg }}" "postgresql-server-dev-${{ inputs.pg }}" \
           libpq-dev libreadline-dev zlib1g-dev flex bison libxml2-dev libxslt-dev \
           libssl-dev libsasl2-dev libzstd-dev netcat-openbsd openssl
         # The packaged cluster is not used (tests run their own, scripts/ci-pg.sh).
@@ -50,7 +52,7 @@ runs:
 
     - name: Cache cargo-pgrx binary
       id: cache-cargo-pgrx
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cargo/bin/cargo-pgrx
         key: ${{ runner.os }}-cargo-pgrx-bin-${{ steps.pgrx.outputs.version }}
@@ -66,6 +68,6 @@ runs:
 
     - name: Rust build cache
       if: inputs.cache-prefix != ''
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         prefix-key: ${{ inputs.cache-prefix }}

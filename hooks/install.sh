@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Install the pg_kafka git hooks into this clone's .git/hooks.
 #
-#   pre-commit  cargo fmt --check (both crates; seconds)
-#   pre-push    cargo clippy --all-targets -D warnings (both crates; minutes)
+#   pre-commit  cargo fmt --check (the three crates: root, kafka_test/, fuzz/; seconds)
+#   pre-push    cargo clippy --all-targets -D warnings (root and kafka_test/; minutes)
 #
 # Usage: ./hooks/install.sh
 set -euo pipefail

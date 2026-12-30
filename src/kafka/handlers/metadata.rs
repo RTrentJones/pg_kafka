@@ -21,7 +21,9 @@ pub fn handle_api_versions() -> kafka_protocol::messages::api_versions_response:
 /// Returns metadata for all topics or specific requested topics, each distinct requested
 /// name once. A specifically-requested topic that doesn't exist is auto-created only when
 /// `allow_auto_topic_creation` is true; otherwise it is reported as
-/// UNKNOWN_TOPIC_OR_PARTITION and left uncreated.
+/// UNKNOWN_TOPIC_OR_PARTITION and left uncreated. The missing names of one request are
+/// created together or not at all: if they would take the partitions of all topics above
+/// `pg_kafka.max_total_partitions`, none is created and each is POLICY_VIOLATION.
 ///
 /// # Arguments
 /// * `ctx` - Handler context containing store, broker metadata, and default partitions
@@ -66,6 +68,27 @@ pub fn handle_metadata(
 
     response.topics = topics_to_add;
     Ok(response)
+}
+
+/// Report the operations the cluster and a topic support, as Kafka 3.7 without an authorizer
+/// answers a Metadata request that sets `include_cluster_authorized_operations` (v8-v10) or
+/// `include_topic_authorized_operations` (v8+): the topic's on every topic entry, one
+/// answered with an error included. A field that was not asked for keeps its default.
+pub fn report_metadata_authorized_operations(
+    response: &mut kafka_protocol::messages::metadata_response::MetadataResponse,
+    cluster: bool,
+    topics: bool,
+) {
+    if cluster {
+        response.cluster_authorized_operations =
+            crate::kafka::constants::CLUSTER_AUTHORIZED_OPERATIONS;
+    }
+    if topics {
+        for topic in &mut response.topics {
+            topic.topic_authorized_operations =
+                crate::kafka::constants::TOPIC_AUTHORIZED_OPERATIONS;
+        }
+    }
 }
 
 /// The Metadata entries of the requested `names` (distinct, in request order: Kafka 3.7
@@ -167,6 +190,38 @@ pub fn topic_metadata_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each field is reported only when asked for, the topic's on every entry.
+    #[test]
+    fn test_report_metadata_authorized_operations() {
+        use kafka_protocol::messages::metadata_response::MetadataResponse;
+        let response = || {
+            let mut r = MetadataResponse::default();
+            r.topics = vec![
+                topic_metadata_for("t".to_string(), 1),
+                crate::kafka::build_topic_metadata(
+                    "missing".to_string(),
+                    ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+                    Vec::new(),
+                ),
+            ];
+            r
+        };
+        for (cluster, topics) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut r = response();
+            report_metadata_authorized_operations(&mut r, cluster, topics);
+            assert_eq!(
+                r.cluster_authorized_operations,
+                if cluster { 8096 } else { i32::MIN }
+            );
+            let reported: Vec<i32> = r
+                .topics
+                .iter()
+                .map(|t| t.topic_authorized_operations)
+                .collect();
+            assert_eq!(reported, [if topics { 3576 } else { i32::MIN }; 2]);
+        }
+    }
 
     #[test]
     fn test_topic_metadata_for_rejects_corrupt_partition_counts() {

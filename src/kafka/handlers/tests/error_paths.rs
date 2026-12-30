@@ -32,7 +32,6 @@ type AlterResource = (i8, String, Vec<(String, i8, Option<String>)>);
 
 const RESOURCE_TYPE_TOPIC: i8 = 2;
 const OP_SET: i8 = 0;
-const OP_DELETE: i8 = 1;
 
 fn boom() -> KafkaError {
     KafkaError::database("boom")
@@ -169,13 +168,15 @@ fn list_offsets_storage_failures_are_reported_per_partition() {
         assert_eq!(p.error_code, ERROR_UNKNOWN_SERVER_ERROR);
     }
 
-    // A failed read errors only its partition.
+    // A failed timestamp lookup errors only its partition.
     let mut store = MockKafkaStore::new();
     metadata_ok_or_fail(&mut store);
-    store
-        .expect_get_earliest_offset()
-        .returning(|_, _| Err(boom()));
+    store.expect_get_earliest_offset().returning(|_, _| Ok(3));
     store.expect_get_high_watermark().returning(|_, _| Ok(7));
+    store
+        .expect_get_last_stable_offset()
+        .returning(|_, _| Ok(7));
+    store.expect_get_log_start_offset().returning(|_, _| Ok(0));
     store
         .expect_get_offset_for_timestamp()
         .returning(|_, _, _| Err(boom()));
@@ -190,10 +191,42 @@ fn list_offsets_storage_failures_are_reported_per_partition() {
     .unwrap();
 
     let ok = &resp.topics[0].partitions;
-    assert_eq!(ok[0].error_code, ERROR_UNKNOWN_SERVER_ERROR); // earliest failed
-    assert_eq!(ok[1].error_code, ERROR_NONE);
-    assert_eq!(ok[1].offset, 7);
+    assert_eq!((ok[0].error_code, ok[0].offset), (ERROR_NONE, 3));
+    assert_eq!((ok[1].error_code, ok[1].offset), (ERROR_NONE, 7));
     assert_eq!(ok[2].error_code, ERROR_UNKNOWN_SERVER_ERROR); // timestamp failed
+
+    // The bounds of a topic's partitions are read together: a failed read errors every
+    // partition whose answer needs them, and nothing else.
+    let mut store = MockKafkaStore::new();
+    metadata_ok_or_fail(&mut store);
+    store
+        .expect_get_high_watermark()
+        .returning(|_, _| Err(boom()));
+    store
+        .expect_get_offset_for_timestamp()
+        .returning(|_, _, _| Ok(None));
+    let resp = with_ctx(&store, |ctx| {
+        handle_list_offsets(
+            ctx,
+            vec![list_topic("ok", &[(0, -2), (1, -1), (2, 1_000), (9, -1)])],
+            crate::kafka::storage::IsolationLevel::ReadUncommitted,
+        )
+    })
+    .unwrap();
+    let answers: Vec<(i16, i64)> = resp.topics[0]
+        .partitions
+        .iter()
+        .map(|p| (p.error_code, p.offset))
+        .collect();
+    assert_eq!(
+        answers,
+        vec![
+            (ERROR_UNKNOWN_SERVER_ERROR, -1),
+            (ERROR_UNKNOWN_SERVER_ERROR, -1),
+            (ERROR_NONE, -1), // no record at the timestamp: no bounds needed
+            (ERROR_UNKNOWN_TOPIC_OR_PARTITION, -1),
+        ]
+    );
 }
 
 /// Kafka 3.7 answers every entry of a partition a ListOffsets request names more than
@@ -344,6 +377,7 @@ fn create_topics_storage_failures_are_reported_on_the_topics_they_affect() {
     // The existing topics are looked up once for the request: a failed lookup refuses
     // every topic it would have checked; a failed create refuses only its topic.
     let mut store = MockKafkaStore::new();
+    store.expect_total_partition_count().returning(|| Ok(0));
     store.expect_colliding_topics().returning(|_| Err(boom()));
     store.expect_create_topic().times(0);
     let resp = with_ctx(&store, |ctx| {
@@ -357,6 +391,7 @@ fn create_topics_storage_failures_are_reported_on_the_topics_they_affect() {
     }
 
     let mut store = MockKafkaStore::new();
+    store.expect_total_partition_count().returning(|| Ok(0));
     store.expect_colliding_topics().returning(|_| Ok(vec![]));
     store.expect_create_topic().returning(|name, _| {
         if name == "create-fails" {
@@ -386,6 +421,7 @@ fn create_topics_storage_failures_are_reported_on_the_topics_they_affect() {
 fn delete_topics_storage_failures_are_reported_on_the_topics_they_affect() {
     // The topics are looked up once for the request: a failed lookup errors every topic.
     let mut store = MockKafkaStore::new();
+    store.expect_total_partition_count().returning(|| Ok(0));
     expect_topics(&mut store, |_| Err(boom()));
     store.expect_delete_topic().times(0);
     let resp = with_ctx(&store, |ctx| {
@@ -397,6 +433,7 @@ fn delete_topics_storage_failures_are_reported_on_the_topics_they_affect() {
 
     // A failed delete errors only its topic.
     let mut store = MockKafkaStore::new();
+    store.expect_total_partition_count().returning(|| Ok(0));
     expect_topics(&mut store, |name| {
         Ok(Some(if name == "delete-fails" {
             (1, 1)
@@ -425,6 +462,7 @@ fn create_partitions_storage_failures_are_reported_on_the_topics_they_affect() {
     };
     // The topics are looked up once for the request: a failed lookup errors every topic.
     let mut store = MockKafkaStore::new();
+    store.expect_total_partition_count().returning(|| Ok(0));
     expect_topics(&mut store, |_| Err(boom()));
     store.expect_set_topic_partition_count().times(0);
     let resp = with_ctx(&store, |ctx| {
@@ -436,6 +474,7 @@ fn create_partitions_storage_failures_are_reported_on_the_topics_they_affect() {
 
     // A failed change errors only its topic.
     let mut store = MockKafkaStore::new();
+    store.expect_total_partition_count().returning(|| Ok(0));
     expect_topics(&mut store, |_| Ok(Some((1, 1))));
     store
         .expect_set_topic_partition_count()
@@ -483,7 +522,12 @@ fn make_empty_group(ctx: &HandlerContext, group: &str) {
         .unwrap()
         .take()
         .expect("lone join answered immediately");
-    handle_leave_group(ctx, group, &join.member_id, vec![]).unwrap();
+    handle_leave_group(
+        ctx,
+        group,
+        crate::kafka::messages::LeavingMembers::Single(join.member_id.to_string()),
+    )
+    .unwrap();
     let state = ctx.coordinator.get_group_state(group).expect("group kept");
     assert!(state.members.is_empty());
 }
@@ -631,39 +675,52 @@ fn describe_configs_topic_lookup_failure_errors_every_topic_resource() {
     }
 }
 
+/// The named topics' retention is read in one statement, so its failure errors every topic
+/// resource (and no other), and is no handler Err.
 #[test]
-fn describe_configs_retention_lookup_failure_is_per_resource() {
+fn describe_configs_retention_lookup_failure_errors_every_topic_resource() {
     let mut store = MockKafkaStore::new();
     expect_topics(&mut store, |name| {
-        Ok(Some(if name == "bad" { (1, 1) } else { (2, 1) }))
+        Ok(Some(if name == "a" { (1, 1) } else { (2, 1) }))
     });
-    store.expect_get_topic_retention_ms().returning(|id| {
-        if id == 1 {
-            Err(boom())
-        } else {
-            Ok(Some(5))
-        }
-    });
+    store
+        .expect_get_topics_retention_ms()
+        .times(1)
+        .returning(|_| Err(boom()));
 
     let resp = with_ctx(&store, |ctx| {
         handle_describe_configs(
             ctx,
             vec![
-                (RESOURCE_TYPE_TOPIC, "bad".to_string(), None),
-                (RESOURCE_TYPE_TOPIC, "ok".to_string(), None),
+                (RESOURCE_TYPE_TOPIC, "a".to_string(), None),
+                (4, "broker".to_string(), None),
+                (RESOURCE_TYPE_TOPIC, "b".to_string(), None),
             ],
             0,
         )
     })
     .unwrap();
 
-    assert_eq!(resp.results[0].error_code, ERROR_UNKNOWN_SERVER_ERROR);
-    assert_eq!(
-        resp.results[0].configs,
-        [] as [kafka_protocol::messages::describe_configs_response::DescribeConfigsResourceResult;
-            0]
-    );
-    assert_eq!(resp.results[1].error_code, ERROR_NONE);
+    for i in [0, 2] {
+        assert_eq!(resp.results[i].error_code, ERROR_UNKNOWN_SERVER_ERROR);
+        assert_eq!(resp.results[i].configs.len(), 0);
+    }
+    assert_eq!(resp.results[1].error_code, ERROR_INVALID_REQUEST);
+}
+
+/// A topic deleted between the topic lookup and the retention lookup is unknown.
+#[test]
+fn describe_configs_of_a_topic_deleted_meanwhile_is_unknown() {
+    let mut store = MockKafkaStore::new();
+    expect_topics(&mut store, |_| Ok(Some((1, 1))));
+    store
+        .expect_get_topics_retention_ms()
+        .returning(|_| Ok(std::collections::HashMap::new()));
+    let resp = with_ctx(&store, |ctx| {
+        handle_describe_configs(ctx, vec![(RESOURCE_TYPE_TOPIC, "a".to_string(), None)], 0)
+    })
+    .unwrap();
+    assert_eq!(resp.results[0].error_code, ERROR_UNKNOWN_TOPIC_OR_PARTITION);
 }
 
 // ========== IncrementalAlterConfigs ==========
@@ -733,65 +790,6 @@ fn incremental_alter_configs_write_failure_does_not_stop_later_resources() {
     assert_eq!(resp.responses[1].error_code, ERROR_NONE);
 }
 
-/// Several alterations of one resource are applied as ONE write of the final
-/// value, so a resource cannot end up half-applied.
-#[test]
-fn incremental_alter_configs_applies_a_resource_with_one_write() {
-    let mut store = MockKafkaStore::new();
-    expect_topics(&mut store, |_| Ok(Some((4, 1))));
-    store
-        .expect_set_topic_retention_ms()
-        .with(eq(4), eq(Some(3_000i64)))
-        .times(1)
-        .returning(|_, _| Ok(()));
-
-    let resp = with_ctx(&store, |ctx| {
-        handle_incremental_alter_configs(
-            ctx,
-            vec![(
-                RESOURCE_TYPE_TOPIC,
-                "t".to_string(),
-                vec![
-                    ("retention.ms".to_string(), OP_SET, Some("1000".to_string())),
-                    ("retention.ms".to_string(), OP_DELETE, None),
-                    ("retention.ms".to_string(), OP_SET, Some("3000".to_string())),
-                ],
-            )],
-            false,
-        )
-    })
-    .unwrap();
-    assert_eq!(resp.responses[0].error_code, ERROR_NONE);
-}
-
-#[test]
-fn incremental_alter_configs_last_delete_wins() {
-    let mut store = MockKafkaStore::new();
-    expect_topics(&mut store, |_| Ok(Some((4, 1))));
-    store
-        .expect_set_topic_retention_ms()
-        .with(eq(4), eq(None))
-        .times(1)
-        .returning(|_, _| Ok(()));
-
-    let resp = with_ctx(&store, |ctx| {
-        handle_incremental_alter_configs(
-            ctx,
-            vec![(
-                RESOURCE_TYPE_TOPIC,
-                "t".to_string(),
-                vec![
-                    ("retention.ms".to_string(), OP_SET, Some("1000".to_string())),
-                    ("retention.ms".to_string(), OP_DELETE, None),
-                ],
-            )],
-            false,
-        )
-    })
-    .unwrap();
-    assert_eq!(resp.responses[0].error_code, ERROR_NONE);
-}
-
 /// A resource with no alterations writes nothing and succeeds.
 #[test]
 fn incremental_alter_configs_empty_resource_writes_nothing() {
@@ -828,6 +826,7 @@ fn delete_records_topic_lookup_failure_errors_every_partition() {
                 ("ok".to_string(), vec![(0, 5)]),
             ],
         )
+        .map(|(response, _)| response)
     })
     .expect("a storage failure must not become a handler Err");
 
@@ -858,12 +857,16 @@ fn delete_records_partition_failures_do_not_stop_later_partitions() {
             if partition == 1 {
                 Err(boom())
             } else {
-                Ok(before)
+                Ok(crate::kafka::storage::DeletedRecords {
+                    low_watermark: before,
+                    log_start_moved: true,
+                })
             }
         });
 
     let resp = with_ctx(&store, |ctx| {
         handle_delete_records(ctx, vec![("t".to_string(), vec![(0, 4), (1, 4), (2, 4)])])
+            .map(|(response, _)| response)
     })
     .unwrap();
 

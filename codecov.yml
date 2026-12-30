@@ -21,7 +21,9 @@ coverage:
         target: 80%
         threshold: 2%  # Allow 2% fluctuation
         if_ci_failed: error
-        informational: false  # Block PRs below threshold
+        # Not informational, but this status has never been posted on this repository (only
+        # codecov/patch is), and SETUP.md lists neither as a required check: see its Step 3.
+        informational: false
 
     # Coverage on new/modified code
     patch:
@@ -29,7 +31,7 @@ coverage:
         # New code should be well-tested
         target: 90%
         threshold: 5%  # Some flexibility for generated code
-        informational: false  # Block PRs below threshold
+        informational: false  # Fails the codecov/patch status below threshold
 
 # Files excluded from coverage: pgrx-generated code, and code that only runs against a live
 # PostgreSQL (SPI, the background worker) or inside the tokio listener, for which unit coverage
@@ -48,6 +50,7 @@ ignore:
   - "src/bin/**"                      # pgrx embedding binary
   - "**/*_embed.rs"                   # pgrx generated files
   - "src/lib.rs"                      # _PG_init hook, #[pg_extern] SQL functions (pgrx macros, SPI)
+  - "vendor/**"                       # vendored kafka-protocol (third-party, generated messages)
 
   # SPI-dependent code (requires PostgreSQL, E2E tested)
   - "src/worker/mod.rs"               # BGWorker entry point and main loop (SPI)
@@ -90,6 +93,7 @@ ignore:
 # qa1-guard: "src/kafka/metrics.rs"         # write_batch: the SPI flush of the request metrics
 # qa1-guard: "src/kafka/shadow/outbox.rs"   # SpiShadowDb (the rest is tested with a fake DB)
 # qa1-guard: "src/kafka/shadow/primary.rs"  # is_primary(): SELECT NOT pg_is_in_recovery()
+# qa1-guard: "src/kafka/storage/postgres/local_settings.rs"  # with_local_settings (SPI); its restore-on-every-path core is unit-tested
 
 # Comment configuration for PR reviews
 comment:

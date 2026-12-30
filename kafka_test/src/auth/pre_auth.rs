@@ -17,6 +17,14 @@ use tokio::net::TcpStream;
 /// for up to `pg_kafka.worker_lock_timeout_ms` (5 s by default) per request batch.
 const SCHEMA_LOCK_KEY: i64 = 8_099_547_369_649_367_906;
 
+/// The broker's pre-auth deadline (`PRE_AUTH_TIMEOUT` in `src/kafka/listener/connection.rs`):
+/// a connection not authenticated this long after accept is closed.
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How soon after connecting a connection whose lookup is unanswered must be closed: the
+/// pre-auth deadline plus the test host's scheduling.
+const CLOSED_WITHIN: Duration = Duration::from_secs(PRE_AUTH_TIMEOUT.as_secs() + 2);
+
 /// With the DB thread stalled in a lock wait, a pre-auth ApiVersions on the SASL listener
 /// is still answered at once, while one on the PLAINTEXT listener (served by the DB
 /// thread) waits.
@@ -30,7 +38,7 @@ pub async fn test_auth_pre_auth_api_versions_skips_db_thread() -> TestResult {
     let outcome = async {
         // Put the DB thread into the lock wait.
         let mut plain = TcpStream::connect(("127.0.0.1", plaintext_port())).await?;
-        send(&mut plain, 3, 1, &ApiVersionsRequest::default()).await?;
+        send(&mut plain, 3, 1, &api_versions_v3("pg-kafka-test", "1.0")).await?;
         let stalled = tokio::time::timeout(
             Duration::from_millis(800),
             recv::<ApiVersionsRequest>(&mut plain, 3, 1),
@@ -43,20 +51,35 @@ pub async fn test_auth_pre_auth_api_versions_skips_db_thread() -> TestResult {
         let started = Instant::now();
         let answer = tokio::time::timeout(
             Duration::from_secs(2),
-            roundtrip(&mut sasl, 3, 2, &ApiVersionsRequest::default()),
+            roundtrip(&mut sasl, 3, 2, &api_versions_v3("pg-kafka-test", "1.0")),
         )
         .await;
         let elapsed = started.elapsed();
         println!("Step 2: pre-auth ApiVersions on SASL_PLAINTEXT answered after {elapsed:?}");
         let answer = answer.map(|r| r.map_err(|e| e.to_string()));
-        Ok::<_, Box<dyn std::error::Error>>((stalled, answer, elapsed))
+        // KIP-511, before authentication too (Kafka's `SaslServerAuthenticator`): a client
+        // software name Kafka does not accept is answered INVALID_REQUEST with no API
+        // listed, on the network thread, and the connection can ask again.
+        let refused = tokio::time::timeout(
+            Duration::from_secs(2),
+            roundtrip(&mut sasl, 3, 3, &api_versions_v3("not a name", "1.0")),
+        )
+        .await
+        .map(|r| r.map_err(|e| e.to_string()));
+        let again = tokio::time::timeout(
+            Duration::from_secs(2),
+            roundtrip(&mut sasl, 3, 4, &api_versions_v3("pg-kafka-test", "1.0")),
+        )
+        .await
+        .map(|r| r.map_err(|e| e.to_string()));
+        Ok::<_, Box<dyn std::error::Error>>((stalled, answer, elapsed, refused, again))
     }
     .await
     .map_err(|e| e.to_string());
     db.execute("SELECT pg_advisory_unlock($1)", &[&SCHEMA_LOCK_KEY])
         .await?;
 
-    let (stalled, answer, elapsed) = outcome?;
+    let (stalled, answer, elapsed, refused, again) = outcome?;
     assert!(
         stalled,
         "the DB thread must be stalled for this test to mean anything"
@@ -68,8 +91,23 @@ pub async fn test_auth_pre_auth_api_versions_skips_db_thread() -> TestResult {
         response.api_keys.iter().any(|k| k.api_key == 36),
         "SaslAuthenticate is advertised"
     );
+    let refused = refused.map_err(|_| "a malformed pre-auth ApiVersions v3 was not answered")??;
+    assert_eq!(
+        (refused.error_code, refused.api_keys.len()),
+        (crate::error_codes::INVALID_REQUEST, 0),
+        "a malformed client software name before authentication"
+    );
+    let again = again.map_err(|_| "ApiVersions after the refused one was not answered")??;
+    assert_eq!(again.error_code, 0, "the connection can ask again");
     println!("✅ pre-auth ApiVersions is answered on the network thread\n");
     Ok(())
+}
+
+/// An ApiVersions v3 request naming the client software.
+fn api_versions_v3(name: &'static str, version: &'static str) -> ApiVersionsRequest {
+    ApiVersionsRequest::default()
+        .with_client_software_name(StrBytes::from_static_str(name))
+        .with_client_software_version(StrBytes::from_static_str(version))
 }
 
 fn plain_handshake() -> SaslHandshakeRequest {
@@ -90,6 +128,12 @@ fn plain_authenticate() -> SaslAuthenticateRequest {
 /// credentials. The connection is closed without a SaslAuthenticate response, which
 /// every client retries, not answered SASL_AUTHENTICATION_FAILED, which the Java client
 /// treats as fatal. Once the DB thread serves again the same login succeeds.
+///
+/// The lookup fails after one lock wait when the DB thread takes it first, but it can be
+/// queued behind other work the stalled DB thread is doing (another client's request, a
+/// metrics flush or other maintenance, each waiting out its own lock timeout); then the
+/// pre-auth deadline, [`PRE_AUTH_TIMEOUT`] from accept, closes the connection. Either way
+/// it closes unanswered by then.
 pub async fn test_auth_unanswered_lookup_closes_without_failing_authentication() -> TestResult {
     println!("=== Test: an unanswered credential lookup closes, it does not fail auth ===\n");
     auth_env().await?;
@@ -98,13 +142,13 @@ pub async fn test_auth_unanswered_lookup_closes_without_failing_authentication()
     db.execute("SELECT pg_advisory_lock($1)", &[&SCHEMA_LOCK_KEY])
         .await?;
     let outcome = async {
+        let started = Instant::now();
         let mut s = TcpStream::connect(("127.0.0.1", SASL_PLAINTEXT_PORT)).await?;
         let hs = roundtrip(&mut s, 1, 1, &plain_handshake()).await?;
         assert_eq!(hs.error_code, 0, "the handshake needs no lookup");
         send(&mut s, 2, 2, &plain_authenticate()).await?;
-        let started = Instant::now();
-        let answer = tokio::time::timeout(
-            Duration::from_secs(9),
+        let answer = tokio::time::timeout_at(
+            (started + CLOSED_WITHIN).into(),
             recv::<SaslAuthenticateRequest>(&mut s, 2, 2),
         )
         .await;
@@ -120,19 +164,22 @@ pub async fn test_auth_unanswered_lookup_closes_without_failing_authentication()
     match answer {
         Err(_) => {
             return Err(format!(
-                "SaslAuthenticate neither answered nor closed within 9 s ({elapsed:?})"
+                "SaslAuthenticate neither answered nor closed within {CLOSED_WITHIN:?} of \
+                 connecting ({elapsed:?})"
             )
             .into())
         }
         Ok(Ok(response)) => {
             return Err(format!(
-                "the unanswered lookup was answered with error {} after {elapsed:?}; \
+                "the unanswered lookup was answered with error {} {elapsed:?} after connecting; \
                  expected the connection to close without an answer",
                 response.error_code
             )
             .into())
         }
-        Ok(Err(e)) => println!("Step 1: closed without an answer after {elapsed:?} ({e})"),
+        Ok(Err(e)) => {
+            println!("Step 1: closed without an answer {elapsed:?} after connecting ({e})");
+        }
     }
 
     let mut s = TcpStream::connect(("127.0.0.1", SASL_PLAINTEXT_PORT)).await?;

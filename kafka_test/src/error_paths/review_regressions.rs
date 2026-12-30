@@ -242,7 +242,8 @@ fn value_batch(value: &str) -> Bytes {
 }
 
 /// ApiVersions above the supported range is answered in the v0 format with
-/// UNSUPPORTED_VERSION and the key list (KIP-511), instead of an encode failure
+/// UNSUPPORTED_VERSION and ApiVersions' own range, as Kafka 3.7 answers it (KIP-511;
+/// `ApiVersionsRequest.getErrorResponse` lists no other API), instead of an encode failure
 /// that drops the connection.
 pub async fn test_api_versions_above_range_negotiates_down() -> TestResult {
     println!("=== Test: ApiVersions Above Range Negotiates Down ===\n");
@@ -260,7 +261,13 @@ pub async fn test_api_versions_above_range_negotiates_down() -> TestResult {
     let key_count = b.get_i32();
     println!("   error_code={error_code} api_keys={key_count}");
     assert_eq!(error_code, 35, "UNSUPPORTED_VERSION");
-    assert!(key_count > 0, "the key list lets the client pick a version");
+    assert_eq!(key_count, 1, "only ApiVersions is listed, as by Kafka 3.7");
+    let listed = (b.get_i16(), b.get_i16(), b.get_i16());
+    assert_eq!(
+        listed,
+        (18, 0, 3),
+        "ApiVersions' own range lets the client pick a version"
+    );
     println!("✅ Test PASSED\n");
     Ok(())
 }

@@ -7,19 +7,24 @@
 //! IncrementalAlterConfigs path is covered in admin/configs.rs).
 //!
 //! All `parallel_safe: false`: they create and drop leaves far in the past and run
-//! the sweep, which also reaps other topics' rows that have a per-topic window.
+//! the sweep, which also reaps other topics' rows that have a per-topic window. Each
+//! runs under the maintenance lock ([`held`]), so no other session's retention pass
+//! lands between its steps.
 
 use crate::common::{
     create_base_consumer, create_producer, create_read_committed_consumer,
     create_transactional_producer, TestResult,
 };
 use crate::setup::TestContext;
+use futures::FutureExt;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::{Message, Offset, TopicPartitionList};
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 use tokio_postgres::Client;
 
+use super::leaves::MaintenanceHold;
 use crate::common::DynResult;
 
 /// `pg_kafka.message_partition_minutes` in milliseconds.
@@ -146,6 +151,56 @@ async fn log_start(db: &Client, topic: &str) -> DynResult<i64> {
         .get(0))
 }
 
+/// A test body's outcome: its result (the error as text, so it can be held across the
+/// cleanup's awaits) or its panic (a failed `assert!`).
+type Outcome = Result<Result<(), String>, Box<dyn std::any::Any + Send>>;
+
+/// Run one of these tests: take the maintenance lock in `ctx`'s session, run `body`, and
+/// then on every path (an `Err`, a failed `assert!`) delete the test's topics and the
+/// `kafka.transactions` rows of `txn_ids`, release the lock and return the body's
+/// outcome.
+///
+/// The lock keeps every retention pass of another session (the worker's every 60 s, an
+/// on-demand sweep) off the test's leaves from before its rows are backdated until after
+/// its own last sweep: the worker's pass skips while it is held, an on-demand sweep of
+/// another session waits for it, and this session's own sweeps and maintenance re-enter
+/// it. A pass landing between the test's steps would drop a leaf (or rows) the test's own
+/// sweep is meant to find, or find a leaf the test asserts is kept. Should the runner
+/// abort the test at its timeout, the lock goes with the session when `ctx` is dropped.
+async fn held<'a, F, B>(ctx: &'a TestContext, txn_ids: &[&str], body: F) -> TestResult
+where
+    F: FnOnce(&'a TestContext) -> B,
+    B: std::future::Future<Output = TestResult> + 'a,
+{
+    let db = ctx.db();
+    let mut hold = MaintenanceHold::take(db).await.map_err(|e| e.to_string())?;
+    let outcome: Outcome = AssertUnwindSafe(body(ctx))
+        .catch_unwind()
+        .await
+        .map(|r| r.map_err(|e| e.to_string()));
+    ctx.cleanup().await?;
+    let mut cleanup_error = None;
+    for id in txn_ids {
+        if let Err(e) = db
+            .execute(
+                "DELETE FROM kafka.transactions WHERE transactional_id = $1",
+                &[id],
+            )
+            .await
+        {
+            cleanup_error.get_or_insert(format!("deleting transaction {id}: {e}"));
+        }
+    }
+    if let Err(e) = hold.release(db).await {
+        cleanup_error.get_or_insert(format!("releasing the maintenance lock: {e}"));
+    }
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(e)) => Err(e.into()),
+        Ok(Ok(())) => cleanup_error.map_or(Ok(()), |e| Err(e.into())),
+    }
+}
+
 /// Read from the beginning of partition 0 until `n` messages arrived (or 15 s).
 fn consume_from_beginning(
     consumer: &BaseConsumer,
@@ -175,7 +230,12 @@ fn consume_from_beginning(
 pub async fn test_time_partition_retention_drops_whole_partitions() -> TestResult {
     println!("=== Test: Time-Partition Retention Drops Whole Partitions ===\n");
     let ctx = TestContext::new().await?;
+    held(&ctx, &[], drops_whole_partitions).await
+}
+
+async fn drops_whole_partitions(ctx: &TestContext) -> TestResult {
     let db = ctx.db();
+    super::drain_droppable_leaves(db).await?;
     let topic = ctx.unique_topic("part-retention").await;
     let keeper = ctx.unique_topic("part-infinite").await;
     let w = width_ms(db).await?;
@@ -274,13 +334,21 @@ pub async fn test_time_partition_retention_drops_whole_partitions() -> TestResul
 pub async fn test_time_partition_retention_waits_for_pending_transaction() -> TestResult {
     println!("=== Test: Time-Partition Retention Waits For a Pending Transaction ===\n");
     let ctx = TestContext::new().await?;
-    let db = ctx.db();
-    let topic = ctx.unique_topic("part-txn").await;
     let txn_id = format!("part-txn-{}", uuid::Uuid::new_v4());
+    held(&ctx, &[&txn_id], |ctx| {
+        waits_for_pending_transaction(ctx, &txn_id)
+    })
+    .await
+}
+
+async fn waits_for_pending_transaction(ctx: &TestContext, txn_id: &str) -> TestResult {
+    let db = ctx.db();
+    super::drain_droppable_leaves(db).await?;
+    let topic = ctx.unique_topic("part-txn").await;
     let w = width_ms(db).await?;
 
     println!("Step 1: Transactional produce of 3 records, left open...");
-    let producer = create_transactional_producer(&txn_id)?;
+    let producer = create_transactional_producer(txn_id)?;
     producer.init_transactions(Duration::from_secs(10))?;
     producer.begin_transaction()?;
     produce(&producer, &topic, &["t0".into(), "t1".into(), "t2".into()]).await?;
@@ -332,12 +400,6 @@ pub async fn test_time_partition_retention_waits_for_pending_transaction() -> Te
     assert_eq!(log_start(db, &topic).await?, high);
     println!("✅ dropped; watermarks ({low}, {high})\n");
 
-    ctx.cleanup().await?;
-    db.execute(
-        "DELETE FROM kafka.transactions WHERE transactional_id = $1",
-        &[&txn_id],
-    )
-    .await?;
     println!("✅ Test PASSED\n");
     Ok(())
 }
@@ -349,6 +411,10 @@ pub async fn test_time_partition_retention_waits_for_pending_transaction() -> Te
 pub async fn test_time_partition_maintenance_and_least_privilege() -> TestResult {
     println!("=== Test: Time-Partition Maintenance and Least Privilege ===\n");
     let ctx = TestContext::new().await?;
+    held(&ctx, &[], maintenance_and_least_privilege).await
+}
+
+async fn maintenance_and_least_privilege(ctx: &TestContext) -> TestResult {
     let db = ctx.db();
     let topic = ctx.unique_topic("part-maint").await;
     let w = width_ms(db).await?;
@@ -448,7 +514,12 @@ pub async fn test_time_partition_maintenance_and_least_privilege() -> TestResult
 pub async fn test_retention_without_offset_counter_keeps_offsets() -> TestResult {
     println!("=== Test: Retention Without an Offset Counter Keeps Offsets ===\n");
     let ctx = TestContext::new().await?;
+    held(&ctx, &[], without_offset_counter_keeps_offsets).await
+}
+
+async fn without_offset_counter_keeps_offsets(ctx: &TestContext) -> TestResult {
     let db = ctx.db();
+    super::drain_droppable_leaves(db).await?;
     let dropped = ctx.unique_topic("part-nocounter-drop").await;
     let deleted = ctx.unique_topic("part-nocounter-del").await;
     let keeper = ctx.unique_topic("part-nocounter-keep").await;

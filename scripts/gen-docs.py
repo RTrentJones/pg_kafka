@@ -27,10 +27,22 @@ The GUC pass also fails on a `pg_kafka.<name>` in the docs that is no registered
 renamed or removed setting left behind in prose).
 
 Usage:
-  scripts/gen-docs.py [--check | --write] [--only apis,gucs,tests]
+  scripts/gen-docs.py [--check | --write] [--only apis,gucs,tests] [--build]
+
+Without --only every kind is covered, so a bare --check (or --write) needs a running server
+with the current build preloaded (gucs) and the test binaries (tests, and apis with --write):
+either the three *_BIN variables below, or --build, which builds what is missing with cargo
+(a debug build of the root crate's unit and property tests and a release build of
+kafka_test, into $CARGO_TARGET_DIR, else target/ and kafka_test/target/). Without --build a
+missing binary is an error naming the build it would take, so a check never starts a build
+by surprise.
+
 Environment:
   GEN_DOCS_FEATURES  cargo feature flags for the root crate (default: --features pg14)
-  KAFKA_TEST_BIN     a built kafka_test binary (default: cargo run --release in kafka_test/)
+  UNIT_TEST_BIN      a built unit-test binary of the root crate (`cargo test --lib --no-run`)
+  PROPERTY_TEST_BIN  a built property-test binary (`cargo test --test property_tests --no-run`)
+  KAFKA_TEST_BIN     a built kafka_test binary (`cargo build --release` in kafka_test/)
+  CARGO_TARGET_DIR   where --build builds (default: target/ and kafka_test/target/)
   PSQL               psql binary (default: psql)
 """
 import argparse
@@ -165,13 +177,37 @@ def count_listed(output):
     return sum(1 for line in output.splitlines() if line.endswith(": test"))
 
 
-def e2e_list():
-    binary = os.environ.get("KAFKA_TEST_BIN")
+def target_dir(crate):
+    return os.environ.get("CARGO_TARGET_DIR") or str(crate / "target")
+
+
+def test_binary(var, cargo_cmd, crate, build):
+    """The command that lists a test binary's tests: `$var --list` when the variable names a
+    binary, else `cargo_cmd` (which builds it first) when --build was given."""
+    binary = os.environ.get(var)
     if binary:
-        out = run([binary, "--list"], cwd=ROOT / "kafka_test")
-    else:
-        out = run(["cargo", "run", "--quiet", "--release", "--", "--list"],
-                  cwd=ROOT / "kafka_test")
+        return [binary]
+    if not build:
+        shown = " ".join(a for a in cargo_cmd if a != "--")
+        sys.exit(f"gen-docs: {var} is not set; set it to a built binary, or pass --build to "
+                 f"run `{shown}` in {crate} (builds into {target_dir(crate)})")
+    return cargo_cmd
+
+
+def features():
+    return os.environ.get("GEN_DOCS_FEATURES", "--features pg14").split()
+
+
+def unit_test_cmd(build):
+    return test_binary("UNIT_TEST_BIN", ["cargo", "test", "--lib", *features(), "--"], ROOT,
+                       build)
+
+
+def e2e_list(build):
+    crate = ROOT / "kafka_test"
+    cmd = test_binary("KAFKA_TEST_BIN", ["cargo", "run", "--quiet", "--release", "--"], crate,
+                      build)
+    out = run([*cmd, "--list"], cwd=crate)
     per_cat, order, cat = {}, [], None
     for line in out.splitlines():
         if re.fullmatch(r"[a-z0-9_]+:", line):
@@ -184,12 +220,13 @@ def e2e_list():
     return order, per_cat
 
 
-def load_tests():
-    feats = os.environ.get("GEN_DOCS_FEATURES", "--features pg14").split()
-    unit = count_listed(run(["cargo", "test", "--lib", *feats, "--", "--list"]))
-    prop = count_listed(run(["cargo", "test", "--test", "property_tests", *feats, "--",
-                             "--list"]))
-    order, per_cat = e2e_list()
+def load_tests(build):
+    unit = count_listed(run([*unit_test_cmd(build), "--list"]))
+    prop_cmd = test_binary("PROPERTY_TEST_BIN",
+                           ["cargo", "test", "--test", "property_tests", *features(), "--"],
+                           ROOT, build)
+    prop = count_listed(run([*prop_cmd, "--list"]))
+    order, per_cat = e2e_list(build)
     return dict(unit=unit, prop=prop, order=order, per_cat=per_cat,
                 e2e=sum(per_cat.values()))
 
@@ -213,12 +250,14 @@ def main():
     mode.add_argument("--write", action="store_true", help="rewrite the regions in place")
     ap.add_argument("--only", default="apis,gucs,tests",
                     help="comma-separated subset of: apis (--write only), gucs, tests")
+    ap.add_argument("--build", action="store_true",
+                    help="build the test binaries the *_BIN variables do not name (cargo)")
     args = ap.parse_args()
     only = set(args.only.split(","))
 
     texts = {p: p.read_text() for p in doc_files()}
     gucs = load_gucs() if "gucs" in only else None
-    tests = load_tests() if "tests" in only else None
+    tests = load_tests(args.build) if "tests" in only else None
 
     errors = []
 
@@ -263,13 +302,13 @@ def main():
         errors += phantom_gucs(gucs, texts)
     if args.write and "apis" in only:
         env = dict(os.environ, PG_KAFKA_UPDATE_DOCS="1")
-        feats = os.environ.get("GEN_DOCS_FEATURES", "--features pg14").split()
-        run(["cargo", "test", "--lib", *feats, "generated_api_docs"], env=env)
+        run([*unit_test_cmd(args.build), "generated_api_docs"], env=env)
     if errors:
         print("\n".join(errors), file=sys.stderr)
     if stale:
         print(f"gen-docs: stale generated regions in {', '.join(stale)}; run "
-              f"scripts/gen-docs.py --write --only {args.only} and commit the result",
+              f"scripts/gen-docs.py --write --only {args.only}{' --build' if args.build else ''} "
+              "and commit the result",
               file=sys.stderr)
     if errors or stale:
         sys.exit(1)

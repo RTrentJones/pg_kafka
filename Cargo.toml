@@ -105,23 +105,27 @@ opt-level = 3
 lto = "thin"  # "thin" provides most benefits of "fat" with smaller intermediate files
 codegen-units = 1
 
-# kafka-protocol is patched to a fork that bounds what a hostile request can make the decoders
-# allocate. Upstream 0.17.0 sizes Vec::with_capacity, the RecordBatch record-count `reserve` and
-# the byte/string buffers straight from wire lengths, so one crafted request can trigger a
-# multi-GB allocation; an allocation failure aborts the worker process (it is not an unwinding
-# panic, so parse_request's catch_unwind cannot contain it). The fork caps those capacity hints
-# (honest inputs still grow the Vec) and caps decompressed record-batch size at 256 MiB for
-# gzip/lz4/zstd/snappy, so a decompression bomb is rejected. It also moves to zstd 0.14, which
-# clears the zstd-safe 7.x / zstd-sys 2.0 advisories. The caps are in records.rs and
-# protocol/types.rs of https://github.com/RTrentJones/kafka-protocol-rs
-# (branch claude/upbeat-cori-utc1j7).
+# kafka-protocol is patched to a vendored copy (vendor/kafka-protocol) of a fork that bounds what
+# a hostile request can make the decoders allocate. Upstream 0.17.0 sizes Vec::with_capacity, the
+# RecordBatch record-count `reserve` and the byte/string buffers straight from wire lengths, so one
+# crafted request can trigger a multi-GB allocation; an allocation failure aborts the worker
+# process (it is not an unwinding panic, so parse_request's catch_unwind cannot contain it). The
+# fork caps those capacity hints (honest inputs still grow the Vec) and caps decompressed
+# record-batch size at 256 MiB for gzip/lz4/zstd/snappy, so a decompression bomb is rejected. It
+# also moves to zstd 0.14, which clears the zstd-safe 7.x / zstd-sys 2.0 advisories. The fork is
+# https://github.com/RTrentJones/kafka-protocol-rs at 642043e3a6681e51e2b6d37e5c8b69c2db633ea6
+# (records.rs, protocol/types.rs).
 #
-# The rev pin keeps builds reproducible; cargo-deny (deny.toml [sources]) allows no other git
-# source. If the fork ever disappears: push a clone from any ~/.cargo/git/checkouts to a new
-# remote and repoint, or `cargo vendor` from an intact cache; the long-term exit is upstreaming
-# the caps to tychedelia/kafka-protocol-rs.
+# The vendored copy adds one change on top of that rev: a compact (flexible-version) string longer
+# than i16::MAX bytes is refused as it is decoded (protocol/types.rs, `StringTooLong`), as Kafka's
+# generated readers refuse one at every version. Every string field of every request, nested and
+# tagged ones included, is decoded through types::String or types::CompactString, so this is the
+# one place that covers them all; a check after the decode would have to walk every request type
+# by hand. The copy is vendored because the fork's remote cannot take the change; it holds only the
+# crate (no codegen, no integration tests), and fuzz/ and kafka_test/ patch to the same directory.
+# The long-term exit is upstreaming the caps to tychedelia/kafka-protocol-rs.
 [patch.crates-io]
-kafka-protocol = { git = "https://github.com/RTrentJones/kafka-protocol-rs", rev = "642043e3a6681e51e2b6d37e5c8b69c2db633ea6" }
+kafka-protocol = { path = "vendor/kafka-protocol" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

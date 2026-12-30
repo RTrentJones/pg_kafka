@@ -62,6 +62,9 @@ pub async fn test_partition_count_above_cap_is_rejected() -> TestResult {
     let mut t = CreatePartitionsTopic::default();
     t.name = TopicName(s(&at_cap));
     t.count = 2_000_000_000;
+    // No assignment (null), as clients send it: the crate's default is an empty list,
+    // which Kafka 3.7 refuses (INVALID_REPLICA_ASSIGNMENT, one per added partition).
+    t.assignments = None;
     raw.topics = vec![t];
     raw.timeout_ms = 5_000;
     let mut c = conn().await?;
