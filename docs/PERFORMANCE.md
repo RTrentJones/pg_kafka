@@ -466,11 +466,19 @@ candidate is a scalar subquery, one index probe a candidate. With `reltuples` 3 
 pages on `kafka.producer_ids` and `kafka.transactions` (analyzed when nearly empty, then
 filled) and 40,000 rows in each, one statement of each prune took 27 s before and takes
 what it does with fresh statistics now. The settings also apply to the foreign keys' triggers,
-which run inside the statements, and that is what they are kept for: without them, with those
-statistics on `kafka.producer_ids`, the foreign key's re-check of each deleted producer id
-against `kafka.producer_ids` itself read the whole table, 10,002 sequential scans in one
-statement over 40,000 idle producers without transactions, 20 to 29 s against 1.3 to 1.8 s
-under the settings (PG18). Their index probes cost more than reading an empty child table
+which run inside the statements, and that is what they are kept for: without them the foreign
+key's re-check of each deleted producer id against `kafka.producer_ids` itself
+(`ri_Check_Pk_Match`) can read the whole table. That takes two things together: statistics
+that call the table small (reltuples 3 over 706 pages), under which an equality probe is
+estimated to read a third of the primary key, and a primary key large next to the table's
+heap, which pruned producers leave behind (a btree keeps its pages when its rows go). With
+50,000 rows (626 heap pages) the re-check is an index probe while the key holds just those
+rows (247 pages) and a sequential scan once it has about 930 pages; with stale statistics
+alone the settings change nothing (1.2 to 1.6 s a statement either way). With both, one
+statement over 40,000 idle producers without transactions made 10,002 sequential scans,
+20 to 29 s against 1.3 to 1.8 s under the settings (PG18); with a 9,963-page key over 589
+heap pages 18.5 s against 1.25 s, and in the E2E test's statement with an 8,472-page key
+31.5 s against 1.3 to 2.1 s. Their index probes cost more than reading an empty child table
 (a bare DELETE of 10,000 transactions whose child tables are all empty: 1.9 s under the
 settings, 0.75 s without, three triggers a transaction; one statement of each prune over
 40,000 producers with terminal transactions and empty child tables about twice as long as

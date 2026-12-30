@@ -13,6 +13,7 @@ use crate::kafka::error::KafkaError;
 use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiClient, SpiError, SpiTupleTable};
 
+mod local_settings;
 mod log;
 mod maintenance;
 mod offsets;

@@ -1,6 +1,7 @@
 //! Committed consumer-group offset SQL. `committed_offset` is NOT NULL, so its
 //! `unwrap_or(-1)` fallback on a row that exists is unreachable.
 
+use super::local_settings::with_local_settings;
 use super::{internal, PostgresStore};
 use crate::kafka::error::Result;
 use crate::kafka::storage::{stored_ids, CommittedOffset, GroupTopicOffsets, OffsetGroupPage};
@@ -228,7 +229,7 @@ impl PostgresStore {
         if group_ids.is_empty() {
             return Ok(HashSet::new());
         }
-        Spi::connect(|client| {
+        Spi::connect_mut(|client| {
             // One index-only probe per distinct asked group and table, whatever the tables
             // hold: O(g log n). The planner cannot be left the choice. A semi-join of the
             // asked groups (`EXISTS` of `group_id = g.group_id`) is planned from the average
@@ -238,42 +239,32 @@ impl PostgresStore {
             // against 35 ms probing. An `EXISTS` kept as a per-group subplan (`OFFSET 0`)
             // is planned for its first row, which a sequential scan "finds" after a few
             // rows by that same average, and so reads the whole table for every unknown
-            // group. Sequential scans are therefore off for this one statement
-            // (transaction-local, restored right after; an error aborts the request's
-            // subtransaction, which restores it too), leaving the two indexes that lead
-            // with group_id.
-            let previous = client
-                .select("SELECT current_setting('enable_seqscan') AS v", None, &[])?
-                .first()
-                .get_by_name::<String, _>("v")?
-                .unwrap_or_else(|| "on".to_string());
-            client.select(
-                "SELECT set_config('enable_seqscan', 'off', true)",
-                None,
-                &[],
-            )?;
-            let table = client.select(
-                "SELECT g.group_id
-                 FROM (SELECT DISTINCT u.group_id FROM unnest($1::text[]) AS u(group_id)) g
-                 WHERE EXISTS (SELECT 1 FROM kafka.consumer_offsets c
-                               WHERE c.group_id = g.group_id OFFSET 0)
-                    OR EXISTS (SELECT 1 FROM kafka.txn_pending_offsets p
-                               WHERE p.group_id = g.group_id OFFSET 0)",
-                None,
-                &[group_ids.to_vec().into()],
-            )?;
-            let mut groups = HashSet::new();
-            for row in table {
-                if let Some(g) = row.get_by_name::<String, _>("group_id")? {
-                    groups.insert(g);
+            // group. Sequential scans are therefore off for this one statement, leaving the
+            // two indexes that lead with group_id: set transaction-locally and put back
+            // right after it whatever it returns (`with_local_settings`). A Rust error
+            // here is not a Postgres error, so nothing else would put it back, and
+            // DescribeGroups and DeleteGroups answer one with per-group error codes and
+            // commit the request's subtransaction: the rest of the group-commit batch
+            // would run with sequential scans off.
+            with_local_settings(client, &[("enable_seqscan", "off")], |client| {
+                let table = client.select(
+                    "SELECT g.group_id
+                     FROM (SELECT DISTINCT u.group_id FROM unnest($1::text[]) AS u(group_id)) g
+                     WHERE EXISTS (SELECT 1 FROM kafka.consumer_offsets c
+                                   WHERE c.group_id = g.group_id OFFSET 0)
+                        OR EXISTS (SELECT 1 FROM kafka.txn_pending_offsets p
+                                   WHERE p.group_id = g.group_id OFFSET 0)",
+                    None,
+                    &[group_ids.to_vec().into()],
+                )?;
+                let mut groups = HashSet::new();
+                for row in table {
+                    if let Some(g) = row.get_by_name::<String, _>("group_id")? {
+                        groups.insert(g);
+                    }
                 }
-            }
-            client.select(
-                "SELECT set_config('enable_seqscan', $1, true)",
-                None,
-                &[previous.into()],
-            )?;
-            Ok(groups)
+                Ok(groups)
+            })
         })
         .map_err(internal("groups_with_offsets"))
     }
